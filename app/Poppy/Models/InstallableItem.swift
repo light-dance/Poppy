@@ -1,9 +1,24 @@
 import Foundation
 
-enum InstallableKind: Equatable {
+nonisolated enum InstallableKind: Equatable, Sendable {
     case diskImage
     case appBundle
     case zipArchive
+
+    /// History can use the extension alone. A live installer must also have the right filesystem type.
+    static func recognized(at url: URL) -> Self? {
+        guard let kind = Self(url: url), let snapshot = InstallerFileSnapshot.read(at: url) else { return nil }
+        return kind.accepts(snapshot) ? kind : nil
+    }
+
+    func accepts(_ snapshot: InstallerFileSnapshot) -> Bool {
+        switch self {
+        case .appBundle:
+            snapshot.isDirectory
+        case .diskImage, .zipArchive:
+            snapshot.isRegularFile
+        }
+    }
 
     init?(url: URL) {
         switch url.pathExtension.lowercased() {
