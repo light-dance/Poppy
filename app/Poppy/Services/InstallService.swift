@@ -49,7 +49,12 @@ nonisolated struct InstallResult: Sendable {
 }
 
 nonisolated final class InstallService: Sendable {
-    private var fileManager: FileManager { .default }
+    private let fileManagerOverride: (FileManager & Sendable)?
+    private var fileManager: FileManager { fileManagerOverride ?? .default }
+
+    init(fileManager: (FileManager & Sendable)? = nil) {
+        fileManagerOverride = fileManager
+    }
 
     @concurrent
     func install(
@@ -216,7 +221,9 @@ nonisolated final class InstallService: Sendable {
             stagingDirectory = try fileManager.url(
                 for: .itemReplacementDirectory,
                 in: .userDomainMask,
-                appropriateFor: destinationApp,
+                // Foundation's adjacent-folder fallback can create a missing directory
+                // passed here. Use the existing folder, never the new .app path.
+                appropriateFor: installDirectory,
                 create: true
             )
         } catch {

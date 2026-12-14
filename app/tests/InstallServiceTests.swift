@@ -1,12 +1,30 @@
 import Foundation
 
+private nonisolated final class TestFileManager: FileManager, @unchecked Sendable {
+    override func url(
+        for directory: FileManager.SearchPathDirectory, in domain: FileManager.SearchPathDomainMask,
+        appropriateFor url: URL?, create shouldCreate: Bool
+    ) throws -> URL {
+        // Require an existing reference even on systems that don't create it as a side effect.
+        if directory == .itemReplacementDirectory, url.map({ fileExists(atPath: $0.path) }) != true {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        return try super.url(for: directory, in: domain, appropriateFor: url, create: shouldCreate)
+    }
+
+    override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
+        // The initial install must not create and then replace a placeholder. Never touch the real Trash.
+        throw CocoaError(.fileWriteFileExists)
+    }
+}
+
 @main
 struct InstallServiceTests {
     private struct Failure: Error, CustomStringConvertible {
         let description: String
     }
 
-    private static let files = FileManager.default
+    private static let files = TestFileManager()
 
     static func main() async throws {
         let root = files.temporaryDirectory.appendingPathComponent("PoppyTests-\(UUID().uuidString)", isDirectory: true)
@@ -27,7 +45,7 @@ struct InstallServiceTests {
         try data.write(to: sentinel)
 
         let source = try makeApp(named: "Sample", in: root)
-        let result = try await InstallService().install(
+        let result = try await InstallService(fileManager: files).install(
             sourceURL: source,
             kind: .appBundle,
             installDirectory: destination,
