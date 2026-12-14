@@ -97,9 +97,12 @@ struct InstallServiceTests {
                     deleteAfterInstall: false
                 ) { _ in }
                 throw Failure(description: "Accepted invalid app \(name)")
-            } catch InstallServiceError.noAppFound {
-                try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
+            } catch InstallServiceError.noAppFound where source != linked {
+                // Invalid before the copy.
+            } catch InstallServiceError.copyFailed(let reason) where source == linked {
+                try expect(reason.contains("copied app bundle"), "Missing staged-copy failure explanation")
             }
+            try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
         }
 
         // Recheck the same path after a partial download completes.
