@@ -22,6 +22,7 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
+        try await checkStartupAndBatch(in: root)
         try await checkReadiness(in: root)
 
         // A disconnected drive can be missing when Poppy starts.
@@ -100,6 +101,44 @@ struct DownloadsWatcherTests {
         try Data([4, 5, 6]).write(to: disk, options: .atomic)
         let replaced = InstallerFileSnapshot.read(at: cached)!
         precondition(written.identity != replaced.identity && written.size == replaced.size)
+    }
+
+    private static func checkStartupAndBatch(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Startup", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let existing = folder.appendingPathComponent("Déjà vu.DMG")
+        let replacement = folder.appendingPathComponent("Replaced.dmg")
+        try Data([1]).write(to: existing)
+        try Data([2]).write(to: replacement)
+
+        let document = root.appendingPathComponent("Document.txt")
+        let archive = root.appendingPathComponent("Document.zip")
+        try Data("fixture".utf8).write(to: document)
+        let result = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", document.path, archive.path])
+        precondition(result.status == 0)
+        var detected: [String] = []
+        var changes = 0
+        var ignored = 0
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { detected.append($0.lastPathComponent) },
+            onChanged: { changes += 1 },
+            onLog: { if $0.contains("Zip ignored") { ignored += 1 } }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Do not yield after start: these files precede the first dispatch source callback.
+        try Data([3]).write(to: replacement, options: .atomic)
+        try Data([4]).write(to: folder.appendingPathComponent("Immediate.dmg"))
+        for index in 0..<12 {
+            try files.copyItem(at: archive, to: folder.appendingPathComponent("Document-\(index).zip"))
+        }
+        try await eventually("Missed files added immediately at startup or detected a preexisting item") {
+            detected.sorted() == ["Immediate.dmg", "Replaced.dmg"] && ignored == 12
+        }
+        precondition(changes > 0 && changes < 12, "Every non-app archive requested a separate list refresh")
     }
 
     private static func checkReadiness(in root: URL) async throws {

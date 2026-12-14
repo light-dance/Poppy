@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 @MainActor
@@ -6,6 +7,7 @@ final class DownloadsWatcher {
     private let onDetected: @MainActor (URL) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
+    private var initialInodes: [String: ino_t]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var scanTask: Task<Void, Never>?
@@ -47,6 +49,7 @@ final class DownloadsWatcher {
             task.cancel()
         }
         readinessTasks.removeAll()
+        initialInodes = nil
         knownInstallables.removeAll()
     }
 
@@ -62,6 +65,11 @@ final class DownloadsWatcher {
         )
         let id = UUID()
         observationID = id
+        source.setRegistrationHandler { [weak self] in
+            // Close the registration window even if a file arrived before the first event.
+            guard let self, self.observationID == id, self.source != nil else { return }
+            self.scheduleScan()
+        }
         source.setEventHandler { [weak self] in
             guard let self, self.observationID == id, let source = self.source else { return }
             if !source.data.isDisjoint(with: invalidationEvents) {
@@ -75,14 +83,36 @@ final class DownloadsWatcher {
         self.source = source
         source.resume()
 
-        guard let existing = Self.currentInstallables(in: downloadsURL) else {
+        guard let existing = initialInstallerInodes() else {
             source.cancel()
             self.source = nil
             return false
         }
-        knownInstallables = existing
-        onLog("Seeded \(knownInstallables.count) existing installable file(s)")
+        initialInodes = existing
+        onLog("Seeded \(existing.count) existing installable file(s)")
         return true
+    }
+
+    /// Establish the startup boundary before returning from start(). Directory entries already
+    /// include inode numbers, so the main thread needs no per-file URL creation or metadata reads.
+    private func initialInstallerInodes() -> [String: ino_t]? {
+        guard let directory = opendir(downloadsURL.path) else { return nil }
+        defer { closedir(directory) }
+        var result = [String: ino_t]()
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else { return errno == 0 ? result : nil }
+            let length = Int(entry.pointee.d_namlen)
+            guard length > 0 else { continue }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
+                String(decoding: UnsafeRawBufferPointer(start: pointer, count: length), as: UTF8.self)
+            }
+            guard !name.hasPrefix("."), let dot = name.lastIndex(of: "."),
+                  let kind = InstallableKind(pathExtension: String(name[name.index(after: dot)...])) else { continue }
+            let type = entry.pointee.d_type
+            guard type == DT_UNKNOWN || type == (kind == .appBundle ? DT_DIR : DT_REG) else { continue }
+            result[name] = entry.pointee.d_ino
+        }
     }
 
     private func reconnect() {
@@ -140,9 +170,18 @@ final class DownloadsWatcher {
     }
 
     private func scanForReadyInstallables(_ current: [URL: InstallerFileSnapshot]) {
-        let previous = knownInstallables
-        guard current != previous else { return }
+        var previous = knownInstallables
         knownInstallables = current
+        if let initialInodes {
+            self.initialInodes = nil
+            previous = current.filter { url, file in
+                guard let inode = initialInodes[url.lastPathComponent] else { return false }
+                return inode == 0 || inode == file.identity.inode
+            }
+            guard previous.count != current.count || previous.count != initialInodes.count else { return }
+        } else if current == previous {
+            return
+        }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
@@ -211,12 +250,16 @@ final class DownloadsWatcher {
                 guard let self, !Task.isCancelled else { return }
                 // The file may have changed during ZIP inspection. Never enqueue its stale result.
                 guard InstallerFileSnapshot.read(at: url) == sample.file else { continue }
+                // The initial directory scan already refreshed the list. Only request another
+                // coalesced scan if this file continued changing after that observation.
+                if self.knownInstallables[url] != sample.file {
+                    self.scheduleScan()
+                }
                 if shouldDetect {
                     self.onLog("Detected installer: \(url.lastPathComponent)")
                     self.onDetected(url)
                 } else {
                     self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
-                    self.onChanged()
                 }
                 return
             }
