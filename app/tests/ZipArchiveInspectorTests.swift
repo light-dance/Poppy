@@ -28,6 +28,13 @@ struct ZipArchiveInspectorTests {
         let escaped = try await archive("Escaped.zip", in: root, entries: ["\(escapedName)/Contents/Info.plist"])
         try await expectEntry(escapedName, in: escaped, root: root)
 
+        let layouts = ["Contents/iNfO.PLisT", "Info.plist", "Resources/Info.plist", "Support Files/Info.plist"]
+        for (index, location) in layouts.enumerated() {
+            let name = index == 0 ? "Mixed 👩‍💻.app" : "Legacy.app"
+            let layout = try await archive("Layout-\(index).zip", in: root, entries: ["\(name)/\(location)"])
+            try await expectEntry(name, in: layout, root: root, metadataPath: location)
+        }
+
         let mixed = try await archive("Mixed.zip", in: root, entries: [
             "Uninstall.app/Contents/Info.plist",
             "Download/Main.app/Contents/Info.plist",
@@ -45,7 +52,8 @@ struct ZipArchiveInspectorTests {
         let metadata = try await archive("Metadata.zip", in: root, entries: [
             "__MACOSX/Resource.app/Contents/Info.plist",
             "Folder.app/Contents/Helpers/Helper.app/Contents/Info.plist",
-            "Folder.app/Notes.txt"
+            "Folder.app/Notes.txt",
+            "Documents.app/Readme/Info.plist"
         ])
         try await expectEntry(nil, in: metadata, root: root)
 
@@ -78,7 +86,9 @@ struct ZipArchiveInspectorTests {
         return archive
     }
 
-    private static func expectEntry(_ expected: String?, in archive: URL, root: URL) async throws {
+    private static func expectEntry(
+        _ expected: String?, in archive: URL, root: URL, metadataPath: String = "Contents/Info.plist"
+    ) async throws {
         let actual = try await ZipArchiveInspector.findAppEntry(in: archive)
         guard actual == expected else {
             throw Failure(description: "\(archive.lastPathComponent): expected \(expected ?? "no app"), got \(actual ?? "no app")")
@@ -88,7 +98,7 @@ struct ZipArchiveInspectorTests {
         // The listing must match the path ditto will create, including Unicode normalization.
         let output = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let result = try await Shell.run("/usr/bin/ditto", arguments: ["-x", "-k", archive.path, output.path])
-        let metadata = output.appendingPathComponent(actual).appendingPathComponent("Contents/Info.plist")
+        let metadata = output.appendingPathComponent(actual).appendingPathComponent(metadataPath)
         guard result.status == 0, files.fileExists(atPath: metadata.path) else {
             throw Failure(description: "Missing extracted app at \(actual)")
         }
