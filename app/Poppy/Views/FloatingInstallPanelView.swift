@@ -393,8 +393,12 @@ struct FloatingInstallPanelView: View {
             job.sourceURL.lastPathComponent
         case .installing(let step):
             step
-        case .installed:
-            "Downloads Cleaned Up"
+        case .installed(_, let cleanup):
+            switch cleanup {
+            case .trashed: "Downloads Cleaned Up"
+            case .kept: "Installer Kept"
+            case .failed: "Couldn’t Clean Up Download"
+            }
         case .failed(let message):
             message
         }

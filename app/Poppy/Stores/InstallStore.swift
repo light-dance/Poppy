@@ -421,7 +421,10 @@ final class InstallStore: ObservableObject {
                 for warning in result.warnings {
                     addDiagnosticLog("Install warning for \(appName): \(warning)")
                 }
-                updateJob(jobID, appName: appName, state: .installed(appURL: result.appURL))
+                updateJob(
+                    jobID, appName: appName,
+                    state: .installed(appURL: result.appURL, cleanup: result.sourceCleanup)
+                )
                 addRecord(
                     appName: appName,
                     sourceName: job.sourceURL.lastPathComponent,
@@ -554,7 +557,7 @@ final class InstallStore: ObservableObject {
     }
 
     func openInstalledApp() {
-        guard case .installed(let appURL) = currentJob?.state else { return }
+        guard case .installed(let appURL, _) = currentJob?.state else { return }
         NSWorkspace.shared.open(appURL)
         advanceToNextJob()
     }
@@ -1102,7 +1105,7 @@ final class InstallStore: ObservableObject {
         switch currentJob?.state {
         case .installing(let step):
             return .installing(step, startedAt: currentJob?.startedAt)
-        case .some(.installed(let appURL)):
+        case .some(.installed(let appURL, _)):
             return .installed(appURL: appURL, installedAt: installedDate(for: sourceURL))
         default:
             return nil

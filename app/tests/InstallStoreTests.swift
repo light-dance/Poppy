@@ -35,6 +35,37 @@ struct InstallStoreTests {
         try testSampleNotifications(in: root, defaults: defaults)
         try await testReplacedInstallers(in: root, defaults: defaults)
         try await testCleanup(in: root, defaults: defaults)
+        try await testKeptInstaller(in: root, defaults: defaults)
+    }
+
+    private static func testKeptInstaller(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Source", isDirectory: true)
+        let source = folder.appendingPathComponent("Sample.app", isDirectory: true)
+        let contents = source.appendingPathComponent("Contents", isDirectory: true)
+        let executable = contents.appendingPathComponent("MacOS/Sample")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": "Sample"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        try Data("inert".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setInstallFolder(destination)
+        store.setWatchedFolder(folder)
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
+        try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        store.installNow(item)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.records.isEmpty && .now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard case .installed(let url, .kept) = store.currentJob?.state else {
+            throw Failure(description: "The success notification did not report the retained installer")
+        }
+        try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
+                   "Expected both the download and installed copy")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
