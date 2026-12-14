@@ -8,6 +8,7 @@ final class FloatingInstallPanelController {
     private static let maximumPanelSize = NSSize(width: 500, height: 62)
     private static let screenPadding: CGFloat = 24
     private var panel: NSPanel?
+    private var presentationID: UUID?
     private var cancellable: AnyCancellable?
     private var notificationPosition: NotificationPosition
 
@@ -40,17 +41,27 @@ final class FloatingInstallPanelController {
             panel = makePanel()
         }
 
-        let hostingController = NSHostingController(
-            rootView: FloatingInstallPanelView(job: job, store: store)
-        )
+        let hostingController = NSHostingController(rootView: makeContent(for: job, store: store))
         panel?.contentViewController = hostingController
         updatePanelSize(for: hostingController)
         positionPanel()
         panel?.orderFrontRegardless()
     }
 
+    private func makeContent(for job: InstallJob, store: InstallStore) -> FloatingInstallPanelView {
+        // A preempted prompt can return with the same job ID. Its old timers must stay invalid.
+        let id = UUID()
+        presentationID = id
+        return FloatingInstallPanelView(job: job) { [weak self, weak store] in
+            guard self?.presentationID == id, store?.currentJob == job else { return nil }
+            return store
+        }
+    }
+
     private func close() {
+        presentationID = nil
         panel?.orderOut(nil)
+        panel?.contentViewController = nil
     }
 
     private func makePanel() -> NSPanel {

@@ -2,7 +2,8 @@ import SwiftUI
 
 struct FloatingInstallPanelView: View {
     let job: InstallJob
-    @ObservedObject var store: InstallStore
+    let currentStore: () -> InstallStore?
+    @AppStorage(AutoInstallDetectedApplications.storageKey) private var automaticallyInstallDetectedApplications = false
     @AppStorage(NotificationDismissalDelay.storageKey) private var notificationDismissalDelayValue = NotificationDismissalDelay.after15Seconds.rawValue
     @Environment(\.colorScheme) private var colorScheme
     @State private var notificationCountdownStart = Date()
@@ -26,7 +27,7 @@ struct FloatingInstallPanelView: View {
     private var approvalView: some View {
         HStack(spacing: 12) {
             Button {
-                store.cancelCurrentInstall()
+                currentStore()?.cancelCurrentInstall()
             } label: {
                 approvalDismissButtonLabel
             }
@@ -48,7 +49,7 @@ struct FloatingInstallPanelView: View {
             .layoutPriority(1)
 
             Button {
-                store.approveCurrentInstall()
+                currentStore()?.approveCurrentInstall()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down")
@@ -73,28 +74,22 @@ struct FloatingInstallPanelView: View {
         .frame(minHeight: 62)
         .background(capsuleBackground)
         .fixedSize(horizontal: true, vertical: true)
-        .onAppear {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: job.id) {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: notificationDismissalDelayValue) {
-            notificationCountdownStart = Date()
-        }
         .task(id: approvalDismissalTaskID) {
+            notificationCountdownStart = Date()
             if let seconds = approvalAutoInstallSeconds {
-                try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-                guard !Task.isCancelled else { return }
-                store.approveCurrentInstall()
+                try? await Task.sleep(for: .seconds(seconds))
+                // A settings change can arrive before SwiftUI cancels the previous task.
+                guard !Task.isCancelled,
+                      UserDefaults.standard.bool(forKey: AutoInstallDetectedApplications.storageKey) else { return }
+                currentStore()?.approveCurrentInstall()
                 return
             }
 
             guard let seconds = notificationDismissalDelay.seconds else { return }
 
-            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
-            store.cancelCurrentInstall()
+            currentStore()?.cancelCurrentInstall()
         }
     }
 
@@ -149,7 +144,7 @@ struct FloatingInstallPanelView: View {
         HStack(spacing: 12) {
             if isFailed {
                 Button {
-                    store.dismissCurrentJob()
+                    currentStore()?.dismissCurrentJob()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
@@ -195,7 +190,7 @@ struct FloatingInstallPanelView: View {
     private var installingView: some View {
         HStack(spacing: 12) {
             Button {
-                store.cancelCurrentInstall()
+                currentStore()?.cancelCurrentInstall()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 15, weight: .bold, design: .rounded))
@@ -232,7 +227,7 @@ struct FloatingInstallPanelView: View {
     private var installedView: some View {
         HStack(spacing: 12) {
             Button {
-                store.dismissCurrentJob()
+                currentStore()?.dismissCurrentJob()
             } label: {
                 installedDismissButtonLabel
             }
@@ -254,7 +249,7 @@ struct FloatingInstallPanelView: View {
             .layoutPriority(1)
 
             Button {
-                store.openInstalledApp()
+                currentStore()?.openInstalledApp()
             } label: {
                 Text("Open")
                     .font(.system(.headline, design: .rounded, weight: .semibold))
@@ -270,21 +265,13 @@ struct FloatingInstallPanelView: View {
         .frame(minHeight: 62)
         .background(capsuleBackground)
         .fixedSize(horizontal: true, vertical: true)
-        .onAppear {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: job.id) {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: notificationDismissalDelayValue) {
-            notificationCountdownStart = Date()
-        }
         .task(id: installedDismissalTaskID) {
+            notificationCountdownStart = Date()
             guard let seconds = notificationDismissalDelay.seconds else { return }
 
-            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
-            store.dismissCurrentJob()
+            currentStore()?.dismissCurrentJob()
         }
     }
 
@@ -327,7 +314,7 @@ struct FloatingInstallPanelView: View {
     }
 
     private var approvalAutoInstallSeconds: Int? {
-        guard case .autoInstall(let seconds) = job.approvalBehavior else {
+        guard automaticallyInstallDetectedApplications, case .autoInstall(let seconds) = job.approvalBehavior else {
             return nil
         }
 
@@ -362,7 +349,7 @@ struct FloatingInstallPanelView: View {
             InstallingSpinner(size: 40)
         case .installed:
             Button {
-                store.openInstalledApp()
+                currentStore()?.openInstalledApp()
             } label: {
                 Text("Open")
                     .font(.system(.headline, design: .rounded, weight: .semibold))
@@ -374,7 +361,7 @@ struct FloatingInstallPanelView: View {
             .keyboardShortcut(.defaultAction)
         case .failed:
             Button {
-                store.dismissCurrentJob()
+                currentStore()?.dismissCurrentJob()
             } label: {
                 Text("Dismiss")
                     .font(.system(.headline, design: .rounded, weight: .semibold))
