@@ -32,6 +32,8 @@ struct InstallServiceTests {
         defer { try? files.removeItem(at: root) }
 
         try await testStaging(in: root)
+        try await testInvalidBundles(in: root)
+        try await testZip(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -58,6 +60,58 @@ struct InstallServiceTests {
         try expect(try Data(contentsOf: sentinel) == data, "A different install's staging folder was changed")
         let contents = try files.contentsOfDirectory(atPath: destination.path)
         try expect(contents.count == 3, "Unexpected files left in the install folder")
+    }
+
+    private static func testInvalidBundles(in root: URL) async throws {
+        let plain = root.appendingPathComponent("Plain.app")
+        try Data("not an app".utf8).write(to: plain)
+        let empty = root.appendingPathComponent("Empty.app", isDirectory: true)
+        try files.createDirectory(at: empty, withIntermediateDirectories: false)
+        let link = root.appendingPathComponent("Shortcut.app")
+        try files.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("Sample.app"))
+        let partial = try makeApp(named: "Partial", in: root)
+        try files.removeItem(at: partial.appendingPathComponent("Contents/MacOS/Partial"))
+
+        // The source works but its absolute link still points back to the download after copying.
+        let linked = try makeApp(named: "Linked", in: root)
+        let executable = linked.appendingPathComponent("Contents/MacOS/Linked")
+        let target = linked.appendingPathComponent("Contents/MacOS/Target")
+        try files.moveItem(at: executable, to: target)
+        try files.createSymbolicLink(at: executable, withDestinationURL: target)
+
+        let destination = root.appendingPathComponent("Protected", isDirectory: true)
+        for source in [plain, empty, link, partial, linked] {
+            let name = source.deletingPathExtension().lastPathComponent
+            let existing = try makeApp(named: name, in: destination)
+            let marker = existing.appendingPathComponent("original")
+            try Data().write(to: marker)
+            do {
+                _ = try await InstallService(fileManager: files).install(
+                    sourceURL: source,
+                    kind: .appBundle,
+                    installDirectory: destination,
+                    deleteAfterInstall: false
+                ) { _ in }
+                throw Failure(description: "Accepted invalid app \(name)")
+            } catch InstallServiceError.noAppFound {
+                try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
+            }
+        }
+    }
+
+    private static func testZip(in root: URL) async throws {
+        let source = try makeApp(named: "Zipped", in: root)
+        let zip = root.appendingPathComponent("Archive.zip")
+        let archive = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", "--keepParent", source.path, zip.path])
+        try expect(archive.status == 0, "Could not create the ZIP fixture")
+        let result = try await InstallService(fileManager: files).install(
+            sourceURL: zip,
+            kind: .zipArchive,
+            installDirectory: root.appendingPathComponent("Extracted", isDirectory: true),
+            deleteAfterInstall: false
+        ) { _ in }
+        try expect(result.appURL.lastPathComponent == "Zipped.app", "Expected a valid extracted app")
+        try expect(files.fileExists(atPath: zip.path), "Expected the original ZIP to be kept")
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.

@@ -187,10 +187,7 @@ nonisolated final class InstallService: Sendable {
         try await extractArchive(zipURL, to: extractionDirectory)
 
         let sourceApp = extractionDirectory.appendingPathComponent(appEntry, isDirectory: true).standardizedFileURL
-        guard
-            sourceApp.path.hasPrefix(extractionDirectory.path + "/"),
-            fileManager.fileExists(atPath: sourceApp.path)
-        else {
+        guard contains(sourceApp, in: extractionDirectory) else {
             throw InstallServiceError.archiveExtractFailed("The ZIP archive did not contain the expected app bundle.")
         }
 
@@ -211,6 +208,7 @@ nonisolated final class InstallService: Sendable {
 
     /// Stage on the destination volume so the final move never needs a second copy.
     private func placeApp(_ sourceApp: URL, in installDirectory: URL, moveSource: Bool) async throws -> URL {
+        guard isApplicationBundle(sourceApp) else { throw InstallServiceError.noAppFound }
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
 
@@ -244,7 +242,9 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
 
-        // Checked after the (possibly long) copy so an app launched meanwhile isn't replaced underneath itself.
+        // Check the actual copy before touching an existing installation. A source can
+        // change during the copy or contain links that no longer work after the move.
+        guard isApplicationBundle(stagedApp) else { throw InstallServiceError.noAppFound }
         if await isRunning(destinationApp) {
             throw InstallServiceError.appRunning(appName)
         }
@@ -269,6 +269,30 @@ nonisolated final class InstallService: Sendable {
         }
 
         return destinationApp
+    }
+
+    private func contains(_ item: URL, in directory: URL) -> Bool {
+        var relationship: FileManager.URLRelationship = .other
+        try? fileManager.getRelationship(&relationship, ofDirectoryAt: directory, toItemAt: item.resolvingSymlinksInPath())
+        return relationship == .contains
+    }
+
+    /// Check bundle structure without loading any executable code. A regular file,
+    /// link or partially copied directory named *.app must never replace a working app.
+    private func isApplicationBundle(_ url: URL) -> Bool {
+        guard
+            url.pathExtension.lowercased() == "app",
+            let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+            attributes[.type] as? FileAttributeType == .typeDirectory,
+            let bundle = Bundle(url: url),
+            let info = bundle.infoDictionary, !info.isEmpty,
+            info["CFBundlePackageType"] == nil || info["CFBundlePackageType"] as? String == "APPL",
+            let executable = bundle.executableURL?.resolvingSymlinksInPath(),
+            contains(executable, in: url),
+            (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+            fileManager.isExecutableFile(atPath: executable.path)
+        else { return false }
+        return true
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
@@ -401,20 +425,18 @@ nonisolated final class InstallService: Sendable {
             .joined(separator: "\n")
     }
 
-    /// Picks the shallowest app, skipping uninstallers and symlinks unless nothing else is available.
+    /// Picks the shallowest valid app, skipping uninstallers unless nothing else is available.
     private func findApp(in mountPoint: URL) throws -> URL {
         guard let enumerator = fileManager.enumerator(
             at: mountPoint,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             throw InstallServiceError.noAppFound
         }
 
         var apps: [(url: URL, depth: Int)] = []
-        for case let url as URL in enumerator
-        where url.pathExtension.lowercased() == "app"
-            && (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true {
+        for case let url as URL in enumerator where isApplicationBundle(url) {
             apps.append((url, enumerator.level))
         }
 
