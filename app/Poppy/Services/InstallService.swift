@@ -59,6 +59,7 @@ nonisolated struct InstallResult: Sendable {
 nonisolated final class InstallService: Sendable {
     private struct Source: Sendable {
         let url: URL
+        let kind: InstallableKind
         let snapshot: InstallerFileSnapshot
         let executable: InstallerFileSnapshot?
 
@@ -71,6 +72,7 @@ nonisolated final class InstallService: Sendable {
                 throw kind == .appBundle ? InstallServiceError.noAppFound : InstallServiceError.missingFile(url)
             }
             self.url = url
+            self.kind = kind
             self.snapshot = snapshot
             if kind == .appBundle {
                 guard let app = AppBundleMetadata.executableURL(in: url),
@@ -84,7 +86,14 @@ nonisolated final class InstallService: Sendable {
         }
 
         var isUnchanged: Bool {
-            guard InstallerFileSnapshot.read(at: url) == snapshot else { return false }
+            guard let current = InstallerFileSnapshot.read(at: url) else { return false }
+            // Mounting even a read-only image updates its metadata change time on
+            // macOS. Keep checking identity, content modification time and length.
+            if kind == .diskImage {
+                return current.isRegularFile && current.identity == snapshot.identity
+                    && current.modificationDate == snapshot.modificationDate && current.size == snapshot.size
+            }
+            guard current == snapshot else { return false }
             guard let executable else { return true }
             guard let app = AppBundleMetadata.executableURL(in: url) else { return false }
             return InstallerFileSnapshot.read(at: app) == executable
