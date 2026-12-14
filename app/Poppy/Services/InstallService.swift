@@ -49,7 +49,12 @@ nonisolated struct InstallResult: Sendable {
 }
 
 nonisolated final class InstallService: Sendable {
-    private var fileManager: FileManager { .default }
+    private let fileManagerOverride: (FileManager & Sendable)?
+    private var fileManager: FileManager { fileManagerOverride ?? .default }
+
+    init(fileManager: (FileManager & Sendable)? = nil) {
+        fileManagerOverride = fileManager
+    }
 
     @concurrent
     func install(
@@ -182,10 +187,7 @@ nonisolated final class InstallService: Sendable {
         try await extractArchive(zipURL, to: extractionDirectory)
 
         let sourceApp = extractionDirectory.appendingPathComponent(appEntry, isDirectory: true).standardizedFileURL
-        guard
-            sourceApp.path.hasPrefix(extractionDirectory.path + "/"),
-            fileManager.fileExists(atPath: sourceApp.path)
-        else {
+        guard contains(sourceApp, in: extractionDirectory) else {
             throw InstallServiceError.archiveExtractFailed("The ZIP archive did not contain the expected app bundle.")
         }
 
@@ -204,21 +206,33 @@ nonisolated final class InstallService: Sendable {
         return InstallResult(appURL: destinationApp, warnings: warnings)
     }
 
-    /// Stages the new app next to its destination, then swaps it in so a failed copy never removes the existing app.
+    /// Stage on the destination volume so the final move never needs a second copy.
     private func placeApp(_ sourceApp: URL, in installDirectory: URL, moveSource: Bool) async throws -> URL {
+        guard isApplicationBundle(sourceApp) else { throw InstallServiceError.noAppFound }
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
 
-        removeStaleStagingDirectories(in: installDirectory)
-        let stagingDirectory = installDirectory
-            .appendingPathComponent(".poppy-staging-\(UUID().uuidString)", isDirectory: true)
+        // Let macOS allocate an independent temporary folder for this install. A filename
+        // prefix alone cannot establish ownership of leftovers, especially across processes.
+        let stagingDirectory: URL
+        do {
+            stagingDirectory = try fileManager.url(
+                for: .itemReplacementDirectory,
+                in: .userDomainMask,
+                // Foundation's adjacent-folder fallback can create a missing directory
+                // passed here. Use the existing folder, never the new .app path.
+                appropriateFor: installDirectory,
+                create: true
+            )
+        } catch {
+            throw InstallServiceError.copyFailed(error.localizedDescription)
+        }
         let stagedApp = stagingDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
         defer {
             try? fileManager.removeItem(at: stagingDirectory)
         }
 
         do {
-            try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: false)
             if moveSource {
                 try fileManager.moveItem(at: sourceApp, to: stagedApp)
             } else {
@@ -228,7 +242,9 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
 
-        // Checked after the (possibly long) copy so an app launched meanwhile isn't replaced underneath itself.
+        // Check the actual copy before touching an existing installation. A source can
+        // change during the copy or contain links that no longer work after the move.
+        guard isApplicationBundle(stagedApp) else { throw InstallServiceError.noAppFound }
         if await isRunning(destinationApp) {
             throw InstallServiceError.appRunning(appName)
         }
@@ -255,12 +271,14 @@ nonisolated final class InstallService: Sendable {
         return destinationApp
     }
 
-    /// Removes staging folders left behind if Poppy quit mid-install. Installs are serialized, so none are in use.
-    private func removeStaleStagingDirectories(in installDirectory: URL) {
-        let contents = (try? fileManager.contentsOfDirectory(at: installDirectory, includingPropertiesForKeys: nil)) ?? []
-        for url in contents where url.lastPathComponent.hasPrefix(".poppy-staging-") {
-            try? fileManager.removeItem(at: url)
-        }
+    private func contains(_ item: URL, in directory: URL) -> Bool {
+        var relationship: FileManager.URLRelationship = .other
+        try? fileManager.getRelationship(&relationship, ofDirectoryAt: directory, toItemAt: item.resolvingSymlinksInPath())
+        return relationship == .contains
+    }
+
+    private func isApplicationBundle(_ url: URL) -> Bool {
+        AppBundleMetadata.executableURL(in: url) != nil
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
@@ -393,20 +411,18 @@ nonisolated final class InstallService: Sendable {
             .joined(separator: "\n")
     }
 
-    /// Picks the shallowest app, skipping uninstallers and symlinks unless nothing else is available.
+    /// Picks the shallowest valid app, skipping uninstallers unless nothing else is available.
     private func findApp(in mountPoint: URL) throws -> URL {
         guard let enumerator = fileManager.enumerator(
             at: mountPoint,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             throw InstallServiceError.noAppFound
         }
 
         var apps: [(url: URL, depth: Int)] = []
-        for case let url as URL in enumerator
-        where url.pathExtension.lowercased() == "app"
-            && (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true {
+        for case let url as URL in enumerator where isApplicationBundle(url) {
             apps.append((url, enumerator.level))
         }
 

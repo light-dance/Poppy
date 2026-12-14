@@ -1,0 +1,145 @@
+import Foundation
+
+private nonisolated final class TestFileManager: FileManager, @unchecked Sendable {
+    override func url(
+        for directory: FileManager.SearchPathDirectory, in domain: FileManager.SearchPathDomainMask,
+        appropriateFor url: URL?, create shouldCreate: Bool
+    ) throws -> URL {
+        // Require an existing reference even on systems that don't create it as a side effect.
+        if directory == .itemReplacementDirectory, url.map({ fileExists(atPath: $0.path) }) != true {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        return try super.url(for: directory, in: domain, appropriateFor: url, create: shouldCreate)
+    }
+
+    override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
+        // The initial install must not create and then replace a placeholder. Never touch the real Trash.
+        throw CocoaError(.fileWriteFileExists)
+    }
+}
+
+@main
+struct InstallServiceTests {
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private static let files = TestFileManager()
+
+    static func main() async throws {
+        let root = files.temporaryDirectory.appendingPathComponent("PoppyTests-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+
+        try await testStaging(in: root)
+        try await testInvalidBundles(in: root)
+        try await testZip(in: root)
+    }
+
+    private static func testStaging(in root: URL) async throws {
+        let destination = root.appendingPathComponent("Install", isDirectory: true)
+        let notes = destination.appendingPathComponent(".poppy-staging-notes")
+        let otherInstall = destination.appendingPathComponent(".poppy-staging-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: otherInstall, withIntermediateDirectories: true)
+        let sentinel = otherInstall.appendingPathComponent("in-progress")
+        let data = Data("keep me".utf8)
+        try data.write(to: notes)
+        try data.write(to: sentinel)
+
+        let source = try makeApp(named: "Sample", in: root)
+        let result = try await InstallService(fileManager: files).install(
+            sourceURL: source,
+            kind: .appBundle,
+            installDirectory: destination,
+            deleteAfterInstall: false
+        ) { _ in }
+
+        try expect(files.fileExists(atPath: source.path), "The source should be kept")
+        try expect(files.fileExists(atPath: result.appURL.path), "The staged app should be installed")
+        try expect(try Data(contentsOf: notes) == data, "Unrelated hidden file was changed")
+        try expect(try Data(contentsOf: sentinel) == data, "A different install's staging folder was changed")
+        let contents = try files.contentsOfDirectory(atPath: destination.path)
+        try expect(contents.count == 3, "Unexpected files left in the install folder")
+    }
+
+    private static func testInvalidBundles(in root: URL) async throws {
+        let plain = root.appendingPathComponent("Plain.app")
+        try Data("not an app".utf8).write(to: plain)
+        let empty = root.appendingPathComponent("Empty.app", isDirectory: true)
+        try files.createDirectory(at: empty, withIntermediateDirectories: false)
+        let link = root.appendingPathComponent("Shortcut.app")
+        try files.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("Sample.app"))
+        let partial = try makeApp(named: "Partial", in: root)
+        try files.removeItem(at: partial.appendingPathComponent("Contents/MacOS/Partial"))
+        let truncated = try makeApp(named: "Truncated", in: root)
+        let emptyExecutable = truncated.appendingPathComponent("Contents/MacOS/Truncated")
+        try Data().write(to: emptyExecutable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: emptyExecutable.path)
+
+        // The source works but its absolute link still points back to the download after copying.
+        let linked = try makeApp(named: "Linked", in: root)
+        let executable = linked.appendingPathComponent("Contents/MacOS/Linked")
+        let target = linked.appendingPathComponent("Contents/MacOS/Target")
+        try files.moveItem(at: executable, to: target)
+        try files.createSymbolicLink(at: executable, withDestinationURL: target)
+
+        let destination = root.appendingPathComponent("Protected", isDirectory: true)
+        for source in [plain, empty, link, partial, truncated, linked] {
+            let name = source.deletingPathExtension().lastPathComponent
+            let existing = try makeApp(named: name, in: destination)
+            let marker = existing.appendingPathComponent("original")
+            try Data().write(to: marker)
+            do {
+                _ = try await InstallService(fileManager: files).install(
+                    sourceURL: source,
+                    kind: .appBundle,
+                    installDirectory: destination,
+                    deleteAfterInstall: false
+                ) { _ in }
+                throw Failure(description: "Accepted invalid app \(name)")
+            } catch InstallServiceError.noAppFound {
+                try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
+            }
+        }
+
+        // Recheck the same path after a partial download completes.
+        _ = try makeApp(named: "Empty", in: root)
+        try expect(AppBundleMetadata.executableURL(in: empty) != nil, "Completed download still looks incomplete")
+        try files.removeItem(at: empty.appendingPathComponent("Contents/Info.plist"))
+        try expect(AppBundleMetadata.executableURL(in: empty) == nil, "Stale metadata accepted after removal")
+    }
+
+    private static func testZip(in root: URL) async throws {
+        let source = try makeApp(named: "Zipped", in: root)
+        let zip = root.appendingPathComponent("Archive.zip")
+        let archive = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", "--keepParent", source.path, zip.path])
+        try expect(archive.status == 0, "Could not create the ZIP fixture")
+        let result = try await InstallService(fileManager: files).install(
+            sourceURL: zip,
+            kind: .zipArchive,
+            installDirectory: root.appendingPathComponent("Extracted", isDirectory: true),
+            deleteAfterInstall: false
+        ) { _ in }
+        try expect(result.appURL.lastPathComponent == "Zipped.app", "Expected a valid extracted app")
+        try expect(files.fileExists(atPath: zip.path), "Expected the original ZIP to be kept")
+    }
+
+    // An inert bundle with realistic metadata. Tests never launch it.
+    private static func makeApp(named name: String, in parent: URL) throws -> URL {
+        let app = parent.appendingPathComponent("\(name).app", isDirectory: true)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let bin = contents.appendingPathComponent("MacOS", isDirectory: true)
+        try files.createDirectory(at: bin, withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": name, "CFBundlePackageType": "APPL", "CFBundleIdentifier": "test.poppy.\(name)"]
+        let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = bin.appendingPathComponent(name)
+        try Data("fixture".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        return app
+    }
+
+    private static func expect(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw Failure(description: message) }
+    }
+}

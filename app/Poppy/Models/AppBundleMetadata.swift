@@ -1,0 +1,35 @@
+import Foundation
+
+nonisolated enum AppBundleMetadata {
+    /// Read the current files without loading code. Bundle(url:) can keep returning the
+    /// first metadata it saw for a path, even after an incomplete download finishes.
+    static func executableURL(in appURL: URL) -> URL? {
+        let files = FileManager.default
+        guard
+            appURL.pathExtension.lowercased() == "app",
+            let app = try? files.attributesOfItem(atPath: appURL.path),
+            app[.type] as? FileAttributeType == .typeDirectory,
+            let info = CFBundleCopyInfoDictionaryForURL(appURL as CFURL) as? [String: Any], !info.isEmpty,
+            info["CFBundlePackageType"] == nil || info["CFBundlePackageType"] as? String == "APPL"
+        else { return nil }
+
+        let name = info["CFBundleExecutable"] as? String ?? appURL.deletingPathExtension().lastPathComponent
+        guard !name.isEmpty, !name.contains("/"), !name.utf8.contains(0) else { return nil }
+        let hasContents = files.fileExists(atPath: appURL.appendingPathComponent("Contents/Info.plist").path)
+        let directory = hasContents ? appURL.appendingPathComponent("Contents/MacOS", isDirectory: true) : appURL
+        let executable = directory.appendingPathComponent(name, isDirectory: false).resolvingSymlinksInPath()
+
+        // Relative links inside the bundle can work. Links back to a download or
+        // mounted image will break as soon as the installer is cleaned up.
+        var relationship: FileManager.URLRelationship = .other
+        try? files.getRelationship(&relationship, ofDirectoryAt: appURL.resolvingSymlinksInPath(), toItemAt: executable)
+        guard
+            relationship == .contains,
+            let attributes = try? files.attributesOfItem(atPath: executable.path),
+            attributes[.type] as? FileAttributeType == .typeRegular,
+            let size = attributes[.size] as? NSNumber, size.int64Value > 0,
+            files.isExecutableFile(atPath: executable.path)
+        else { return nil }
+        return executable
+    }
+}
