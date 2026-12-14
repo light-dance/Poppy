@@ -466,7 +466,8 @@ final class InstallStore: ObservableObject {
                     sourceURL: job.sourceURL,
                     kind: job.kind,
                     installDirectory: installDirectory,
-                    deleteAfterInstall: deleteAfterInstall
+                    deleteAfterInstall: deleteAfterInstall,
+                    expectedSourceIdentity: job.sourceIdentity
                 ) { [weak self] message in
                     self?.updateJob(job.id, state: .installing(message))
                 }
