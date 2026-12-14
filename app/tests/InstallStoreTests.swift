@@ -31,6 +31,7 @@ struct InstallStoreTests {
 
         try testHidesAcrossFolders(in: root, defaults: defaults)
         try await testSwitchDuringInstall(in: root, defaults: defaults)
+        try testRefreshDisconnectedFolder(in: root, defaults: defaults)
         try testSampleNotifications(in: root, defaults: defaults)
     }
 
@@ -65,6 +66,21 @@ struct InstallStoreTests {
                    "A debug action affected a real prompt with the same filename")
         store.performNotificationAction(for: prompt) { $0.cancelCurrentInstall() }
         try expect(store.currentJob == nil && store.records.count == 1, "Lost the real prompt's action")
+    }
+
+    private static func testRefreshDisconnectedFolder(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Initially missing", isDirectory: true)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.start()
+        defer { store.stop() }
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        store.setWatchedFolder(folder)
+        try expect(store.diagnosticLogEntries.first?.message.contains("Seeded") == true,
+                   "Reselecting an available folder did not retry the watcher immediately")
+        let count = store.diagnosticLogEntries.count
+        store.setWatchedFolder(folder)
+        try expect(store.diagnosticLogEntries.count == count, "A healthy watcher was restarted")
     }
 
     private static func testSwitchDuringInstall(in root: URL, defaults: UserDefaults) async throws {
