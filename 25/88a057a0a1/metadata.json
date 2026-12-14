@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "2588a057a0a1",
+  "strategy": "manual-commit",
+  "branch": "feat/verify-source-cleanup",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/25/88a057a0a1/0/metadata.json",
+      "transcript": "/25/88a057a0a1/0/full.jsonl",
+      "compact_transcript": "/25/88a057a0a1/0/transcript.jsonl",
+      "content_hash": "/25/88a057a0a1/0/content_hash.txt",
+      "prompt": "/25/88a057a0a1/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 2838,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 464375,
+    "output_tokens": 2101,
+    "api_call_count": 2
+  },
+  "redaction": {
+    "replacements": 274,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 274,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
