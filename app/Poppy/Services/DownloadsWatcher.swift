@@ -209,17 +209,13 @@ final class DownloadsWatcher {
     private func currentInstallables() -> [URL]? {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: downloadsURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else {
             return nil
         }
 
-        return urls.filter { url in
-            InstallableKind(url: url) != nil
-                && !url.lastPathComponent.hasSuffix(".download")
-                && !url.lastPathComponent.hasSuffix(".crdownload")
-        }
+        return urls.filter { InstallableKind.recognized(at: $0) != nil }
     }
 
     private func fileSize(for url: URL) -> Int? {
