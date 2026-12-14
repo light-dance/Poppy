@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "cc2dbcde6dfa",
+  "strategy": "manual-commit",
+  "branch": "feat/wait-for-app-resources",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/cc/2dbcde6dfa/0/metadata.json",
+      "transcript": "/cc/2dbcde6dfa/0/full.jsonl",
+      "compact_transcript": "/cc/2dbcde6dfa/0/transcript.jsonl",
+      "content_hash": "/cc/2dbcde6dfa/0/content_hash.txt",
+      "prompt": "/cc/2dbcde6dfa/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 5483,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 592981,
+    "output_tokens": 1501,
+    "api_call_count": 9
+  },
+  "redaction": {
+    "replacements": 308,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 308,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
