@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "e5385e598395",
+  "strategy": "manual-commit",
+  "branch": "feat/watch-folder-lifecycle",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/e5/385e598395/0/metadata.json",
+      "transcript": "/e5/385e598395/0/full.jsonl",
+      "compact_transcript": "/e5/385e598395/0/transcript.jsonl",
+      "content_hash": "/e5/385e598395/0/content_hash.txt",
+      "prompt": "/e5/385e598395/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 9389,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 670645,
+    "output_tokens": 2184,
+    "api_call_count": 8
+  },
+  "redaction": {
+    "replacements": 76,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 76,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
