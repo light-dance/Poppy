@@ -1,29 +1,49 @@
 import Foundation
 import ServiceManagement
 
-@MainActor
-final class LoginItemController {
+nonisolated protocol LoginItemService {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+
+extension SMAppService: LoginItemService {}
+
+// ServiceManagement calls are synchronous. Keep them serialized and off the main actor.
+actor LoginItemController {
     static let launchAtLoginKey = "launchAtLogin"
+    private let service: any LoginItemService
+
+    init(service: sending any LoginItemService = SMAppService.mainApp) {
+        self.service = service
+    }
 
     var isRegistered: Bool {
-        SMAppService.mainApp.status == .enabled
+        service.status == .enabled
     }
 
     func configureLaunchAtLogin(_ isEnabled: Bool) throws {
+        let status = service.status
         if isEnabled {
-            try registerIfNeeded()
-        } else {
-            try unregisterIfNeeded()
+            guard status != .enabled else { return }
+            // A service requiring approval is already registered. Only System Settings
+            // can grant it permission to start.
+            if status != .requiresApproval {
+                try service.register()
+            }
+            if service.status == .requiresApproval {
+                throw LoginItemError.requiresApproval
+            }
+        } else if status == .enabled || status == .requiresApproval {
+            try service.unregister()
         }
     }
+}
 
-    private func registerIfNeeded() throws {
-        guard SMAppService.mainApp.status != .enabled else { return }
-        try SMAppService.mainApp.register()
-    }
+private nonisolated enum LoginItemError: LocalizedError {
+    case requiresApproval
 
-    private func unregisterIfNeeded() throws {
-        guard SMAppService.mainApp.status != .notRegistered else { return }
-        try SMAppService.mainApp.unregister()
+    var errorDescription: String? {
+        "Allow Poppy to open at login in System Settings under General → Login Items & Extensions."
     }
 }
