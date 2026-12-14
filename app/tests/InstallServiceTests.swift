@@ -130,14 +130,22 @@ struct InstallServiceTests {
                     deleteAfterInstall: false
                 ) { _ in }
                 throw Failure(description: "Accepted invalid app \(name)")
-            } catch InstallServiceError.noAppFound {
-                try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
+            } catch InstallServiceError.noAppFound where source != linked {
+                // Invalid before the copy.
+            } catch InstallServiceError.copyFailed(let reason) where source == linked {
+                try expect(reason.contains("copied app bundle"), "Missing staged-copy failure explanation")
             }
+            try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
         }
 
         // Recheck the same path after a partial download completes.
         _ = try makeApp(named: "Empty", in: root)
         try expect(AppBundleMetadata.executableURL(in: empty) != nil, "Completed download still looks incomplete")
+        // Leave an executable at the fallback path too. Only missing metadata should reject the bundle.
+        try files.copyItem(
+            at: empty.appendingPathComponent("Contents/MacOS/Empty"),
+            to: empty.appendingPathComponent("Empty")
+        )
         try files.removeItem(at: empty.appendingPathComponent("Contents/Info.plist"))
         try expect(AppBundleMetadata.executableURL(in: empty) == nil, "Stale metadata accepted after removal")
     }
@@ -359,7 +367,8 @@ struct InstallServiceTests {
             try expect(files.fileExists(atPath: source.path), "Cleaned up a rejected installer")
         }
 
-        for id in ["TEST.POPPY.SAMENAME", nil] {
+        // Case-only change, incoming missing ID, and existing missing ID respectively.
+        for id in ["TEST.POPPY.SAMENAME", nil, "test.poppy.SameName"] {
             try setIdentifier(id)
             _ = try await service.install(
                 sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
@@ -368,6 +377,47 @@ struct InstallServiceTests {
             try Data().write(to: marker)
         }
 
+        let updatedInfo = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleExecutable": "SameName", "CFBundleIdentifier": "test.poppy.SameName",
+                               "CFBundlePackageType": "APPL", "CFBundleVersion": "2"],
+            format: .xml, options: 0
+        )
+        let updates = [
+            ("Contents/Info.plist", updatedInfo),
+            ("Contents/MacOS/SameName", Data("concurrent updater".utf8))
+        ]
+        for (path, data) in updates {
+            let file = destination.appendingPathComponent(path)
+            let updater = InstallService(fileManager: files) {
+                try? data.write(to: file)
+                return []
+            }
+            do {
+                _ = try await updater.install(
+                    sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
+                ) { _ in }
+                throw Failure(description: "Missed a concurrent edit to \(path)")
+            } catch InstallServiceError.replaceFailed(_, let message) {
+                try expect(message.contains("destination changed"), "Unexpected failure for \(path)")
+                try expect(try Data(contentsOf: file) == data, "Overwrote the concurrent edit to \(path)")
+            }
+        }
+
+        let rewrittenSource = InstallService(fileManager: files) {
+            try? updatedInfo.write(to: info)
+            return []
+        }
+        do {
+            _ = try await rewrittenSource.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: true
+            ) { _ in }
+            throw Failure(description: "Ignored a source metadata change before replacing")
+        } catch InstallServiceError.missingFile {
+            try expect(files.fileExists(atPath: marker.path), "Changed the destination after the installer changed")
+        }
+
+        // Require the physical identity check, independent of a bundle identifier conflict.
+        try setIdentifier(nil)
         let replacement = try makeApp(named: "Concurrent", in: root)
         let previous = folder.appendingPathComponent("Previous.app")
         let raced = InstallService(fileManager: files) {
