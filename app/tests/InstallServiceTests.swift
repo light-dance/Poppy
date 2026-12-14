@@ -72,6 +72,10 @@ struct InstallServiceTests {
         try files.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("Sample.app"))
         let partial = try makeApp(named: "Partial", in: root)
         try files.removeItem(at: partial.appendingPathComponent("Contents/MacOS/Partial"))
+        let truncated = try makeApp(named: "Truncated", in: root)
+        let emptyExecutable = truncated.appendingPathComponent("Contents/MacOS/Truncated")
+        try Data().write(to: emptyExecutable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: emptyExecutable.path)
 
         // The source works but its absolute link still points back to the download after copying.
         let linked = try makeApp(named: "Linked", in: root)
@@ -81,7 +85,7 @@ struct InstallServiceTests {
         try files.createSymbolicLink(at: executable, withDestinationURL: target)
 
         let destination = root.appendingPathComponent("Protected", isDirectory: true)
-        for source in [plain, empty, link, partial, linked] {
+        for source in [plain, empty, link, partial, truncated, linked] {
             let name = source.deletingPathExtension().lastPathComponent
             let existing = try makeApp(named: name, in: destination)
             let marker = existing.appendingPathComponent("original")
@@ -98,6 +102,12 @@ struct InstallServiceTests {
                 try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
             }
         }
+
+        // Recheck the same path after a partial download completes.
+        _ = try makeApp(named: "Empty", in: root)
+        try expect(AppBundleMetadata.executableURL(in: empty) != nil, "Completed download still looks incomplete")
+        try files.removeItem(at: empty.appendingPathComponent("Contents/Info.plist"))
+        try expect(AppBundleMetadata.executableURL(in: empty) == nil, "Stale metadata accepted after removal")
     }
 
     private static func testZip(in root: URL) async throws {
