@@ -105,6 +105,11 @@ struct InstallServiceTests {
         // Recheck the same path after a partial download completes.
         _ = try makeApp(named: "Empty", in: root)
         try expect(AppBundleMetadata.executableURL(in: empty) != nil, "Completed download still looks incomplete")
+        // Leave an executable at the fallback path too. Only missing metadata should reject the bundle.
+        try files.copyItem(
+            at: empty.appendingPathComponent("Contents/MacOS/Empty"),
+            to: empty.appendingPathComponent("Empty")
+        )
         try files.removeItem(at: empty.appendingPathComponent("Contents/Info.plist"))
         try expect(AppBundleMetadata.executableURL(in: empty) == nil, "Stale metadata accepted after removal")
     }
