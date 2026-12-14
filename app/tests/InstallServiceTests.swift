@@ -1,6 +1,15 @@
 import Foundation
 
 private nonisolated final class TestFileManager: FileManager, @unchecked Sendable {
+    private let testTrash: URL?
+    private let failReplacement: Bool
+
+    init(testTrash: URL? = nil, failReplacement: Bool = false) {
+        self.testTrash = testTrash
+        self.failReplacement = failReplacement
+        super.init()
+    }
+
     override func url(
         for directory: FileManager.SearchPathDirectory, in domain: FileManager.SearchPathDomainMask,
         appropriateFor url: URL?, create shouldCreate: Bool
@@ -13,8 +22,26 @@ private nonisolated final class TestFileManager: FileManager, @unchecked Sendabl
     }
 
     override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
-        // The initial install must not create and then replace a placeholder. Never touch the real Trash.
-        throw CocoaError(.fileWriteFileExists)
+        // Never touch the real Trash. Initial installs must not replace a placeholder.
+        guard let testTrash else { throw CocoaError(.fileWriteFileExists) }
+        let target = testTrash.appendingPathComponent(url.lastPathComponent)
+        try moveItem(at: url, to: target)
+        resultingItemURL?.pointee = target as NSURL
+    }
+
+    override func replaceItem(
+        at original: URL, withItemAt replacement: URL, backupItemName: String?,
+        options: ItemReplacementOptions, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?
+    ) throws {
+        if failReplacement, let backupItemName {
+            let backup = original.deletingLastPathComponent().appendingPathComponent(backupItemName)
+            try moveItem(at: original, to: backup)
+            throw CocoaError(.fileWriteUnknown, userInfo: ["NSFileOriginalItemLocationKey": backup])
+        }
+        try super.replaceItem(
+            at: original, withItemAt: replacement, backupItemName: backupItemName,
+            options: options, resultingItemURL: resultingItemURL
+        )
     }
 }
 
@@ -35,6 +62,7 @@ struct InstallServiceTests {
         try await testInvalidBundles(in: root)
         try await testZip(in: root)
         try await testOverlappingFolders(in: root)
+        try await testReplacement(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -158,6 +186,62 @@ struct InstallServiceTests {
             }
         }
         try expect(!files.fileExists(atPath: inside.path), "Created a folder inside the original download")
+    }
+
+    private static func testReplacement(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Updates", isDirectory: true)
+        let source = try makeApp(named: "Update", in: root)
+        let existing = try makeApp(named: "Update", in: folder)
+        let marker = existing.appendingPathComponent("old-version")
+        try Data().write(to: marker)
+        let alias = root.appendingPathComponent("Running.app")
+        try files.createSymbolicLink(at: alias, withDestinationURL: existing)
+        let trash = root.appendingPathComponent("TestTrash", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+
+        func install(using manager: TestFileManager, running: [URL] = []) async throws -> InstallResult {
+            let service = InstallService(fileManager: manager, runningAppURLs: { running })
+            return try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
+            ) { _ in }
+        }
+
+        do {
+            _ = try await install(using: files, running: [alias])
+            throw Failure(description: "Replaced a running app through a different path")
+        } catch InstallServiceError.appRunning {
+            try expect(files.fileExists(atPath: marker.path), "Running app changed")
+        }
+        do {
+            _ = try await install(using: TestFileManager(failReplacement: true))
+            throw Failure(description: "Expected injected replacement failure")
+        } catch InstallServiceError.replaceFailed {
+            try expect(files.fileExists(atPath: marker.path), "Failure did not restore the original")
+        }
+
+        let result = try await install(using: TestFileManager(testTrash: trash))
+        try expect(result.warnings.isEmpty, "Unexpected warning after a successful replacement")
+        try expect(!files.fileExists(atPath: marker.path), "Old app is still installed")
+        let removed = try files.subpathsOfDirectory(atPath: trash.path)
+        try expect(removed.contains { $0.hasSuffix("/old-version") }, "Previous version was not retained in test Trash")
+
+        try Data().write(to: marker)
+        let warning = try await install(using: files)
+        let retained = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .first { files.fileExists(atPath: $0.appendingPathComponent("old-version").path) }
+        guard let retained else { throw Failure(description: "Lost the original when Trash failed") }
+        let recoveryPath = folder.appendingPathComponent(retained.lastPathComponent).path
+        try expect(warning.warnings.first?.contains(recoveryPath) == true, "Missing backup recovery path")
+
+        try files.removeItem(at: existing)
+        try Data("keep".utf8).write(to: folder.appendingPathComponent("Update.app"))
+        do {
+            _ = try await install(using: files)
+            throw Failure(description: "Replaced a non-application destination")
+        } catch InstallServiceError.replaceFailed {
+            let saved = try Data(contentsOf: folder.appendingPathComponent("Update.app"))
+            try expect(saved == Data("keep".utf8), "Overwrote unrelated data")
+        }
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.
