@@ -24,6 +24,7 @@ struct DownloadsWatcherTests {
         try checkFileSnapshots(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkReadiness(in: root)
+        try await checkNestedBundleCopy(in: root)
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -223,6 +224,37 @@ struct DownloadsWatcherTests {
         try files.removeItem(at: transient)
         try await Task.sleep(for: .seconds(1))
         precondition(detected.count == 5, "Stale or duplicate prompt")
+    }
+
+    private static func checkNestedBundleCopy(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Bundle copy", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(downloadsURL: folder, onDetected: { detected.append($0.lastPathComponent) })
+        watcher.start()
+        defer { watcher.stop() }
+
+        // The executable and shallow directory structure can be complete long before the resources.
+        let contents = folder.appendingPathComponent("Copy.app/Contents", isDirectory: true)
+        let executable = contents.appendingPathComponent("MacOS/Copy")
+        let data = contents.appendingPathComponent("Frameworks/Plugin.framework/Versions/A/Resources/Asset")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.createDirectory(at: data.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Copy", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        try Data([1]).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try Data().write(to: data)
+        let writer = try FileHandle(forWritingTo: data)
+        for _ in 0..<8 {
+            try writer.write(contentsOf: Data([2]))
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try writer.close()
+        precondition(detected.isEmpty, "Prompted while a framework resource was still being copied")
+        try await eventually("Did not detect the completed app") { detected == ["Copy.app"] }
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {

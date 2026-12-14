@@ -265,6 +265,7 @@ final class DownloadsWatcher {
                     self?.watchForResume(url, file: file)
                     return
                 }
+                let observedAt = Date.now
                 try? await Task.sleep(for: delays[failures])
                 guard !Task.isCancelled else { return }
                 let latest = await InstallerSample.read(at: url, kind: kind)
@@ -282,6 +283,19 @@ final class DownloadsWatcher {
                 guard sample.isReady else {
                     failures += 1
                     continue
+                }
+
+                if kind == .appBundle {
+                    let changing = await AppBundleActivity.shared.hasChanges(in: url, since: observedAt)
+                    guard !Task.isCancelled else { return }
+                    if changing {
+                        // Back off during a long copy, without ever treating continued writes as a failure.
+                        failures = min(failures + 1, 2)
+                        continue
+                    }
+                    // A large tree walk may have overlapped another copy or a replacement.
+                    guard await InstallerSample.read(at: url, kind: kind) == sample else { continue }
+                    guard !Task.isCancelled else { return }
                 }
 
                 var shouldDetect = true
@@ -361,5 +375,30 @@ private nonisolated struct InstallerSample: Equatable, Sendable {
             executable: AppBundleMetadata.executableURL(in: url).flatMap(InstallerFileSnapshot.read),
             bundleContents: paths.map { InstallerFileSnapshot.read(at: contents.appendingPathComponent($0)) }
         )
+    }
+}
+
+/// Serialize tree checks so a batch of copied apps cannot launch many simultaneous disk walks.
+private actor AppBundleActivity {
+    static let shared = AppBundleActivity()
+
+    /// Only check an otherwise ready bundle. A write deep inside a framework need not touch
+    /// the app root, executable or top-level directories. Stop at the first sign of activity.
+    func hasChanges(in url: URL, since cutoff: Date) -> Bool {
+        guard !Task.isCancelled else { return false }
+        let keys: Set<URLResourceKey> = [.attributeModificationDateKey, .contentModificationDateKey]
+        guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) else {
+            return false
+        }
+        for case let child as URL in entries {
+            guard !Task.isCancelled else { return false }
+            guard let values = try? child.resourceValues(forKeys: keys) else { continue }
+            // ctime still changes if a copying tool restores the original modification date.
+            if let date = values.attributeModificationDate ?? values.contentModificationDate,
+               date > cutoff, date <= .now {
+                return true
+            }
+        }
+        return false
     }
 }
