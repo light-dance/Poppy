@@ -21,14 +21,17 @@ final class FloatingInstallPanelController {
     }
 
     func bind(to store: InstallStore) {
-        cancellable = store.$currentJob.sink { [weak self, weak store] job in
-            guard let self, let store else { return }
-            if let job {
-                self.show(job: job, store: store)
-            } else {
-                self.close()
+        cancellable = store.$currentJob.combineLatest(store.$simulatedJob)
+            .map { $0 ?? $1 }
+            .removeDuplicates()
+            .sink { [weak self, weak store] job in
+                guard let self, let store else { return }
+                if let job {
+                    self.show(job: job, store: store)
+                } else {
+                    self.close()
+                }
             }
-        }
     }
 
     func setNotificationPosition(_ position: NotificationPosition) {
@@ -52,9 +55,9 @@ final class FloatingInstallPanelController {
         // A preempted prompt can return with the same job ID. Its old timers must stay invalid.
         let id = UUID()
         presentationID = id
-        return FloatingInstallPanelView(job: job) { [weak self, weak store] in
-            guard self?.presentationID == id, store?.currentJob == job else { return nil }
-            return store
+        return FloatingInstallPanelView(job: job) { [weak self, weak store] action in
+            guard self?.presentationID == id else { return }
+            store?.performNotificationAction(for: job, action)
         }
     }
 

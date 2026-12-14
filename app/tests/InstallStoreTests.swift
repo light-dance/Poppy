@@ -32,6 +32,40 @@ struct InstallStoreTests {
         try testHidesAcrossFolders(in: root, defaults: defaults)
         try await testSwitchDuringInstall(in: root, defaults: defaults)
         try testRefreshDisconnectedFolder(in: root, defaults: defaults)
+        try testSampleNotifications(in: root, defaults: defaults)
+    }
+
+    private static func testSampleNotifications(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Preview", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let realFile = folder.appendingPathComponent("ExampleApp-2.4.1.dmg")
+        try Data([1]).write(to: realFile)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.simulateNotification(.awaitingApproval)
+        guard let preview = store.simulatedJob else { throw Failure(description: "Missing simulation") }
+        var acted = false
+        store.performNotificationAction(for: preview) { _ in acted = true }
+        try expect(!acted && store.currentJob == nil && store.simulatedJob == nil && store.records.isEmpty,
+                   "Sample approval acted on a real installer")
+
+        store.simulateNotification(.failed("Preview"))
+        try expect(store.simulatedJob?.state == .failed("Preview"), "Missing failed simulation")
+        store.dismissSimulatedNotification()
+        try expect(store.simulatedJob == nil, "Failed simulation stayed on screen")
+        store.simulateNotification(.installing("Preview"))
+        guard let installing = store.simulatedJob else { throw Failure(description: "Missing installing simulation") }
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let prompt = store.currentJob else { throw Failure(description: "Simulation blocked a real prompt") }
+        try expect(store.simulatedJob == nil, "Real prompt did not preempt the simulation")
+        store.simulateNotification(.failed("Should not replace a real prompt"))
+        try expect(store.simulatedJob == nil, "A debug notification replaced a real prompt")
+        store.dismissSimulatedNotification()
+        store.performNotificationAction(for: installing) { _ in acted = true }
+        try expect(!acted && store.currentJob == prompt && store.simulatedJob == nil,
+                   "A debug action affected a real prompt with the same filename")
+        store.performNotificationAction(for: prompt) { $0.cancelCurrentInstall() }
+        try expect(store.currentJob == nil && store.records.count == 1, "Lost the real prompt's action")
     }
 
     private static func testRefreshDisconnectedFolder(in root: URL, defaults: UserDefaults) throws {
