@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "5bc3ec5f9b10",
+  "strategy": "manual-commit",
+  "branch": "feat/guard-overlapping-installs",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/5b/c3ec5f9b10/0/metadata.json",
+      "transcript": "/5b/c3ec5f9b10/0/full.jsonl",
+      "compact_transcript": "/5b/c3ec5f9b10/0/transcript.jsonl",
+      "content_hash": "/5b/c3ec5f9b10/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 2682,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 819095,
+    "output_tokens": 982,
+    "api_call_count": 6
+  },
+  "redaction": {
+    "replacements": 140,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 140,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
