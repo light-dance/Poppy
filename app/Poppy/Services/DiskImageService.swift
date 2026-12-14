@@ -38,11 +38,15 @@ nonisolated struct DiskImageService: Sendable {
     init(
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
         run: @Sendable @escaping ([String]) async throws -> ShellResult = { arguments in
-            // Checking the inventory and releasing a mount should stay short even
-            // when the install has already been cancelled. A large image can take
-            // longer to verify during attach.
-            let timeout: Duration = arguments.first == "attach" ? .seconds(5 * 60) : .seconds(15)
-            return try await Shell.run("/usr/bin/hdiutil", arguments: arguments, timeout: timeout)
+            // Two inventory checks, two detach attempts, retry delays and command
+            // termination grace periods need to fit within 30 seconds at shutdown.
+            let timeout: Duration
+            switch arguments.first {
+            case "attach": timeout = .seconds(5 * 60)
+            case "detach": timeout = .seconds(7)
+            default: timeout = .seconds(4)
+            }
+            return try await Shell.run("/usr/bin/hdiutil", arguments: arguments, timeout: timeout, queue: .diskImage)
         }
     ) {
         self.temporaryDirectory = temporaryDirectory

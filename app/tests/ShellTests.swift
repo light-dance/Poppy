@@ -171,6 +171,9 @@ struct ShellTests {
         }
 
         let marker = root.appendingPathComponent("must-not-run")
+        // Only the reserved image queue may start while all ordinary workers are busy.
+        let cleanup = try await Shell.run("/usr/bin/true", arguments: [], timeout: .seconds(2), queue: .diskImage)
+        guard cleanup.status == 0 else { throw Failure(description: "ZIP work blocked disk image cleanup") }
         do {
             _ = try await Shell.run("/usr/bin/touch", arguments: [marker.path], timeout: .milliseconds(100))
             throw Failure(description: "Queued process did not time out")

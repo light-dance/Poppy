@@ -8,6 +8,11 @@ nonisolated struct ShellResult: Sendable {
 }
 
 nonisolated enum Shell {
+    enum Queue: Sendable {
+        case standard
+        case diskImage
+    }
+
     enum Failure: LocalizedError {
         case timedOut(String)
         case excessiveOutput(String)
@@ -25,21 +30,26 @@ nonisolated enum Shell {
     // memory well before its deadline, even with a bounded number of processes.
     static let maxBytesPerStream = 32 * 1024 * 1024
 
-    // Keep queued operations off Swift's cooperative pool and limit simultaneous subprocesses.
-    private static let processes: OperationQueue = {
+    // A batch of slow ZIP inspections must not consume the time available to
+    // release an image. The installer only mounts one disk image at a time.
+    private static let processes = makeQueue(named: "Poppy.Shell", limit: maxConcurrentProcesses)
+    private static let imageProcesses = makeQueue(named: "Poppy.Shell.DiskImage", limit: 1)
+
+    private static func makeQueue(named name: String, limit: Int) -> OperationQueue {
         let queue = OperationQueue()
-        queue.name = "Poppy.Shell"
+        queue.name = name
         queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = maxConcurrentProcesses
+        queue.maxConcurrentOperationCount = limit
         return queue
-    }()
+    }
 
     /// The deadline includes queueing. Cancelling skips a queued launch or stops a running command.
     static func run(
         _ executable: String,
         arguments: [String],
         standardInputURL: URL? = nil,
-        timeout: Duration = .seconds(120)
+        timeout: Duration = .seconds(120),
+        queue: Queue = .standard
     ) async throws -> ShellResult {
         try Task.checkCancellation()
         let process = ShellProcess(executable: executable, arguments: arguments, standardInputURL: standardInputURL)
@@ -53,7 +63,7 @@ nonisolated enum Shell {
         defer { timer.cancel() }
         let result = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                process.schedule(on: processes, continuation: continuation)
+                process.schedule(on: queue == .diskImage ? imageProcesses : processes, continuation: continuation)
             }
         } onCancel: {
             process.stop(with: CancellationError())
