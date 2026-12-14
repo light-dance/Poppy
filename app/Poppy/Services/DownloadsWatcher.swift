@@ -8,10 +8,11 @@ final class DownloadsWatcher {
     private let onLog: @MainActor (String) -> Void
     private let maxZipInspectionStableFailures = 5
     private var knownInstallables = Set<URL>()
-    private var zipInspectionTasks = Set<URL>()
+    private var zipInspectionTasks = [URL: Task<Void, Never>]()
     private var zipRetryStates = [URL: ZipRetryState]()
     private var source: DispatchSourceFileSystemObject?
-    private var fileDescriptor: CInt = -1
+    private var observationID = UUID()
+    private var reconnectTask: Task<Void, Never>?
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
@@ -25,59 +26,110 @@ final class DownloadsWatcher {
         self.onLog = onLog
     }
 
+    func retryIfDisconnected() {
+        if reconnectTask != nil { start() }
+    }
+
     func start() {
         stop()
         onLog("Starting watcher for \(downloadsURL.path)")
-        seedKnownInstallables()
-        startDirectoryEvents()
+        if !startDirectoryEvents() {
+            scheduleReconnect()
+        }
     }
 
     func stop() {
+        observationID = UUID()
         source?.cancel()
         source = nil
-        if fileDescriptor >= 0 {
-            close(fileDescriptor)
-            fileDescriptor = -1
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        for task in zipInspectionTasks.values {
+            task.cancel()
         }
+        zipInspectionTasks.removeAll()
+        zipRetryStates.removeAll()
+        knownInstallables.removeAll()
     }
 
-    private func seedKnownInstallables() {
-        knownInstallables = Set(currentInstallables())
-        onLog("Seeded \(knownInstallables.count) existing installable file(s)")
-    }
+    private func startDirectoryEvents() -> Bool {
+        let descriptor = open(downloadsURL.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
 
-    private func startDirectoryEvents() {
-        fileDescriptor = open(downloadsURL.path, O_EVTONLY)
-        guard fileDescriptor >= 0 else {
-            onLog("Failed to open watcher folder: \(downloadsURL.path)")
-            return
-        }
-
+        let invalidationEvents: DispatchSource.FileSystemEvent = [.delete, .rename, .revoke]
         let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fileDescriptor,
-            eventMask: [.write, .extend, .rename, .attrib],
+            fileDescriptor: descriptor,
+            eventMask: invalidationEvents.union([.write, .extend, .attrib]),
             queue: .main
         )
+        let id = UUID()
+        observationID = id
         source.setEventHandler { [weak self] in
-            self?.onLog("Filesystem event received")
-            self?.scanForReadyInstallables()
+            guard let self, self.observationID == id, let source = self.source else { return }
+            if !source.data.isDisjoint(with: invalidationEvents) {
+                self.reconnect()
+                return
+            }
+            self.onLog("Filesystem event received")
+            self.scanForReadyInstallables()
         }
-        source.setCancelHandler { [weak self] in
-            guard let self, self.fileDescriptor >= 0 else { return }
-            close(self.fileDescriptor)
-            self.fileDescriptor = -1
-        }
+        // Dispatch may still use the descriptor until this handler runs. A restart has its own descriptor.
+        source.setCancelHandler { close(descriptor) }
         self.source = source
         source.resume()
+
+        guard let existing = currentInstallables() else {
+            source.cancel()
+            self.source = nil
+            return false
+        }
+        knownInstallables = Set(existing)
+        onLog("Seeded \(knownInstallables.count) existing installable file(s)")
+        return true
+    }
+
+    private func reconnect() {
+        stop()
+        if !startDirectoryEvents() {
+            scheduleReconnect()
+        }
+        onChanged()
+    }
+
+    private func scheduleReconnect() {
+        onLog("Waiting for watcher folder: \(downloadsURL.path)")
+        reconnectTask = Task { [weak self] in
+            var delay = 1
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                if self.startDirectoryEvents() {
+                    self.reconnectTask = nil
+                    self.onChanged()
+                    return
+                }
+                delay = min(delay * 2, 30)
+            }
+        }
     }
 
     private func scanForReadyInstallables() {
-        let currentInstallables = currentInstallables()
+        guard let currentInstallables = currentInstallables() else {
+            reconnect()
+            return
+        }
         let currentInstallableSet = Set(currentInstallables)
         onLog("Scanned \(currentInstallables.count) installable-looking file(s)")
 
         knownInstallables.formIntersection(currentInstallableSet)
-        zipInspectionTasks.formIntersection(currentInstallableSet)
+        for (url, task) in zipInspectionTasks where !currentInstallableSet.contains(url) {
+            task.cancel()
+            zipInspectionTasks.removeValue(forKey: url)
+        }
         zipRetryStates = zipRetryStates.filter { currentInstallableSet.contains($0.key) }
 
         onChanged()
@@ -94,11 +146,23 @@ final class DownloadsWatcher {
         }
     }
 
-    private func inspectZipInstallable(_ url: URL) {
-        guard !zipInspectionTasks.contains(url) else { return }
-        zipInspectionTasks.insert(url)
+    private func inspectZipInstallable(_ url: URL, retry: Bool = false) {
+        guard zipInspectionTasks[url] == nil else { return }
+        zipInspectionTasks[url] = Task { [weak self] in
+            if retry {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    self.zipInspectionTasks.removeValue(forKey: url)
+                    return
+                }
+                self.onLog("Retrying zip inspection: \(url.lastPathComponent)")
+            }
 
-        Task { [weak self] in
             let result: Result<String?, Error>
             do {
                 result = .success(try await ZipArchiveInspector.findAppEntry(in: url))
@@ -106,25 +170,22 @@ final class DownloadsWatcher {
                 result = .failure(error)
             }
 
-            await MainActor.run {
-                guard let self else { return }
-                self.zipInspectionTasks.remove(url)
-
-                switch result {
-                case .success(.some):
-                    self.zipRetryStates.removeValue(forKey: url)
-                    self.knownInstallables.insert(url)
-                    self.onLog("Zip contains an app: \(url.lastPathComponent)")
-                    self.onDetected(url)
-                case .success(.none):
-                    self.zipRetryStates.removeValue(forKey: url)
-                    self.knownInstallables.insert(url)
-                    self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
-                    self.onChanged()
-                case .failure(let error):
-                    self.onLog("Zip inspection failed for \(url.lastPathComponent): \(error.localizedDescription)")
-                    self.scheduleZipInspectionRetry(for: url)
-                }
+            guard let self, !Task.isCancelled else { return }
+            self.zipInspectionTasks.removeValue(forKey: url)
+            switch result {
+            case .success(.some):
+                self.zipRetryStates.removeValue(forKey: url)
+                self.knownInstallables.insert(url)
+                self.onLog("Zip contains an app: \(url.lastPathComponent)")
+                self.onDetected(url)
+            case .success(.none):
+                self.zipRetryStates.removeValue(forKey: url)
+                self.knownInstallables.insert(url)
+                self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
+                self.onChanged()
+            case .failure(let error):
+                self.onLog("Zip inspection failed for \(url.lastPathComponent): \(error.localizedDescription)")
+                self.scheduleZipInspectionRetry(for: url)
             }
         }
     }
@@ -146,29 +207,19 @@ final class DownloadsWatcher {
             lastObservedSize: currentSize,
             stableFailureCount: nextStableFailureCount
         )
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            guard FileManager.default.fileExists(atPath: url.path) else { return }
-            self.onLog("Retrying zip inspection: \(url.lastPathComponent)")
-            self.inspectZipInstallable(url)
-        }
+        inspectZipInstallable(url, retry: true)
     }
 
-    private func currentInstallables() -> [URL] {
+    private func currentInstallables() -> [URL]? {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: downloadsURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else {
-            return []
+            return nil
         }
 
-        return urls.filter { url in
-            InstallableKind(url: url) != nil
-                && !url.lastPathComponent.hasSuffix(".download")
-                && !url.lastPathComponent.hasSuffix(".crdownload")
-        }
+        return urls.filter { InstallableKind.recognized(at: $0) != nil }
     }
 
     private func fileSize(for url: URL) -> Int? {

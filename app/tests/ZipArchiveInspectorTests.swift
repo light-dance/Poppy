@@ -1,0 +1,89 @@
+import Foundation
+
+@main
+struct ZipArchiveInspectorTests {
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private static let files = FileManager.default
+
+    static func main() async throws {
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+
+        // zipinfo normally treats [1] in a filename as matching another archive named "1".
+        let literal = try await archive("Test [1].zip", in: root, entries: ["Actual.app/Contents/Info.plist"])
+        _ = try await archive("Test 1.zip", in: root, entries: ["Other.app/Contents/Info.plist"])
+        try await expectEntry("Actual.app", in: literal, root: root)
+
+        let unicode = try await archive("Ångström.zip", in: root, entries: ["Apps/Ångström 飛行 🚀.app/Contents/Info.plist"])
+        try await expectEntry("Apps/Ångström 飛行 🚀.app", in: unicode, root: root)
+
+        let mixed = try await archive("Mixed.zip", in: root, entries: [
+            "Uninstall.app/Contents/Info.plist",
+            "Download/Main.app/Contents/Info.plist",
+            "Download/Main.app/Contents/Helpers/Helper.app/Contents/Info.plist",
+            "Download/Extras/Extra.app/Contents/Info.plist",
+            "__MACOSX/Resource.app/Contents/Info.plist",
+            "Plain.app"
+        ])
+        try await expectEntry("Download/Main.app", in: mixed, root: root)
+        let uninstaller = try await archive("Only.zip", in: root, entries: ["Uninstall.app/Contents/Info.plist"])
+        try await expectEntry("Uninstall.app", in: uninstaller, root: root)
+
+        let documents = try await archive("Documents.zip", in: root, entries: ["Plain.app", "Readme.txt"])
+        try await expectEntry(nil, in: documents, root: root)
+        let metadata = try await archive("Metadata.zip", in: root, entries: [
+            "__MACOSX/Resource.app/Contents/Info.plist",
+            "Folder.app/Contents/Helpers/Helper.app/Contents/Info.plist",
+            "Folder.app/Notes.txt"
+        ])
+        try await expectEntry(nil, in: metadata, root: root)
+
+        let empty = root.appendingPathComponent("Empty.zip")
+        // A ZIP with an empty central directory contains only a 22-byte end record.
+        try (Data([0x50, 0x4b, 0x05, 0x06]) + Data(repeating: 0, count: 18)).write(to: empty)
+        try await expectEntry(nil, in: empty, root: root)
+
+        // A partial download with complete local entries still lacks a valid central directory.
+        let truncated = root.appendingPathComponent("Partial.zip")
+        try Data(contentsOf: literal).dropLast(12).write(to: truncated)
+        do {
+            _ = try await ZipArchiveInspector.findAppEntry(in: truncated)
+            throw Failure(description: "Incomplete archive was accepted")
+        } catch InstallServiceError.archiveReadFailed {
+            // Expected a retryable read failure.
+        }
+    }
+
+    private static func archive(_ name: String, in root: URL, entries: [String]) async throws -> URL {
+        let source = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        for entry in entries {
+            let file = source.appendingPathComponent(entry)
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: file)
+        }
+        let archive = root.appendingPathComponent(name)
+        let result = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", source.path, archive.path])
+        guard result.status == 0 else { throw Failure(description: result.error) }
+        return archive
+    }
+
+    private static func expectEntry(_ expected: String?, in archive: URL, root: URL) async throws {
+        let actual = try await ZipArchiveInspector.findAppEntry(in: archive)
+        guard actual == expected else {
+            throw Failure(description: "\(archive.lastPathComponent): expected \(expected ?? "no app"), got \(actual ?? "no app")")
+        }
+        guard let actual else { return }
+
+        // The listing must match the path ditto will create, including Unicode normalization.
+        let output = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let result = try await Shell.run("/usr/bin/ditto", arguments: ["-x", "-k", archive.path, output.path])
+        let metadata = output.appendingPathComponent(actual).appendingPathComponent("Contents/Info.plist")
+        guard result.status == 0, files.fileExists(atPath: metadata.path) else {
+            throw Failure(description: "Missing extracted app at \(actual)")
+        }
+    }
+}
