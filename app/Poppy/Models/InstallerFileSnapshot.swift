@@ -1,0 +1,40 @@
+import Darwin
+import Foundation
+
+/// A fresh observation of a path, without following symlinks or reusing cached URL resource values.
+nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
+    struct Identity: Hashable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let creationDate: Date
+    }
+
+    let identity: Identity
+    let size: Int64
+    let modificationDate: Date
+    let changeDate: Date
+    private let type: mode_t
+
+    var isDirectory: Bool { type == S_IFDIR }
+    var isRegularFile: Bool { type == S_IFREG }
+
+    static func read(at url: URL) -> Self? {
+        var info = stat()
+        guard url.isFileURL, lstat(url.path, &info) == 0 else { return nil }
+        return Self(
+            identity: Identity(
+                device: info.st_dev,
+                inode: info.st_ino,
+                creationDate: date(info.st_birthtimespec)
+            ),
+            size: info.st_size,
+            modificationDate: date(info.st_mtimespec),
+            changeDate: date(info.st_ctimespec),
+            type: info.st_mode & S_IFMT
+        )
+    }
+
+    private static func date(_ timestamp: timespec) -> Date {
+        Date(timeIntervalSince1970: Double(timestamp.tv_sec) + Double(timestamp.tv_nsec) / 1_000_000_000)
+    }
+}
