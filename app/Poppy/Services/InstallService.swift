@@ -265,11 +265,16 @@ nonisolated final class InstallService: Sendable {
         }
 
         do {
-            if moveSource {
+            // Moving an extracted ZIP across volumes would perform another
+            // uninterruptible copy. Leave its removal to the extraction cleanup.
+            if moveSource, let device = InstallerFileSnapshot.read(at: sourceApp)?.identity.device,
+               InstallerFileSnapshot.read(at: stagingDirectory)?.identity.device == device {
                 try fileManager.moveItem(at: sourceApp, to: stagedApp)
             } else {
-                try fileManager.copyItem(at: sourceApp, to: stagedApp)
+                try Self.copyBundle(at: sourceApp, to: stagedApp)
             }
+        } catch is CancellationError {
+            throw InstallServiceError.cancelled
         } catch {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
@@ -334,6 +339,30 @@ nonisolated final class InstallService: Sendable {
         } catch {
             return InstallResult(appURL: installedApp, warnings: ["The previous version was kept at \(backup.path)."])
         }
+    }
+
+    /// Copy into a fresh staging path. The caller owns removal of a partial copy.
+    static func copyBundle(at source: URL, to destination: URL) throws {
+        guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
+        defer { copyfile_state_free(state) }
+
+        // copyfile calls back synchronously for each entry and for writes when
+        // cloning isn't possible. Continuing after a write error would retry it.
+        let callback: copyfile_callback_t = { _, stage, _, _, _, _ in
+            stage == COPYFILE_ERR || Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
+        }
+        let pointer = unsafeBitCast(callback, to: UnsafeRawPointer.self)
+        guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), pointer) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
+        // Preserve permissions, ACLs and extended attributes (including quarantine).
+        // Copy symlinks themselves and use APFS clones when available.
+        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        let result = copyfile(source.path, destination.path, state, flags)
+        let failure = errno
+        try Task.checkCancellation()
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
     }
 
     private func relationship(of directory: URL, to item: URL) -> FileManager.URLRelationship? {
