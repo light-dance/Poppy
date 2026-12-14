@@ -21,6 +21,7 @@ struct DownloadsWatcherTests {
         )
         defer { watcher.stop() }
 
+        try checkFileSnapshots(in: root)
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -46,6 +47,13 @@ struct DownloadsWatcherTests {
             detected == ["New.dmg", "After move.dmg"]
         }
 
+        try files.createDirectory(at: folder.appendingPathComponent("Folder.dmg"), withIntermediateDirectories: false)
+        try Data([6]).write(to: folder.appendingPathComponent("File.app"))
+        try files.createSymbolicLink(
+            at: folder.appendingPathComponent("Link.dmg"),
+            withDestinationURL: folder.appendingPathComponent("After move.dmg")
+        )
+
         // Leave a failed ZIP read waiting to retry, then switch away from this watcher.
         try Data([4]).write(to: folder.appendingPathComponent("Incomplete.zip"))
         try await eventually("ZIP inspection did not run") {
@@ -57,6 +65,32 @@ struct DownloadsWatcherTests {
         try await Task.sleep(for: .milliseconds(1_200))
         precondition(log.count == stoppedCount, "A stopped watcher retried a stale ZIP")
         precondition(detected == ["New.dmg", "After move.dmg"])
+    }
+
+    private static func checkFileSnapshots(in root: URL) throws {
+        let files = FileManager.default
+        let disk = root.appendingPathComponent("Sample.DMG")
+        let archive = root.appendingPathComponent("Sample.zip")
+        let app = root.appendingPathComponent("Sample.app", isDirectory: true)
+        try files.createDirectory(at: app, withIntermediateDirectories: false)
+        try Data([1]).write(to: archive)
+        try Data([2]).write(to: disk)
+        precondition(InstallableKind.recognized(at: disk) == .diskImage)
+        precondition(InstallableKind.recognized(at: archive) == .zipArchive)
+        precondition(InstallableKind.recognized(at: app) == .appBundle)
+
+        // Keep the same URL with prefetched metadata through a write and an atomic replacement.
+        let cached = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey])
+            .first { $0.lastPathComponent == disk.lastPathComponent }!
+        let original = InstallerFileSnapshot.read(at: cached)!
+        let handle = try FileHandle(forWritingTo: disk)
+        try handle.write(contentsOf: Data([1, 2, 3]))
+        try handle.close()
+        let written = InstallerFileSnapshot.read(at: cached)!
+        precondition(original.size == 1 && written.size == 3 && original.identity == written.identity)
+        try Data([4, 5, 6]).write(to: disk, options: .atomic)
+        let replaced = InstallerFileSnapshot.read(at: cached)!
+        precondition(written.identity != replaced.identity && written.size == replaced.size)
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {
