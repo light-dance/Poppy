@@ -79,6 +79,13 @@ struct DownloadsWatcherTests {
         precondition(InstallableKind.recognized(at: archive) == .zipArchive)
         precondition(InstallableKind.recognized(at: app) == .appBundle)
 
+        let link = root.appendingPathComponent("Shortcut.app", isDirectory: true)
+        try files.createSymbolicLink(at: link, withDestinationURL: app)
+        for url in [link, URL(fileURLWithPath: link.path + "/"), URL(fileURLWithPath: link.path + "//")] {
+            precondition(InstallerFileSnapshot.read(at: url)?.isDirectory == false)
+            precondition(InstallableKind.recognized(at: url) == nil)
+        }
+
         // Keep the same URL with prefetched metadata through a write and an atomic replacement.
         let cached = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey])
             .first { $0.lastPathComponent == disk.lastPathComponent }!
