@@ -1,6 +1,15 @@
 import Foundation
 
 private nonisolated final class TestFileManager: FileManager, @unchecked Sendable {
+    private let testTrash: URL?
+    private let failReplacement: Bool
+
+    init(testTrash: URL? = nil, failReplacement: Bool = false) {
+        self.testTrash = testTrash
+        self.failReplacement = failReplacement
+        super.init()
+    }
+
     override func url(
         for directory: FileManager.SearchPathDirectory, in domain: FileManager.SearchPathDomainMask,
         appropriateFor url: URL?, create shouldCreate: Bool
@@ -13,8 +22,26 @@ private nonisolated final class TestFileManager: FileManager, @unchecked Sendabl
     }
 
     override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
-        // The initial install must not create and then replace a placeholder. Never touch the real Trash.
-        throw CocoaError(.fileWriteFileExists)
+        // Never touch the real Trash. Initial installs must not replace a placeholder.
+        guard let testTrash else { throw CocoaError(.fileWriteFileExists) }
+        let target = testTrash.appendingPathComponent(url.lastPathComponent)
+        try moveItem(at: url, to: target)
+        resultingItemURL?.pointee = target as NSURL
+    }
+
+    override func replaceItem(
+        at original: URL, withItemAt replacement: URL, backupItemName: String?,
+        options: ItemReplacementOptions, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?
+    ) throws {
+        if failReplacement, let backupItemName {
+            let backup = original.deletingLastPathComponent().appendingPathComponent(backupItemName)
+            try moveItem(at: original, to: backup)
+            throw CocoaError(.fileWriteUnknown, userInfo: ["NSFileOriginalItemLocationKey": backup])
+        }
+        try super.replaceItem(
+            at: original, withItemAt: replacement, backupItemName: backupItemName,
+            options: options, resultingItemURL: resultingItemURL
+        )
     }
 }
 
@@ -32,6 +59,12 @@ struct InstallServiceTests {
         defer { try? files.removeItem(at: root) }
 
         try await testStaging(in: root)
+        try await testInvalidBundles(in: root)
+        try await testZip(in: root)
+        try await testOverlappingFolders(in: root)
+        try await testReplacement(in: root)
+        try await testSourceIdentity(in: root)
+        try await testSourceCleanup(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -53,11 +86,249 @@ struct InstallServiceTests {
         ) { _ in }
 
         try expect(files.fileExists(atPath: source.path), "The source should be kept")
+        try expect(result.sourceCleanup == .kept, "Disabled cleanup was not reported as kept")
         try expect(files.fileExists(atPath: result.appURL.path), "The staged app should be installed")
         try expect(try Data(contentsOf: notes) == data, "Unrelated hidden file was changed")
         try expect(try Data(contentsOf: sentinel) == data, "A different install's staging folder was changed")
         let contents = try files.contentsOfDirectory(atPath: destination.path)
         try expect(contents.count == 3, "Unexpected files left in the install folder")
+    }
+
+    private static func testInvalidBundles(in root: URL) async throws {
+        let plain = root.appendingPathComponent("Plain.app")
+        try Data("not an app".utf8).write(to: plain)
+        let empty = root.appendingPathComponent("Empty.app", isDirectory: true)
+        try files.createDirectory(at: empty, withIntermediateDirectories: false)
+        let link = root.appendingPathComponent("Shortcut.app")
+        try files.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("Sample.app"))
+        let partial = try makeApp(named: "Partial", in: root)
+        try files.removeItem(at: partial.appendingPathComponent("Contents/MacOS/Partial"))
+        let truncated = try makeApp(named: "Truncated", in: root)
+        let emptyExecutable = truncated.appendingPathComponent("Contents/MacOS/Truncated")
+        try Data().write(to: emptyExecutable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: emptyExecutable.path)
+
+        // The source works but its absolute link still points back to the download after copying.
+        let linked = try makeApp(named: "Linked", in: root)
+        let executable = linked.appendingPathComponent("Contents/MacOS/Linked")
+        let target = linked.appendingPathComponent("Contents/MacOS/Target")
+        try files.moveItem(at: executable, to: target)
+        try files.createSymbolicLink(at: executable, withDestinationURL: target)
+
+        let destination = root.appendingPathComponent("Protected", isDirectory: true)
+        for source in [plain, empty, link, partial, truncated, linked] {
+            let name = source.deletingPathExtension().lastPathComponent
+            let existing = try makeApp(named: name, in: destination)
+            let marker = existing.appendingPathComponent("original")
+            try Data().write(to: marker)
+            do {
+                _ = try await InstallService(fileManager: files).install(
+                    sourceURL: source,
+                    kind: .appBundle,
+                    installDirectory: destination,
+                    deleteAfterInstall: false
+                ) { _ in }
+                throw Failure(description: "Accepted invalid app \(name)")
+            } catch InstallServiceError.noAppFound {
+                try expect(files.fileExists(atPath: marker.path), "Existing app changed for \(name)")
+            }
+        }
+
+        // Recheck the same path after a partial download completes.
+        _ = try makeApp(named: "Empty", in: root)
+        try expect(AppBundleMetadata.executableURL(in: empty) != nil, "Completed download still looks incomplete")
+        try files.removeItem(at: empty.appendingPathComponent("Contents/Info.plist"))
+        try expect(AppBundleMetadata.executableURL(in: empty) == nil, "Stale metadata accepted after removal")
+    }
+
+    private static func testZip(in root: URL) async throws {
+        let source = try makeApp(named: "Zipped", in: root)
+        let zip = root.appendingPathComponent("Archive.zip")
+        let archive = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", "--keepParent", source.path, zip.path])
+        try expect(archive.status == 0, "Could not create the ZIP fixture")
+        let result = try await InstallService(fileManager: files).install(
+            sourceURL: zip,
+            kind: .zipArchive,
+            installDirectory: root.appendingPathComponent("Extracted", isDirectory: true),
+            deleteAfterInstall: false
+        ) { _ in }
+        try expect(result.appURL.lastPathComponent == "Zipped.app", "Expected a valid extracted app")
+        try expect(files.fileExists(atPath: zip.path), "Expected the original ZIP to be kept")
+
+        let trash = root.appendingPathComponent("ZIPTrash", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+        let replacement = Data("new download".utf8)
+        let changed = try await InstallService(fileManager: TestFileManager(testTrash: trash)).install(
+            sourceURL: zip,
+            kind: .zipArchive,
+            installDirectory: root.appendingPathComponent("ChangedZIP", isDirectory: true),
+            deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" { try? replacement.write(to: zip) }
+        }
+        try expect(changed.sourceCleanup == .failed, "In-place ZIP changes should prevent cleanup")
+        try expect(try Data(contentsOf: zip) == replacement, "Lost the updated ZIP")
+    }
+
+    private static func testOverlappingFolders(in root: URL) async throws {
+        let source = try makeApp(named: "Overlap", in: root)
+        let alias = root.appendingPathComponent("Alias", isDirectory: true)
+        try files.createSymbolicLink(at: alias, withDestinationURL: root)
+        let service = InstallService(fileManager: files)
+        for folder in [root, alias] {
+            let result = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: true
+            ) { _ in }
+            try expect(result.appURL == source && result.warnings.isEmpty, "Installing in place must leave the app alone")
+        }
+
+        let inside = alias.appendingPathComponent("Overlap.app/Contents/New/Folder", isDirectory: true)
+        let nested = try makeApp(named: "Overlap", in: source)
+        for (input, destination) in [(source, source), (source, inside), (nested, root)] {
+            do {
+                _ = try await service.install(
+                    sourceURL: input, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+                ) { _ in }
+                throw Failure(description: "Allowed overlapping source and destination")
+            } catch InstallServiceError.copyFailed {
+                try expect(files.fileExists(atPath: input.path), "Lost the original download")
+            }
+        }
+        try expect(!files.fileExists(atPath: inside.path), "Created a folder inside the original download")
+    }
+
+    private static func testReplacement(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Updates", isDirectory: true)
+        let source = try makeApp(named: "Update", in: root)
+        let existing = try makeApp(named: "Update", in: folder)
+        let marker = existing.appendingPathComponent("old-version")
+        try Data().write(to: marker)
+        let alias = root.appendingPathComponent("Running.app")
+        try files.createSymbolicLink(at: alias, withDestinationURL: existing)
+        let trash = root.appendingPathComponent("TestTrash", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+
+        func install(using manager: TestFileManager, running: [URL] = []) async throws -> InstallResult {
+            let service = InstallService(fileManager: manager, runningAppURLs: { running })
+            return try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
+            ) { _ in }
+        }
+
+        do {
+            _ = try await install(using: files, running: [alias])
+            throw Failure(description: "Replaced a running app through a different path")
+        } catch InstallServiceError.appRunning {
+            try expect(files.fileExists(atPath: marker.path), "Running app changed")
+        }
+        do {
+            _ = try await install(using: TestFileManager(failReplacement: true))
+            throw Failure(description: "Expected injected replacement failure")
+        } catch InstallServiceError.replaceFailed {
+            try expect(files.fileExists(atPath: marker.path), "Failure did not restore the original")
+        }
+
+        let result = try await install(using: TestFileManager(testTrash: trash))
+        try expect(result.warnings.isEmpty, "Unexpected warning after a successful replacement")
+        try expect(!files.fileExists(atPath: marker.path), "Old app is still installed")
+        let removed = try files.subpathsOfDirectory(atPath: trash.path)
+        try expect(removed.contains { $0.hasSuffix("/old-version") }, "Previous version was not retained in test Trash")
+
+        try Data().write(to: marker)
+        let warning = try await install(using: files)
+        let retained = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .first { files.fileExists(atPath: $0.appendingPathComponent("old-version").path) }
+        guard let retained else { throw Failure(description: "Lost the original when Trash failed") }
+        let recoveryPath = folder.appendingPathComponent(retained.lastPathComponent).path
+        try expect(warning.warnings.first?.contains(recoveryPath) == true, "Missing backup recovery path")
+
+        try files.removeItem(at: existing)
+        try Data("keep".utf8).write(to: folder.appendingPathComponent("Update.app"))
+        do {
+            _ = try await install(using: files)
+            throw Failure(description: "Replaced a non-application destination")
+        } catch InstallServiceError.replaceFailed {
+            let saved = try Data(contentsOf: folder.appendingPathComponent("Update.app"))
+            try expect(saved == Data("keep".utf8), "Overwrote unrelated data")
+        }
+    }
+
+    private static func testSourceIdentity(in root: URL) async throws {
+        let source = try makeApp(named: "Queued", in: root)
+        guard let expected = InstallerFileSnapshot.read(at: source)?.identity else {
+            throw Failure(description: "Missing source identity")
+        }
+        try files.moveItem(at: source, to: root.appendingPathComponent("First.app"))
+        _ = try makeApp(named: "Queued", in: root)
+        let destination = root.appendingPathComponent("StaleApproval", isDirectory: true)
+        let service = InstallService(fileManager: files)
+        do {
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true,
+                expectedSourceIdentity: expected
+            ) { _ in }
+            throw Failure(description: "Installed a replacement using a stale approval")
+        } catch InstallServiceError.missingFile {
+            try expect(!files.fileExists(atPath: destination.path), "Stale approval created an install folder")
+        }
+        do {
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { step in
+                if step.hasPrefix("Copying") {
+                    try? files.moveItem(at: source, to: root.appendingPathComponent("Second.app"))
+                    _ = try? makeApp(named: "Queued", in: root)
+                }
+            }
+            throw Failure(description: "Installed a download replaced during the progress callback")
+        } catch InstallServiceError.missingFile {
+            try expect(try files.contentsOfDirectory(atPath: destination.path).isEmpty, "Unexpected committed app")
+        }
+    }
+
+    private static func testSourceCleanup(in root: URL) async throws {
+        let trash = root.appendingPathComponent("SourceTrash", isDirectory: true)
+        let destination = root.appendingPathComponent("Cleanup", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+        let service = InstallService(fileManager: TestFileManager(testTrash: trash))
+        let source = try makeApp(named: "Disposable", in: root)
+        let success = try await service.install(
+            sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { _ in }
+        try expect(success.sourceCleanup == .trashed && success.warnings.isEmpty, "Cleanup did not succeed")
+        try expect(files.fileExists(atPath: trash.appendingPathComponent("Disposable.app").path), "Trash is empty")
+
+        let protected = try makeApp(named: "Protected", in: root)
+        let failure = try await InstallService(fileManager: files).install(
+            sourceURL: protected, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { _ in }
+        try expect(failure.sourceCleanup == .failed && !failure.warnings.isEmpty, "Missing cleanup failure")
+        try expect(files.fileExists(atPath: protected.path), "Lost the protected download")
+
+        let reused = try makeApp(named: "Reused", in: root)
+        let concurrent = try makeApp(named: "Next", in: root)
+        let replaced = try await service.install(
+            sourceURL: reused, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" {
+                try? files.moveItem(at: reused, to: root.appendingPathComponent("Moved.app"))
+                try? files.moveItem(at: concurrent, to: reused)
+            }
+        }
+        try expect(replaced.sourceCleanup == .failed, "Reported that a replacement was cleaned up")
+        try expect(files.fileExists(atPath: reused.appendingPathComponent("Contents/MacOS/Next").path), "Lost the new download")
+        try expect(files.fileExists(atPath: replaced.appURL.path), "Lost the completed install")
+
+        let edited = try makeApp(named: "Edited", in: root)
+        let executable = edited.appendingPathComponent("Contents/MacOS/Edited")
+        let newData = Data("changed after copying".utf8)
+        let changed = try await service.install(
+            sourceURL: edited, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" { try? newData.write(to: executable) }
+        }
+        try expect(changed.sourceCleanup == .failed, "Missed a changed executable inside an unchanged folder")
+        try expect(try Data(contentsOf: executable) == newData, "Lost the changed executable")
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.

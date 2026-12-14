@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 nonisolated enum InstallServiceError: LocalizedError {
@@ -35,7 +36,7 @@ nonisolated enum InstallServiceError: LocalizedError {
         case .appRunning(let appName):
             "\(appName) is currently running. Quit it and try again."
         case .replaceFailed(let appName, let message):
-            "Could not move the existing \(appName) to the Trash. It may be owned by another user or installed by the system. \(message)"
+            "Could not replace the existing \(appName). \(message)"
         case .copyFailed(let message):
             "Could not copy the app into the install folder. \(message)"
         }
@@ -43,17 +44,70 @@ nonisolated enum InstallServiceError: LocalizedError {
 }
 
 nonisolated struct InstallResult: Sendable {
+    enum SourceCleanup: Sendable, Equatable {
+        case kept
+        case trashed
+        case failed
+    }
+
     let appURL: URL
-    /// Non-fatal problems (unmount or download cleanup) that happened after the app was installed.
-    let warnings: [String]
+    /// Non-fatal cleanup problems that happened after the app was installed.
+    var warnings: [String]
+    var sourceCleanup: SourceCleanup = .kept
 }
 
 nonisolated final class InstallService: Sendable {
+    private struct Source: Sendable {
+        let url: URL
+        let snapshot: InstallerFileSnapshot
+        let executable: InstallerFileSnapshot?
+
+        init(url: URL, kind: InstallableKind, expectedIdentity: InstallerFileSnapshot.Identity?) throws {
+            guard let snapshot = InstallerFileSnapshot.read(at: url),
+                  expectedIdentity == nil || snapshot.identity == expectedIdentity else {
+                throw InstallServiceError.missingFile(url)
+            }
+            guard kind.accepts(snapshot) else {
+                throw kind == .appBundle ? InstallServiceError.noAppFound : InstallServiceError.missingFile(url)
+            }
+            self.url = url
+            self.snapshot = snapshot
+            if kind == .appBundle {
+                guard let app = AppBundleMetadata.executableURL(in: url),
+                      let executable = InstallerFileSnapshot.read(at: app) else {
+                    throw InstallServiceError.noAppFound
+                }
+                self.executable = executable
+            } else {
+                executable = nil
+            }
+        }
+
+        var isUnchanged: Bool {
+            guard InstallerFileSnapshot.read(at: url) == snapshot else { return false }
+            guard let executable else { return true }
+            guard let app = AppBundleMetadata.executableURL(in: url) else { return false }
+            return InstallerFileSnapshot.read(at: app) == executable
+        }
+
+        func verify() throws {
+            if Task.isCancelled { throw InstallServiceError.cancelled }
+            guard isUnchanged else { throw InstallServiceError.missingFile(url) }
+        }
+    }
+
     private let fileManagerOverride: (FileManager & Sendable)?
     private var fileManager: FileManager { fileManagerOverride ?? .default }
+    private let runningAppURLs: @MainActor @Sendable () -> [URL]
 
-    init(fileManager: (FileManager & Sendable)? = nil) {
+    init(
+        fileManager: (FileManager & Sendable)? = nil,
+        runningAppURLs: @MainActor @Sendable @escaping () -> [URL] = {
+            NSWorkspace.shared.runningApplications.compactMap(\.bundleURL)
+        }
+    ) {
         fileManagerOverride = fileManager
+        self.runningAppURLs = runningAppURLs
     }
 
     @concurrent
@@ -62,70 +116,71 @@ nonisolated final class InstallService: Sendable {
         kind: InstallableKind,
         installDirectory: URL,
         deleteAfterInstall: Bool,
-        progress: @MainActor @Sendable @escaping (String) -> Void
-    ) async throws -> InstallResult {
-        guard fileManager.fileExists(atPath: sourceURL.path) else {
-            throw InstallServiceError.missingFile(sourceURL)
-        }
-        try ensureWritable(installDirectory)
-
-        switch kind {
-        case .diskImage:
-            return try await installDiskImage(
-                sourceURL,
-                installDirectory: installDirectory,
-                deleteAfterInstall: deleteAfterInstall,
-                progress: progress
-            )
-        case .appBundle:
-            return try await installAppBundle(
-                sourceURL,
-                installDirectory: installDirectory,
-                deleteAfterInstall: deleteAfterInstall,
-                progress: progress
-            )
-        case .zipArchive:
-            return try await installZipArchive(
-                sourceURL,
-                installDirectory: installDirectory,
-                deleteAfterInstall: deleteAfterInstall,
-                progress: progress
-            )
-        }
-    }
-
-    private func installAppBundle(
-        _ appURL: URL,
-        installDirectory: URL,
-        deleteAfterInstall: Bool,
+        expectedSourceIdentity: InstallerFileSnapshot.Identity? = nil,
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
         try checkCancellation()
-        await progress("Copying \(appURL.deletingPathExtension().lastPathComponent)")
-        let destinationApp = try await placeApp(appURL, in: installDirectory, moveSource: false)
+        let source = try Source(url: sourceURL, kind: kind, expectedIdentity: expectedSourceIdentity)
+        if case .appBundle = kind {
+            // A symlink, case variation or /private prefix can give the same folder two URLs.
+            if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
+                return InstallResult(appURL: sourceURL, warnings: [])
+            }
 
-        var warnings: [String] = []
-        if deleteAfterInstall, appURL.standardizedFileURL != destinationApp.standardizedFileURL {
-            await progress("Cleaning up download")
-            if let warning = trashSourceInstaller(appURL) {
-                warnings.append(warning)
+            // Check the nearest existing parent before ensureWritable creates anything
+            // inside the bundle that would later be moved to the Trash.
+            var parent = installDirectory
+            while !fileManager.fileExists(atPath: parent.path), parent.pathComponents.count > 1 {
+                parent.deleteLastPathComponent()
+            }
+            guard relationship(of: sourceURL, to: parent) == .other else {
+                throw InstallServiceError.copyFailed("Choose an install folder outside the downloaded app.")
             }
         }
+        try ensureWritable(installDirectory)
 
-        return InstallResult(appURL: destinationApp, warnings: warnings)
+        var result: InstallResult
+        switch kind {
+        case .diskImage:
+            result = try await installDiskImage(source, installDirectory: installDirectory, progress: progress)
+        case .appBundle:
+            await progress("Copying \(sourceURL.deletingPathExtension().lastPathComponent)")
+            result = try await placeApp(sourceURL, from: source, in: installDirectory, moveSource: false)
+        case .zipArchive:
+            result = try await installZipArchive(source, installDirectory: installDirectory, progress: progress)
+        }
+
+        // The app is committed. Never delete a new download that reused this path
+        // during the copy, extraction, unmount or the final progress callback.
+        guard deleteAfterInstall, !Task.isCancelled else { return result }
+        await progress("Cleaning up download")
+        guard !Task.isCancelled else { return result }
+        guard source.isUnchanged else {
+            result.sourceCleanup = .failed
+            result.warnings.append("Skipped cleanup because the download changed or moved during installation.")
+            return result
+        }
+        do {
+            try fileManager.trashItem(at: sourceURL, resultingItemURL: nil)
+            result.sourceCleanup = .trashed
+        } catch {
+            result.sourceCleanup = .failed
+            result.warnings.append("The installer could not be moved to the Trash. \(error.localizedDescription)")
+        }
+        return result
     }
 
     private func installDiskImage(
-        _ dmgURL: URL,
+        _ source: Source,
         installDirectory: URL,
-        deleteAfterInstall: Bool,
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
         try checkCancellation()
         await progress("Mounting disk image")
-        let mountPoint = try await attach(dmgURL: dmgURL)
+        try source.verify()
+        let mountPoint = try await attach(dmgURL: source.url)
 
-        let destinationApp: URL
+        var result: InstallResult
         do {
             try checkCancellation()
             await progress("Finding app bundle")
@@ -133,40 +188,31 @@ nonisolated final class InstallService: Sendable {
 
             try checkCancellation()
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
-            destinationApp = try await placeApp(sourceApp, in: installDirectory, moveSource: false)
+            result = try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: false)
         } catch {
             await detachIgnoringCancellation(mountPoint: mountPoint)
             throw error
         }
 
         // The app is installed at this point, so cleanup problems are reported as warnings.
-        var warnings: [String] = []
         await progress("Unmounting disk image")
         if let warning = await detachIgnoringCancellation(mountPoint: mountPoint) {
-            warnings.append(warning)
+            result.warnings.append(warning)
         }
-
-        if deleteAfterInstall {
-            await progress("Cleaning up download")
-            if let warning = trashSourceInstaller(dmgURL) {
-                warnings.append(warning)
-            }
-        }
-
-        return InstallResult(appURL: destinationApp, warnings: warnings)
+        return result
     }
 
     private func installZipArchive(
-        _ zipURL: URL,
+        _ source: Source,
         installDirectory: URL,
-        deleteAfterInstall: Bool,
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
         try checkCancellation()
         await progress("Inspecting ZIP archive")
+        try source.verify()
         let appEntry: String?
         do {
-            appEntry = try await ZipArchiveInspector.findAppEntry(in: zipURL)
+            appEntry = try await ZipArchiveInspector.findAppEntry(in: source.url)
         } catch is CancellationError {
             throw InstallServiceError.cancelled
         }
@@ -183,34 +229,29 @@ nonisolated final class InstallService: Sendable {
         }
 
         await progress("Extracting \(URL(fileURLWithPath: appEntry).deletingPathExtension().lastPathComponent)")
+        try source.verify()
         try fileManager.createDirectory(at: extractionDirectory, withIntermediateDirectories: true)
-        try await extractArchive(zipURL, to: extractionDirectory)
+        try await extractArchive(source.url, to: extractionDirectory)
 
         let sourceApp = extractionDirectory.appendingPathComponent(appEntry, isDirectory: true).standardizedFileURL
-        guard
-            sourceApp.path.hasPrefix(extractionDirectory.path + "/"),
-            fileManager.fileExists(atPath: sourceApp.path)
-        else {
+        guard relationship(of: extractionDirectory, to: sourceApp) == .contains else {
             throw InstallServiceError.archiveExtractFailed("The ZIP archive did not contain the expected app bundle.")
         }
+        guard isApplicationBundle(sourceApp) else { throw InstallServiceError.noAppFound }
 
         try checkCancellation()
         await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
-        let destinationApp = try await placeApp(sourceApp, in: installDirectory, moveSource: true)
-
-        var warnings: [String] = []
-        if deleteAfterInstall {
-            await progress("Cleaning up download")
-            if let warning = trashSourceInstaller(zipURL) {
-                warnings.append(warning)
-            }
-        }
-
-        return InstallResult(appURL: destinationApp, warnings: warnings)
+        return try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: true)
     }
 
     /// Stage on the destination volume so the final move never needs a second copy.
-    private func placeApp(_ sourceApp: URL, in installDirectory: URL, moveSource: Bool) async throws -> URL {
+    private func placeApp(
+        _ sourceApp: URL,
+        from installer: Source,
+        in installDirectory: URL,
+        moveSource: Bool
+    ) async throws -> InstallResult {
+        try installer.verify()
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
 
@@ -230,8 +271,9 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
         let stagedApp = stagingDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
+        var removeStaging = true
         defer {
-            try? fileManager.removeItem(at: stagingDirectory)
+            if removeStaging { try? fileManager.removeItem(at: stagingDirectory) }
         }
 
         do {
@@ -244,31 +286,82 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
 
-        // Checked after the (possibly long) copy so an app launched meanwhile isn't replaced underneath itself.
+        // Check the actual copy before touching an existing installation. A source can
+        // change during the copy or contain links that no longer work after the move.
+        guard isApplicationBundle(stagedApp) else { throw InstallServiceError.noAppFound }
+        try installer.verify()
+        guard fileManager.fileExists(atPath: destinationApp.path) else {
+            do {
+                try fileManager.moveItem(at: stagedApp, to: destinationApp)
+                return InstallResult(appURL: destinationApp, warnings: [])
+            } catch {
+                throw InstallServiceError.copyFailed(error.localizedDescription)
+            }
+        }
+
+        guard AppBundleMetadata.applicationInfo(in: destinationApp) != nil else {
+            throw InstallServiceError.replaceFailed(appName: appName, message: "The destination is not an app bundle.")
+        }
+        guard relationship(of: destinationApp, to: installer.url) == .other else {
+            throw InstallServiceError.copyFailed("The existing app contains the installer.")
+        }
         if await isRunning(destinationApp) {
             throw InstallServiceError.appRunning(appName)
         }
-        try checkCancellation()
+        try installer.verify()
 
-        var trashedAppURL: NSURL?
-        if fileManager.fileExists(atPath: destinationApp.path) {
-            do {
-                try fileManager.trashItem(at: destinationApp, resultingItemURL: &trashedAppURL)
-            } catch {
-                throw InstallServiceError.replaceFailed(appName: appName, message: error.localizedDescription)
+        // Keep the original in place until Foundation commits the replacement. The
+        // previous version stays recoverable even if moving it to the Trash fails.
+        let suffix = " (Previous \(UUID().uuidString)).app"
+        let backupName = (appName.utf8.count + suffix.utf8.count <= NAME_MAX ? appName : "Application") + suffix
+        let backup = installDirectory.appendingPathComponent(backupName, isDirectory: true)
+        let installedApp: URL
+        do {
+            installedApp = try fileManager.replaceItemAt(
+                destinationApp,
+                withItemAt: stagedApp,
+                backupItemName: backupName,
+                options: [.usingNewMetadataOnly, .withoutDeletingBackupItem]
+            ) ?? destinationApp
+        } catch {
+            var detail = error.localizedDescription
+            let previous = (error as NSError).userInfo["NSFileOriginalItemLocationKey"] as? URL ?? backup
+            if fileManager.fileExists(atPath: previous.path), relationship(of: destinationApp, to: previous) != .same {
+                if !fileManager.fileExists(atPath: destinationApp.path) {
+                    try? fileManager.moveItem(at: previous, to: destinationApp)
+                }
+                if fileManager.fileExists(atPath: previous.path) {
+                    removeStaging = relationship(of: stagingDirectory, to: previous) == .other
+                    detail += " The previous version is at \(previous.path)."
+                }
             }
+            throw InstallServiceError.replaceFailed(appName: appName, message: detail)
         }
 
         do {
-            try fileManager.moveItem(at: stagedApp, to: destinationApp)
+            try fileManager.trashItem(at: backup, resultingItemURL: nil)
+            return InstallResult(appURL: installedApp, warnings: [])
         } catch {
-            if let trashedAppURL = trashedAppURL as URL? {
-                try? fileManager.moveItem(at: trashedAppURL, to: destinationApp)
-            }
-            throw InstallServiceError.copyFailed(error.localizedDescription)
+            return InstallResult(appURL: installedApp, warnings: ["The previous version was kept at \(backup.path)."])
         }
+    }
 
-        return destinationApp
+    private func relationship(of directory: URL, to item: URL) -> FileManager.URLRelationship? {
+        var relationship: FileManager.URLRelationship = .other
+        do {
+            try fileManager.getRelationship(
+                &relationship,
+                ofDirectoryAt: directory.resolvingSymlinksInPath(),
+                toItemAt: item.resolvingSymlinksInPath()
+            )
+            return relationship
+        } catch {
+            return nil
+        }
+    }
+
+    private func isApplicationBundle(_ url: URL) -> Bool {
+        AppBundleMetadata.executableURL(in: url) != nil
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
@@ -284,21 +377,14 @@ nonisolated final class InstallService: Sendable {
     }
 
     private func isRunning(_ appURL: URL) async -> Bool {
-        let appPath = appURL.standardizedFileURL.path
-        return await MainActor.run {
-            NSWorkspace.shared.runningApplications.contains {
-                $0.bundleURL?.standardizedFileURL.path == appPath
-            }
-        }
-    }
-
-    /// Returns a warning message if the installer could not be moved to the Trash.
-    private func trashSourceInstaller(_ sourceURL: URL) -> String? {
-        do {
-            try fileManager.trashItem(at: sourceURL, resultingItemURL: nil)
-            return nil
-        } catch {
-            return "The installer could not be moved to the Trash. \(error.localizedDescription)"
+        let running = await runningAppURLs()
+        var destination = stat()
+        guard stat(appURL.path, &destination) == 0 else { return false }
+        return running.contains { url in
+            // stat follows links through both the install folder and the bundle.
+            var candidate = stat()
+            return stat(url.path, &candidate) == 0
+                && candidate.st_dev == destination.st_dev && candidate.st_ino == destination.st_ino
         }
     }
 
@@ -401,20 +487,18 @@ nonisolated final class InstallService: Sendable {
             .joined(separator: "\n")
     }
 
-    /// Picks the shallowest app, skipping uninstallers and symlinks unless nothing else is available.
+    /// Picks the shallowest valid app, skipping uninstallers unless nothing else is available.
     private func findApp(in mountPoint: URL) throws -> URL {
         guard let enumerator = fileManager.enumerator(
             at: mountPoint,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             throw InstallServiceError.noAppFound
         }
 
         var apps: [(url: URL, depth: Int)] = []
-        for case let url as URL in enumerator
-        where url.pathExtension.lowercased() == "app"
-            && (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true {
+        for case let url as URL in enumerator where isApplicationBundle(url) {
             apps.append((url, enumerator.level))
         }
 
