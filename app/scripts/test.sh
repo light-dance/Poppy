@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+build="$(mktemp -d "${TMPDIR:-/tmp}/poppy-tests.XXXXXXXX")"
+trap 'rm -rf "$build"' EXIT
+
+if (( $# == 0 )); then
+    set -- tests/*Tests.swift
+fi
+
+for suite in "$@"; do
+    echo "Running $suite"
+    xcrun swiftc -parse-as-library -swift-version 6 -default-isolation MainActor \
+        Poppy/Models/*.swift Poppy/Services/*.swift Poppy/Stores/*.swift \
+        "$suite" -o "$build/tests"
+    "$build/tests"
+done
