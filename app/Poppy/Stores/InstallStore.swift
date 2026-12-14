@@ -229,19 +229,25 @@ final class InstallStore: ObservableObject {
 
     func approveCurrentInstall() {
         guard let job = currentJob, job.state == .awaitingApproval, activeInstallJobID == nil else { return }
+        guard job.hasCurrentSource else {
+            advanceToNextJob()
+            scanWatchedFolder()
+            return
+        }
         install(job: job)
     }
 
     func installNow(_ item: InstallableItem) {
-        installNow(sourceURL: item.url)
-    }
-
-    func installNow(sourceURL: URL) {
-        guard !isInstalling(sourceURL), !isQueuedToInstall(sourceURL) else { return }
+        let sourceURL = item.url
+        guard isCurrentItem(item) else { return }
+        removeJobsForMissingInstallers()
+        guard !(isInstalling(sourceURL) && currentJob?.sourceIdentity == item.snapshot.identity),
+              !isQueuedToInstall(sourceURL) else { return }
         removeHiddenInstallable(sourceURL)
         queuedJobs.removeAll { $0.sourceURL == sourceURL }
         let job = InstallJob(
             sourceURL: sourceURL,
+            sourceIdentity: item.snapshot.identity,
             appName: nil,
             state: .awaitingApproval,
             approvalBehavior: .startImmediately
@@ -306,6 +312,7 @@ final class InstallStore: ObservableObject {
         guard currentJob == nil, activeInstallJobID == nil else { return }
         simulatedJob = InstallJob(
             sourceURL: watchedFolderURL.appendingPathComponent("ExampleApp-2.4.1.dmg"),
+            sourceIdentity: nil,
             appName: simulatedAppName(for: state),
             state: state
         )
@@ -425,6 +432,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func startNextApprovedJobIfNeeded() {
+        discardStaleQueueHead()
         guard activeInstallJobID == nil, queuedJobs.first?.approvalBehavior == .startImmediately else { return }
         install(job: queuedJobs.removeFirst())
     }
@@ -449,6 +457,8 @@ final class InstallStore: ObservableObject {
 
         while true {
             do {
+                try checkCancellation()
+                guard job.hasCurrentSource else { throw InstallServiceError.missingFile(job.sourceURL) }
                 let installer = InstallService()
                 return try await installer.install(
                     sourceURL: job.sourceURL,
@@ -518,14 +528,22 @@ final class InstallStore: ObservableObject {
         _ sourceURL: URL,
         approvalBehavior: InstallJob.ApprovalBehavior = .manual
     ) {
-        guard !isHiddenInstallable(sourceURL), FileManager.default.fileExists(atPath: sourceURL.path) else { return }
-        guard !isPendingOrInstalling(sourceURL) else {
+        guard !isHiddenInstallable(sourceURL),
+              let kind = InstallableKind(url: sourceURL),
+              let snapshot = InstallerFileSnapshot.read(at: sourceURL), kind.accepts(snapshot) else { return }
+        queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
+        if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
+           currentJob.sourceIdentity != snapshot.identity {
+            advanceToNextJob()
+        }
+        guard !isPendingOrInstalling(sourceURL, identity: snapshot.identity) else {
             addDiagnosticLog("Ignoring duplicate detection: \(sourceURL.lastPathComponent)")
             return
         }
         addDiagnosticLog("Queuing detected installer: \(sourceURL.lastPathComponent)")
         let job = InstallJob(
             sourceURL: sourceURL,
+            sourceIdentity: snapshot.identity,
             appName: nil,
             state: .awaitingApproval,
             approvalBehavior: approvalBehavior
@@ -541,6 +559,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func advanceToNextJob() {
+        discardStaleQueueHead()
         guard !queuedJobs.isEmpty else {
             currentJob = nil
             return
@@ -554,11 +573,11 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func isPendingOrInstalling(_ sourceURL: URL) -> Bool {
-        if queuedJobs.contains(where: { $0.sourceURL == sourceURL }) {
+    private func isPendingOrInstalling(_ sourceURL: URL, identity: InstallerFileSnapshot.Identity) -> Bool {
+        if queuedJobs.contains(where: { $0.sourceURL == sourceURL && $0.sourceIdentity == identity }) {
             return true
         }
-        guard let currentJob, currentJob.sourceURL == sourceURL else { return false }
+        guard let currentJob, currentJob.sourceURL == sourceURL, currentJob.sourceIdentity == identity else { return false }
         return currentJob.state == .awaitingApproval || isInstalling(sourceURL)
     }
 
@@ -566,15 +585,29 @@ final class InstallStore: ObservableObject {
         queuedJobs.contains { $0.sourceURL == sourceURL && $0.approvalBehavior == .startImmediately }
     }
 
-    /// Drops prompts for installers that were deleted or moved out of the watched folder.
-    private func removeJobsForMissingInstallers() {
-        let fileManager = FileManager.default
-        queuedJobs.removeAll { !fileManager.fileExists(atPath: $0.sourceURL.path) }
+    private func isCurrentItem(_ item: InstallableItem) -> Bool {
+        guard item.url.deletingLastPathComponent().resolvingSymlinksInPath() == watchedFolderURL.resolvingSymlinksInPath(),
+              InstallerFileSnapshot.read(at: item.url)?.identity == item.snapshot.identity else {
+            removeJobsForMissingInstallers()
+            scanWatchedFolder()
+            return false
+        }
+        return true
+    }
 
+    private func discardStaleQueueHead() {
+        while let next = queuedJobs.first, !next.hasCurrentSource {
+            queuedJobs.removeFirst()
+        }
+    }
+
+    /// A replacement at the same path needs its own approval, even when its size is unchanged.
+    private func removeJobsForMissingInstallers() {
+        queuedJobs.removeAll { !$0.hasCurrentSource }
         if let currentJob,
            currentJob.state == .awaitingApproval,
-           !fileManager.fileExists(atPath: currentJob.sourceURL.path) {
-            addDiagnosticLog("Installer disappeared before approval: \(currentJob.sourceURL.lastPathComponent)")
+           !currentJob.hasCurrentSource {
+            addDiagnosticLog("Installer moved or replaced before approval: \(currentJob.sourceURL.lastPathComponent)")
             advanceToNextJob()
         }
     }
@@ -774,12 +807,14 @@ final class InstallStore: ObservableObject {
                 return lhsDate > rhsDate
             }
             .compactMap { url in
-                guard let kind = InstallableKind.recognized(at: url) else { return nil }
+                guard let kind = InstallableKind(url: url),
+                      let snapshot = InstallerFileSnapshot.read(at: url), kind.accepts(snapshot) else { return nil }
                 let metadata = metadata(for: url, kind: kind)
                 return InstallableItem(
                     url: url,
+                    snapshot: snapshot,
                     kind: kind,
-                    status: status(for: url, kind: kind, installerDate: metadata.date),
+                    status: status(for: url, identity: snapshot.identity, kind: kind, installerDate: metadata.date),
                     metadataDate: metadata.date,
                     sizeBytes: metadata.sizeBytes
                 )
@@ -1004,8 +1039,10 @@ final class InstallStore: ObservableObject {
         )
     }
 
-    private func status(for sourceURL: URL, kind: InstallableKind, installerDate: Date?) -> InstallableItem.Status {
-        if let installingStatus = installingStatus(for: sourceURL) {
+    private func status(
+        for sourceURL: URL, identity: InstallerFileSnapshot.Identity, kind: InstallableKind, installerDate: Date?
+    ) -> InstallableItem.Status {
+        if currentJob?.sourceIdentity == identity, let installingStatus = installingStatus(for: sourceURL) {
             return installingStatus
         }
 
