@@ -10,6 +10,8 @@ final class DownloadsWatcher {
     private var initialInodes: [String: ino_t]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
+    private var stalledDownloads = [URL: InstallerFileSnapshot]()
+    private var stalledCheck: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var needsRescan = false
     private var source: DispatchSourceFileSystemObject?
@@ -49,6 +51,9 @@ final class DownloadsWatcher {
             task.cancel()
         }
         readinessTasks.removeAll()
+        stalledCheck?.cancel()
+        stalledCheck = nil
+        stalledDownloads.removeAll()
         initialInodes = nil
         knownInstallables.removeAll()
     }
@@ -184,6 +189,15 @@ final class DownloadsWatcher {
         }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
+        for (url, stalled) in stalledDownloads where current[url] != stalled {
+            stalledDownloads.removeValue(forKey: url)
+            // A resumed download usually keeps the same inode. Check readiness again.
+            previous.removeValue(forKey: url)
+        }
+        if stalledDownloads.isEmpty {
+            stalledCheck?.cancel()
+            stalledCheck = nil
+        }
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
             task.cancel()
             readinessTasks.removeValue(forKey: url)
@@ -197,6 +211,35 @@ final class DownloadsWatcher {
         }
     }
 
+    /// Directory events do not report in-place writes. After two failed reads, use one low-frequency
+    /// metadata check for all stalled files. No open file handles or repeated archive inspections.
+    private func watchForResume(_ url: URL, file: InstallerFileSnapshot) {
+        stalledDownloads[url] = file
+        guard stalledCheck == nil else { return }
+        stalledCheck = Task { [weak self] in
+            var delay = 2
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
+                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
+                let changed = await Self.stalledFilesChanged(files)
+                guard !Task.isCancelled, let self else { return }
+                if changed {
+                    self.scheduleScan()
+                }
+                delay = changed ? 2 : min(delay * 2, 15)
+            }
+        }
+    }
+
+    @concurrent
+    private nonisolated static func stalledFilesChanged(_ files: [URL: InstallerFileSnapshot]) async -> Bool {
+        for (url, file) in files {
+            guard !Task.isCancelled else { return false }
+            if InstallerFileSnapshot.read(at: url) != file { return true }
+        }
+        return false
+    }
+
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
         guard let kind = InstallableKind(url: url) else { return }
         readinessTasks[url] = Task { [weak self] in
@@ -207,14 +250,17 @@ final class DownloadsWatcher {
                 }
             }
 
-            // Directory events do not cover writes to the files inside it. Recheck only new candidates,
-            // slowing down and eventually stopping if a download remains empty or unreadable.
+            // Give partially copied app bundles time to acquire an executable before giving up.
             let delays: [Duration] = [
                 .milliseconds(750), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30)
             ]
             var failures = 0
             var previous = await InstallerSample.read(at: url, kind: kind)
             while self != nil, !Task.isCancelled, failures < delays.count {
+                if failures >= 2, let file = previous?.file, file.isRegularFile {
+                    self?.watchForResume(url, file: file)
+                    return
+                }
                 try? await Task.sleep(for: delays[failures])
                 guard !Task.isCancelled else { return }
                 let latest = await InstallerSample.read(at: url, kind: kind)
@@ -229,8 +275,7 @@ final class DownloadsWatcher {
                     failures = 0
                     continue
                 }
-                // Two failed reads of unchanged bytes are enough. Later checks only sample metadata.
-                guard sample.isReady, failures < 2 else {
+                guard sample.isReady else {
                     failures += 1
                     continue
                 }
