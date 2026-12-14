@@ -57,29 +57,11 @@ nonisolated struct InstallResult: Sendable {
 }
 
 nonisolated final class InstallService: Sendable {
-    // Updates can rewrite files inside an app without changing the outer directory.
-    // Check the small set of launch-critical paths without walking every bundled resource.
-    private struct AppContents: Equatable, Sendable {
-        let contents: InstallerFileSnapshot?
-        let bin: InstallerFileSnapshot?
-        let info: InstallerFileSnapshot?
-        let executable: InstallerFileSnapshot?
-
-        init(in app: URL) {
-            let folder = app.appendingPathComponent("Contents", isDirectory: true)
-            contents = InstallerFileSnapshot.read(at: folder)
-            bin = InstallerFileSnapshot.read(at: folder.appendingPathComponent("MacOS", isDirectory: true))
-            info = InstallerFileSnapshot.read(at: folder.appendingPathComponent("Info.plist"))
-                ?? InstallerFileSnapshot.read(at: app.appendingPathComponent("Info.plist"))
-            executable = AppBundleMetadata.executableURL(in: app).flatMap { InstallerFileSnapshot.read(at: $0) }
-        }
-    }
-
     private struct Source: Sendable {
         let url: URL
         let kind: InstallableKind
         let snapshot: InstallerFileSnapshot
-        let appContents: AppContents?
+        let appContents: AppBundleFingerprint?
 
         init(url: URL, kind: InstallableKind, expectedIdentity: InstallerFileSnapshot.Identity?) throws {
             guard let snapshot = InstallerFileSnapshot.read(at: url),
@@ -92,11 +74,15 @@ nonisolated final class InstallService: Sendable {
             self.url = url
             self.kind = kind
             self.snapshot = snapshot
-            appContents = kind == .appBundle ? AppContents(in: url) : nil
-            if kind == .appBundle, appContents?.executable == nil { throw InstallServiceError.noAppFound }
+            if kind == .appBundle {
+                guard AppBundleMetadata.executableURL(in: url) != nil else { throw InstallServiceError.noAppFound }
+                appContents = try AppBundleFingerprint.read(at: url)
+            } else {
+                appContents = nil
+            }
         }
 
-        var isUnchanged: Bool {
+        private var isUnchanged: Bool {
             guard let current = InstallerFileSnapshot.read(at: url) else { return false }
             // Mounting even a read-only image updates its metadata change time on
             // macOS. Keep checking identity, content modification time and length.
@@ -104,14 +90,18 @@ nonisolated final class InstallService: Sendable {
                 return current.isRegularFile && current.identity == snapshot.identity
                     && current.modificationDate == snapshot.modificationDate && current.size == snapshot.size
             }
-            guard current == snapshot else { return false }
-            guard let appContents else { return true }
-            return AppContents(in: url) == appContents
+            return current == snapshot
         }
 
-        func verify() throws {
+        func verify(includingContents: Bool = false) throws {
             if Task.isCancelled { throw InstallServiceError.cancelled }
             guard isUnchanged else { throw InstallServiceError.missingFile(url) }
+            if includingContents, let appContents {
+                // The path itself can be replaced while a large bundle is being checked.
+                guard try AppBundleFingerprint.read(at: url) == appContents, isUnchanged else {
+                    throw InstallServiceError.missingFile(url)
+                }
+            }
         }
     }
 
@@ -173,10 +163,12 @@ nonisolated final class InstallService: Sendable {
         // during the copy, extraction, unmount or the final progress callback.
         guard deleteAfterInstall, !Task.isCancelled else { return result }
         await progress("Cleaning up download")
-        guard !Task.isCancelled else { return result }
-        guard source.isUnchanged else {
+        do {
+            try source.verify(includingContents: true)
+        } catch {
+            guard !Task.isCancelled else { return result }
             result.sourceCleanup = .failed
-            result.warnings.append("Skipped cleanup because the download changed or moved during installation.")
+            result.warnings.append("Skipped cleanup because the original download changed or could not be verified.")
             return result
         }
         do {
@@ -270,11 +262,16 @@ nonisolated final class InstallService: Sendable {
         in installDirectory: URL,
         moveSource: Bool
     ) async throws -> InstallResult {
-        try installer.verify()
+        try installer.verify(includingContents: true)
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
         let original = InstallerFileSnapshot.read(at: destinationApp)
-        let originalContents = original.map { _ in AppContents(in: destinationApp) }
+        let originalContents = try original.map { entry in
+            guard entry.isDirectory, AppBundleMetadata.applicationInfo(in: destinationApp) != nil else {
+                throw InstallServiceError.replaceFailed(appName: appName, message: "The destination is not an app bundle.")
+            }
+            return try AppBundleFingerprint.read(at: destinationApp)
+        }
 
         // Let macOS allocate an independent temporary folder for this install. A filename
         // prefix alone cannot establish ownership of leftovers, especially across processes.
@@ -312,8 +309,8 @@ nonisolated final class InstallService: Sendable {
         guard isApplicationBundle(stagedApp) else {
             throw InstallServiceError.copyFailed("The copied app bundle is incomplete or invalid.")
         }
-        try installer.verify()
         guard let original else {
+            try installer.verify(includingContents: true)
             do {
                 try fileManager.moveItem(at: stagedApp, to: destinationApp)
                 return InstallResult(appURL: destinationApp, warnings: [])
@@ -352,8 +349,9 @@ nonisolated final class InstallService: Sendable {
         let backupName = (appName.utf8.count + suffix.utf8.count <= NAME_MAX ? appName : "Application") + suffix
         let backup = installDirectory.appendingPathComponent(backupName, isDirectory: true)
         let installedApp: URL
-        guard InstallerFileSnapshot.read(at: destinationApp) == original,
-              AppContents(in: destinationApp) == originalContents else {
+        try installer.verify(includingContents: true)
+        guard try AppBundleFingerprint.read(at: destinationApp) == originalContents,
+              InstallerFileSnapshot.read(at: destinationApp) == original else {
             throw InstallServiceError.replaceFailed(appName: appName, message: "The destination changed. Try again.")
         }
         try installer.verify()
