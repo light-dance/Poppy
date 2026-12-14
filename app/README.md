@@ -14,6 +14,7 @@ Open `Poppy.xcodeproj` in Xcode to run and debug locally.
 
 On a Mac with Xcode installed, run `./scripts/test.sh` from this directory.
 To run one suite, pass its path, for example `./scripts/test.sh tests/InstallStoreTests.swift`.
+The macOS Build workflow runs every `tests/*Tests.swift` suite after the Release build.
 Tests use temporary fixtures and do not launch the app.
 
 ## Release
