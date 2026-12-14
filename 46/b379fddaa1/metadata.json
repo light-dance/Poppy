@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "46b379fddaa1",
+  "strategy": "manual-commit",
+  "branch": "feat/efficient-watcher-scans",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Models/InstallableItem.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/46/b379fddaa1/0/metadata.json",
+      "transcript": "/46/b379fddaa1/0/full.jsonl",
+      "compact_transcript": "/46/b379fddaa1/0/transcript.jsonl",
+      "content_hash": "/46/b379fddaa1/0/content_hash.txt",
+      "prompt": "/46/b379fddaa1/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 3423,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1503420,
+    "output_tokens": 2218,
+    "api_call_count": 7
+  },
+  "redaction": {
+    "replacements": 202,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 202,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
