@@ -1,0 +1,45 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "dad6549db134",
+  "session_id": "01a27683-75c0-73a0-8777-9c7770abf1a6",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-14T22:35:13.061738Z",
+  "branch": "feat/disk-image-lifecycle",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "29c11910fdc0",
+  "checkpoint_transcript_start": 4217,
+  "transcript_lines_at_start": 4217,
+  "compact_transcript_start": 974,
+  "token_usage": {
+    "input_tokens": 33382,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1418494,
+    "output_tokens": 2523,
+    "api_call_count": 18
+  },
+  "session_token_usage": {
+    "input_tokens": 397398,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 65622564,
+    "output_tokens": 76781,
+    "api_call_count": 477
+  },
+  "redaction": {
+    "replacements": 371,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 371,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
