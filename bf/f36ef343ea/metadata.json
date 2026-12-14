@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "bff36ef343ea",
+  "strategy": "manual-commit",
+  "branch": "feat/validate-installed-apps",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/bf/f36ef343ea/0/metadata.json",
+      "transcript": "/bf/f36ef343ea/0/full.jsonl",
+      "compact_transcript": "/bf/f36ef343ea/0/transcript.jsonl",
+      "content_hash": "/bf/f36ef343ea/0/content_hash.txt",
+      "prompt": "/bf/f36ef343ea/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 4882,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1195471,
+    "output_tokens": 2025,
+    "api_call_count": 9
+  },
+  "redaction": {
+    "replacements": 88,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 88,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
