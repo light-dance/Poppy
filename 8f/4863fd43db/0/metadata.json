@@ -1,0 +1,45 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "8f4863fd43db",
+  "session_id": "01a27683-75c0-73a0-8777-9c7770abf1a6",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-14T22:00:40.946621Z",
+  "branch": "feat/guard-app-identity",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "29c11910fdc0",
+  "checkpoint_transcript_start": 2250,
+  "transcript_lines_at_start": 2250,
+  "compact_transcript_start": 522,
+  "token_usage": {
+    "input_tokens": 5130,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 760428,
+    "output_tokens": 442,
+    "api_call_count": 4
+  },
+  "session_token_usage": {
+    "input_tokens": 221278,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 31926537,
+    "output_tokens": 38537,
+    "api_call_count": 251
+  },
+  "redaction": {
+    "replacements": 174,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 174,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
