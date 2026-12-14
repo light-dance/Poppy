@@ -28,6 +28,10 @@ final class DownloadsWatcher {
         self.onLog = onLog
     }
 
+    func retryIfDisconnected() {
+        if reconnectTask != nil { start() }
+    }
+
     func start() {
         stop()
         onLog("Starting watcher for \(downloadsURL.path)")
@@ -133,7 +137,7 @@ final class DownloadsWatcher {
                 } catch {
                     return
                 }
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 if self.startDirectoryEvents() {
                     self.reconnectTask = nil
                     self.onChanged()
@@ -299,7 +303,7 @@ private nonisolated struct InstallerSample: Equatable, Sendable {
 
     @concurrent
     static func read(at url: URL, kind: InstallableKind) async -> Self? {
-        guard let file = InstallerFileSnapshot.read(at: url), kind.accepts(file) else { return nil }
+        guard !Task.isCancelled, let file = InstallerFileSnapshot.read(at: url), kind.accepts(file) else { return nil }
         // A package's root can be unchanged while Finder is still copying its executable or resources.
         guard kind == .appBundle else {
             return Self(file: file, executable: nil, bundleContents: [])

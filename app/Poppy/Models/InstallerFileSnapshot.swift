@@ -1,7 +1,8 @@
 import Darwin
 import Foundation
 
-/// A fresh observation of a path, without following symlinks or reusing cached URL resource values.
+/// Reads fresh metadata without following a symlink at the final path component.
+/// Ancestor symlinks are resolved normally by lstat.
 nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     struct Identity: Hashable, Sendable {
         let device: dev_t

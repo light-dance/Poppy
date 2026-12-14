@@ -33,3 +33,7 @@ jobs:
                     -destination 'generic/platform=macOS' \
                     CODE_SIGNING_ALLOWED=NO \
                     build
+
+            - name: Run macOS regression tests
+              timeout-minutes: 5
+              run: ./scripts/test.sh
