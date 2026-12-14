@@ -122,17 +122,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func installDebugMenuShortcutMonitor() {
         debugMenuShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 47 else {
-                return event
-            }
+            // Command-Shift-period belongs to the folder picker while it is open.
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option, .function])
+            guard let self, modifiers == [.command, .shift],
+                  event.keyCode == 47 || event.characters(byApplyingModifiers: []) == ".",
+                  NSApp.modalWindow == nil, !(event.window is NSSavePanel), !(NSApp.keyWindow is NSSavePanel)
+            else { return event }
 
-            let requiredModifiers: NSEvent.ModifierFlags = [.command, .shift]
-            let activeModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard activeModifiers.isSuperset(of: requiredModifiers) else {
-                return event
+            if !event.isARepeat {
+                self.toggleDebugMenu()
             }
-
-            self?.toggleDebugMenu()
             return nil
         }
     }
@@ -216,13 +215,6 @@ private struct PoppyScenes: Scene {
                     appDelegate.checkForUpdates()
                 }
                 .disabled(!appDelegate.canCheckForUpdates)
-            }
-            CommandGroup(after: .appInfo) {
-                Button("Toggle Debug Menu") {
-                    showsDebugMenu.toggle()
-                }
-                .keyboardShortcut(".", modifiers: [.command, .shift])
-                .hidden()
             }
             CommandGroup(replacing: .newItem) {
                 Button(store.isWatching ? "Pause Watching" : "Start Watching") {
