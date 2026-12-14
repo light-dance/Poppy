@@ -57,11 +57,29 @@ nonisolated struct InstallResult: Sendable {
 }
 
 nonisolated final class InstallService: Sendable {
+    // Updates can rewrite files inside an app without changing the outer directory.
+    // Check the small set of launch-critical paths without walking every bundled resource.
+    private struct AppContents: Equatable, Sendable {
+        let contents: InstallerFileSnapshot?
+        let bin: InstallerFileSnapshot?
+        let info: InstallerFileSnapshot?
+        let executable: InstallerFileSnapshot?
+
+        init(in app: URL) {
+            let folder = app.appendingPathComponent("Contents", isDirectory: true)
+            contents = InstallerFileSnapshot.read(at: folder)
+            bin = InstallerFileSnapshot.read(at: folder.appendingPathComponent("MacOS", isDirectory: true))
+            info = InstallerFileSnapshot.read(at: folder.appendingPathComponent("Info.plist"))
+                ?? InstallerFileSnapshot.read(at: app.appendingPathComponent("Info.plist"))
+            executable = AppBundleMetadata.executableURL(in: app).flatMap { InstallerFileSnapshot.read(at: $0) }
+        }
+    }
+
     private struct Source: Sendable {
         let url: URL
         let kind: InstallableKind
         let snapshot: InstallerFileSnapshot
-        let executable: InstallerFileSnapshot?
+        let appContents: AppContents?
 
         init(url: URL, kind: InstallableKind, expectedIdentity: InstallerFileSnapshot.Identity?) throws {
             guard let snapshot = InstallerFileSnapshot.read(at: url),
@@ -74,15 +92,8 @@ nonisolated final class InstallService: Sendable {
             self.url = url
             self.kind = kind
             self.snapshot = snapshot
-            if kind == .appBundle {
-                guard let app = AppBundleMetadata.executableURL(in: url),
-                      let executable = InstallerFileSnapshot.read(at: app) else {
-                    throw InstallServiceError.noAppFound
-                }
-                self.executable = executable
-            } else {
-                executable = nil
-            }
+            appContents = kind == .appBundle ? AppContents(in: url) : nil
+            if kind == .appBundle, appContents?.executable == nil { throw InstallServiceError.noAppFound }
         }
 
         var isUnchanged: Bool {
@@ -94,9 +105,8 @@ nonisolated final class InstallService: Sendable {
                     && current.modificationDate == snapshot.modificationDate && current.size == snapshot.size
             }
             guard current == snapshot else { return false }
-            guard let executable else { return true }
-            guard let app = AppBundleMetadata.executableURL(in: url) else { return false }
-            return InstallerFileSnapshot.read(at: app) == executable
+            guard let appContents else { return true }
+            return AppContents(in: url) == appContents
         }
 
         func verify() throws {
@@ -264,6 +274,7 @@ nonisolated final class InstallService: Sendable {
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
         let original = InstallerFileSnapshot.read(at: destinationApp)
+        let originalContents = original.map { _ in AppContents(in: destinationApp) }
 
         // Let macOS allocate an independent temporary folder for this install. A filename
         // prefix alone cannot establish ownership of leftovers, especially across processes.
@@ -315,9 +326,6 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.appRunning(appName)
         }
         try installer.verify()
-        guard InstallerFileSnapshot.read(at: destinationApp) == original else {
-            throw InstallServiceError.replaceFailed(appName: appName, message: "The destination changed. Try again.")
-        }
         guard let existing = AppBundleMetadata.applicationInfo(in: destinationApp) else {
             throw InstallServiceError.replaceFailed(appName: appName, message: "The destination is not an app bundle.")
         }
@@ -337,7 +345,6 @@ nonisolated final class InstallService: Sendable {
         guard relationship(of: destinationApp, to: installer.url) == .other else {
             throw InstallServiceError.copyFailed("The existing app contains the installer.")
         }
-        try checkCancellation()
 
         // Keep the original in place until Foundation commits the replacement. The
         // previous version stays recoverable even if moving it to the Trash fails.
@@ -345,6 +352,11 @@ nonisolated final class InstallService: Sendable {
         let backupName = (appName.utf8.count + suffix.utf8.count <= NAME_MAX ? appName : "Application") + suffix
         let backup = installDirectory.appendingPathComponent(backupName, isDirectory: true)
         let installedApp: URL
+        guard InstallerFileSnapshot.read(at: destinationApp) == original,
+              AppContents(in: destinationApp) == originalContents else {
+            throw InstallServiceError.replaceFailed(appName: appName, message: "The destination changed. Try again.")
+        }
+        try installer.verify()
         do {
             installedApp = try fileManager.replaceItemAt(
                 destinationApp,
