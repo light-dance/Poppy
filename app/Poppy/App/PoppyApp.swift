@@ -1,9 +1,10 @@
 import AppKit
+import Combine
 import Sparkle
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     static let showsDebugMenuKey = "ShowsDebugMenu"
 
     let lifecycle = AppLifecycleController()
@@ -16,6 +17,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
+
+    @Published private(set) var canCheckForUpdates = false
+    @Published private(set) var automaticallyChecksForUpdates = false
+
+    override init() {
+        super.init()
+        let updater = updaterController.updater
+        updater.publisher(for: \.canCheckForUpdates)
+            .removeDuplicates()
+            .assign(to: &$canCheckForUpdates)
+        updater.publisher(for: \.automaticallyChecksForUpdates)
+            .removeDuplicates()
+            .assign(to: &$automaticallyChecksForUpdates)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -70,17 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.setNotificationPosition(position)
     }
 
-    var canCheckForUpdates: Bool {
-        updaterController.updater.canCheckForUpdates
-    }
-
-    var automaticallyChecksForUpdates: Bool {
-        get {
-            updaterController.updater.automaticallyChecksForUpdates
-        }
-        set {
-            updaterController.updater.automaticallyChecksForUpdates = newValue
-        }
+    func setAutomaticallyChecksForUpdates(_ isEnabled: Bool) {
+        updaterController.updater.automaticallyChecksForUpdates = isEnabled
     }
 
     @MainActor
@@ -414,7 +420,7 @@ struct PoppyApp: App {
                 ),
                 automaticallyChecksForUpdates: Binding(
                     get: { appDelegate.automaticallyChecksForUpdates },
-                    set: { appDelegate.automaticallyChecksForUpdates = $0 }
+                    set: { appDelegate.setAutomaticallyChecksForUpdates($0) }
                 )
             )
             .background {
