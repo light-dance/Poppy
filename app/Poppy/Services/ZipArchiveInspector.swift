@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 nonisolated enum ZipArchiveInspector {
@@ -43,6 +44,39 @@ nonisolated enum ZipArchiveInspector {
             best = candidate
         }
         return best?.path
+    }
+
+    /// FAT volumes derive change time from modification time. Filling a preallocated ZIP and
+    /// restoring its timestamp can leave every stat field identical. Check the filesystem only
+    /// on a failed inspection, off the main thread.
+    @concurrent
+    static func stalledFooterIfNeeded(at url: URL, matching file: InstallerFileSnapshot) async -> Data? {
+        guard !Task.isCancelled, file.changeDate == file.modificationDate else { return nil }
+        var volume = statfs()
+        guard statfs(url.path, &volume) == 0 else { return nil }
+        let name = withUnsafeBytes(of: volume.f_fstypename) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        guard name == "exfat" || name == "msdos" else { return nil }
+        return await footer(at: url, matching: file)
+    }
+
+    /// Look for a newly written end record without repeatedly inspecting the whole archive.
+    @concurrent
+    static func footer(at url: URL, matching file: InstallerFileSnapshot) async -> Data? {
+        guard !Task.isCancelled, url.isFileURL, file.isRegularFile, file.size > 0 else { return nil }
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_dev == file.identity.device, info.st_ino == file.identity.inode, info.st_size == file.size
+        else { return nil }
+        var bytes = Data(count: Int(min(file.size, 512)))
+        let count = bytes.withUnsafeMutableBytes { buffer in
+            pread(descriptor, buffer.baseAddress, buffer.count, file.size - Int64(buffer.count))
+        }
+        return count == bytes.count ? bytes : nil
     }
 
     static func containsAppBundle(_ zipURL: URL) async -> Bool {

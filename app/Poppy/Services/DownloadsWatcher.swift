@@ -10,7 +10,7 @@ final class DownloadsWatcher {
     private var initialInodes: [String: ino_t]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
-    private var stalledDownloads = [URL: InstallerFileSnapshot]()
+    private var stalledDownloads = [URL: StalledDownload]()
     private var stalledCheck: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var needsRescan = false
@@ -193,7 +193,7 @@ final class DownloadsWatcher {
         }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
-        for (url, stalled) in stalledDownloads where current[url] != stalled {
+        for (url, stalled) in stalledDownloads where current[url] != stalled.file {
             stalledDownloads.removeValue(forKey: url)
             // A resumed download usually keeps the same inode. Check readiness again.
             previous.removeValue(forKey: url)
@@ -215,10 +215,15 @@ final class DownloadsWatcher {
         }
     }
 
-    /// Directory events do not report in-place writes. After two failed reads, use one low-frequency
-    /// metadata check for all stalled files. No open file handles or repeated archive inspections.
-    private func watchForResume(_ url: URL, file: InstallerFileSnapshot) {
-        stalledDownloads[url] = file
+    private struct StalledDownload: Equatable, Sendable {
+        let file: InstallerFileSnapshot
+        let archiveFooter: Data?
+    }
+
+    /// Directory events do not report in-place writes. Share one low-frequency check after
+    /// two failed reads. Never keep handles open or relaunch zipinfo for unchanged data.
+    private func watchForResume(_ url: URL, file: InstallerFileSnapshot, archiveFooter: Data?) {
+        stalledDownloads[url] = StalledDownload(file: file, archiveFooter: archiveFooter)
         guard stalledCheck == nil else { return }
         stalledCheck = Task { [weak self] in
             var delay = 2
@@ -230,10 +235,10 @@ final class DownloadsWatcher {
                 if updates.needsScan {
                     self.scheduleScan()
                 }
-                // A newly executable file deep inside an app does not touch the app directory.
-                for url in updates.readyApps where self.stalledDownloads[url] == files[url] {
-                    guard let file = self.stalledDownloads.removeValue(forKey: url) else { continue }
-                    self.waitUntilReady(url, identity: file.identity)
+                // A completed executable or archive can leave the outer file metadata unchanged.
+                for url in updates.resumed where self.stalledDownloads[url] == files[url] {
+                    guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
+                    self.waitUntilReady(url, identity: stalled.file.identity)
                 }
                 if self.stalledDownloads.isEmpty {
                     self.stalledCheck = nil
@@ -246,19 +251,22 @@ final class DownloadsWatcher {
 
     @concurrent
     private nonisolated static func stalledFileUpdates(
-        _ files: [URL: InstallerFileSnapshot]
-    ) async -> (needsScan: Bool, readyApps: [URL]) {
+        _ files: [URL: StalledDownload]
+    ) async -> (needsScan: Bool, resumed: [URL]) {
         var needsScan = false
-        var readyApps: [URL] = []
-        for (url, file) in files {
+        var resumed: [URL] = []
+        for (url, stalled) in files {
             guard !Task.isCancelled else { break }
-            if InstallerFileSnapshot.read(at: url) != file {
+            if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
-            } else if file.isDirectory, AppBundleMetadata.executableURL(in: url) != nil {
-                readyApps.append(url)
+            } else if stalled.file.isDirectory, AppBundleMetadata.executableURL(in: url) != nil {
+                resumed.append(url)
+            } else if let old = stalled.archiveFooter,
+                      let latest = await ZipArchiveInspector.footer(at: url, matching: stalled.file), old != latest {
+                resumed.append(url)
             }
         }
-        return (needsScan, readyApps)
+        return (needsScan, resumed)
     }
 
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
@@ -272,10 +280,11 @@ final class DownloadsWatcher {
             }
 
             var failures = 0
+            var archiveFooter: Data?
             var previous = await InstallerSample.read(at: url, kind: kind)
             while self != nil, !Task.isCancelled {
                 if failures >= 2, let sample = previous, sample.file.isRegularFile || !sample.isReady {
-                    self?.watchForResume(url, file: sample.file)
+                    self?.watchForResume(url, file: sample.file, archiveFooter: archiveFooter)
                     return
                 }
                 let observedAt = Date.now
@@ -291,6 +300,7 @@ final class DownloadsWatcher {
 
                 if sample != previous {
                     previous = sample
+                    archiveFooter = nil
                     failures = 0
                     continue
                 }
@@ -314,6 +324,10 @@ final class DownloadsWatcher {
 
                 var shouldDetect = true
                 if kind == .zipArchive {
+                    if failures == 1 {
+                        archiveFooter = await ZipArchiveInspector.stalledFooterIfNeeded(at: url, matching: sample.file)
+                        guard !Task.isCancelled else { return }
+                    }
                     do {
                         shouldDetect = try await ZipArchiveInspector.findAppEntry(in: url) != nil
                     } catch {
