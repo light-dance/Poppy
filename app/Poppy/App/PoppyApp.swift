@@ -142,9 +142,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
 @main
 struct PoppyApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        PoppyScenes(appDelegate: appDelegate)
+    }
+}
+
+private struct PoppyScenes: Scene {
     private static let menuItemNameLimit = 22
 
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @ObservedObject var appDelegate: AppDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppLifecycleController.hideInDockKey) private var hideInDock = true
