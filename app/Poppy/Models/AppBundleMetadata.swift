@@ -1,5 +1,7 @@
 import Foundation
 
+/// Core Foundation reads bundle metadata directly from a physical path. Use the
+/// default local file manager for the accompanying checks so they inspect the same files.
 nonisolated enum AppBundleMetadata {
     /// Read the current files without loading code. Bundle(url:) can keep returning the
     /// first metadata it saw for a path, even after an incomplete download finishes.
