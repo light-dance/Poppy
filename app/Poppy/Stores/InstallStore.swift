@@ -23,7 +23,7 @@ final class InstallStore: ObservableObject {
     private var activeInstallTask: Task<Void, Never>?
     private var activeInstallJobID: UUID?
     private var watcher: DownloadsWatcher?
-    private var hiddenInstallableURLs = Set<URL>()
+    private var hiddenInstallablePaths: Set<String>
     private var zipInstallableCache = [URL: ZipInstallableCacheEntry]()
     private var zipInspectionTasks = Set<URL>()
     private var zipRetryStates = [URL: ZipRetryState]()
@@ -31,9 +31,10 @@ final class InstallStore: ObservableObject {
     private var appBundleSizeTasks = Set<URL>()
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
+    private let defaults: UserDefaults
 
-    private static var detectedInstallApprovalBehavior: InstallJob.ApprovalBehavior {
-        if UserDefaults.standard.bool(forKey: AutoInstallDetectedApplications.storageKey) {
+    private var detectedInstallApprovalBehavior: InstallJob.ApprovalBehavior {
+        if defaults.bool(forKey: AutoInstallDetectedApplications.storageKey) {
             return .autoInstall(afterSeconds: AutoInstallDetectedApplications.delaySeconds)
         }
 
@@ -51,22 +52,27 @@ final class InstallStore: ObservableObject {
     var defaultWatchedFolderURL: URL { Self.defaultWatchedFolderURL }
     var defaultInstallFolderURL: URL { Self.defaultInstallFolderURL }
 
-    init() {
-        modelContext = Self.makeModelContext()
+    convenience init() {
+        self.init(defaults: .standard, modelContext: Self.makeModelContext())
+    }
 
-        if let storedPath = UserDefaults.standard.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
+    init(defaults: UserDefaults, modelContext: ModelContext?) {
+        self.defaults = defaults
+        self.modelContext = modelContext
+
+        if let storedPath = defaults.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
             watchedFolderURL = URL(fileURLWithPath: storedPath, isDirectory: true)
         } else {
             watchedFolderURL = Self.defaultWatchedFolderURL
         }
 
-        if let storedPath = UserDefaults.standard.string(forKey: Self.installFolderPathKey), !storedPath.isEmpty {
+        if let storedPath = defaults.string(forKey: Self.installFolderPathKey), !storedPath.isEmpty {
             installFolderURL = URL(fileURLWithPath: storedPath, isDirectory: true)
         } else {
             installFolderURL = Self.defaultInstallFolderURL
         }
 
-        hiddenInstallableURLs = Self.loadHiddenInstallableURLs()
+        hiddenInstallablePaths = Set(defaults.stringArray(forKey: Self.hiddenInstallablePathsKey) ?? [])
         records = Self.loadRecords(from: modelContext)
     }
 
@@ -76,9 +82,10 @@ final class InstallStore: ObservableObject {
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
             onDetected: { [weak self] sourceURL in
-                self?.handleDetectedInstallable(
+                guard let self else { return }
+                self.handleDetectedInstallable(
                     sourceURL,
-                    approvalBehavior: Self.detectedInstallApprovalBehavior
+                    approvalBehavior: self.detectedInstallApprovalBehavior
                 )
             },
             onChanged: { [weak self] in
@@ -125,7 +132,7 @@ final class InstallStore: ObservableObject {
         let wasWatching = isWatching
         stop()
         watchedFolderURL = folderURL
-        UserDefaults.standard.set(folderURL.path, forKey: Self.watchedFolderPathKey)
+        defaults.set(folderURL.path, forKey: Self.watchedFolderPathKey)
         queuedJobs.removeAll()
         currentJob = nil
         // The cancelled task clears the active install when it actually stops, so nothing overlaps with it.
@@ -160,7 +167,7 @@ final class InstallStore: ObservableObject {
 
     func setInstallFolder(_ folderURL: URL) {
         installFolderURL = folderURL
-        UserDefaults.standard.set(folderURL.path, forKey: Self.installFolderPathKey)
+        defaults.set(folderURL.path, forKey: Self.installFolderPathKey)
         scanWatchedFolder()
     }
 
@@ -334,7 +341,7 @@ final class InstallStore: ObservableObject {
         let jobID = job.id
         activeInstallJobID = jobID
         let installDirectory = installFolderURL
-        let deleteAfterInstall = DeleteAfterInstall.isEnabled
+        let deleteAfterInstall = DeleteAfterInstall.isEnabled(in: defaults)
         addDiagnosticLog("Starting install for \(job.sourceURL.lastPathComponent)")
         scanWatchedFolder()
 
@@ -685,32 +692,24 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private static func loadHiddenInstallableURLs() -> Set<URL> {
-        let paths = UserDefaults.standard.stringArray(forKey: hiddenInstallablePathsKey) ?? []
-        return Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL })
-    }
-
     private func insertHiddenInstallable(_ url: URL) {
-        hiddenInstallableURLs.insert(persistableURL(for: url))
-        saveHiddenInstallableURLs()
+        if hiddenInstallablePaths.insert(url.standardizedFileURL.path).inserted {
+            saveHiddenInstallablePaths()
+        }
     }
 
     private func removeHiddenInstallable(_ url: URL) {
-        hiddenInstallableURLs.remove(persistableURL(for: url))
-        saveHiddenInstallableURLs()
+        if hiddenInstallablePaths.remove(url.standardizedFileURL.path) != nil {
+            saveHiddenInstallablePaths()
+        }
     }
 
     private func isHiddenInstallable(_ url: URL) -> Bool {
-        hiddenInstallableURLs.contains(persistableURL(for: url))
+        !hiddenInstallablePaths.isEmpty && hiddenInstallablePaths.contains(url.standardizedFileURL.path)
     }
 
-    private func saveHiddenInstallableURLs() {
-        let paths = hiddenInstallableURLs.map(\.path).sorted()
-        UserDefaults.standard.set(paths, forKey: Self.hiddenInstallablePathsKey)
-    }
-
-    private func persistableURL(for url: URL) -> URL {
-        url.standardizedFileURL
+    private func saveHiddenInstallablePaths() {
+        defaults.set(hiddenInstallablePaths.sorted(), forKey: Self.hiddenInstallablePathsKey)
     }
 
     private func scanWatchedFolder() {
@@ -727,11 +726,17 @@ final class InstallStore: ObservableObject {
         }
 
         let currentURLSet = Set(urls)
-        let currentPersistableURLSet = Set(urls.map(persistableURL))
-        let previousHiddenInstallableURLs = hiddenInstallableURLs
-        hiddenInstallableURLs.formIntersection(currentPersistableURLSet)
-        if hiddenInstallableURLs != previousHiddenInstallableURLs {
-            saveHiddenInstallableURLs()
+        if !hiddenInstallablePaths.isEmpty {
+            let watchedPath = watchedFolderURL.standardizedFileURL.path
+            let currentPaths = Set(urls.map { $0.standardizedFileURL.path })
+            // Only this folder was scanned. Keep hides for other folders, including subfolders.
+            let stale = hiddenInstallablePaths.filter { path in
+                (path as NSString).deletingLastPathComponent == watchedPath && !currentPaths.contains(path)
+            }
+            if !stale.isEmpty {
+                hiddenInstallablePaths.subtract(stale)
+                saveHiddenInstallablePaths()
+            }
         }
         zipInstallableCache = zipInstallableCache.filter { currentURLSet.contains($0.key) }
         zipInspectionTasks.formIntersection(currentURLSet)
