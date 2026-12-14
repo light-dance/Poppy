@@ -307,6 +307,20 @@ struct InstallServiceTests {
         try expect(success.sourceCleanup == .trashed && success.warnings.isEmpty, "Cleanup did not succeed")
         try expect(files.fileExists(atPath: trash.appendingPathComponent("Disposable.app").path), "Trash is empty")
 
+        let cancelledSource = try makeApp(named: "Cancelled", in: root)
+        let task = Task {
+            try await service.install(
+                sourceURL: cancelledSource, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { step in
+                if step == "Cleaning up download" { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        let cancelled = try await task.value
+        try expect(task.isCancelled, "The cleanup cancellation callback did not run")
+        try expect(cancelled.sourceCleanup == .kept, "Cancellation after placement should keep the download")
+        try expect(files.fileExists(atPath: cancelledSource.path), "Removed the download after cancellation")
+        try expect(files.fileExists(atPath: cancelled.appURL.path), "Lost the committed app after cancellation")
+
         let protected = try makeApp(named: "Protected", in: root)
         let failure = try await InstallService(fileManager: files).install(
             sourceURL: protected, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
