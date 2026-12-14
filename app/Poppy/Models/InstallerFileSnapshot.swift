@@ -19,8 +19,11 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     var isRegularFile: Bool { type == S_IFREG }
 
     static func read(at url: URL) -> Self? {
+        // A trailing slash makes lstat follow directory symlinks.
+        var path = url.path
+        while path.hasSuffix("/") && path != "/" { path.removeLast() }
         var info = stat()
-        guard url.isFileURL, lstat(url.path, &info) == 0 else { return nil }
+        guard url.isFileURL, !path.utf8.contains(0), lstat(path, &info) == 0 else { return nil }
         return Self(
             identity: Identity(
                 device: info.st_dev,

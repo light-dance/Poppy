@@ -747,7 +747,7 @@ final class InstallStore: ObservableObject {
                 return lhsDate > rhsDate
             }
             .compactMap { url in
-                guard let kind = InstallableKind(url: url) else { return nil }
+                guard let kind = InstallableKind.recognized(at: url) else { return nil }
                 let metadata = metadata(for: url, kind: kind)
                 return InstallableItem(
                     url: url,
@@ -876,7 +876,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func shouldShowInstallable(_ url: URL) -> Bool {
-        guard let kind = InstallableKind(url: url) else { return false }
+        guard let kind = InstallableKind.recognized(at: url) else { return false }
         guard kind == .zipArchive else { return true }
 
         guard let fingerprint = zipFingerprint(for: url) else {
