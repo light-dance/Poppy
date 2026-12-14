@@ -12,6 +12,7 @@ fi
 for suite in "$@"; do
     echo "Running $suite"
     xcrun swiftc -target "$(uname -m)-apple-macosx15.0" \
+        Poppy/Support/NotificationCountdown.swift \
         -parse-as-library -swift-version 6 -default-isolation MainActor \
         Poppy/Models/*.swift Poppy/Services/*.swift Poppy/Stores/*.swift \
         "$suite" -o "$build/tests"
