@@ -130,6 +130,8 @@ final class InstallStore: ObservableObject {
 
     func setWatchedFolder(_ folderURL: URL) {
         guard watchedFolderURL.standardizedFileURL != folderURL.standardizedFileURL else {
+            // Retry an unavailable folder immediately without interrupting a healthy watcher.
+            watcher?.retryIfDisconnected()
             removeJobsForMissingInstallers()
             scanWatchedFolder()
             return
