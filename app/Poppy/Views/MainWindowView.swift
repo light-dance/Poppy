@@ -390,19 +390,24 @@ struct MainWindowView: View {
         .opacity(item.hasInstaller ? 1 : 0.5)
     }
 
+    private func openApp(for item: AppItem) {
+        guard item.canOpen else { return }
+        if let appURL = item.appURL {
+            NSWorkspace.shared.open(appURL)
+        } else if let installableItem = installableItem(for: item) {
+            store.openApp(installableItem)
+        }
+    }
+
     private func openButton(for item: AppItem) -> some View {
         Button {
-            if let appURL = item.appURL {
-                NSWorkspace.shared.open(appURL)
-            } else if let installableItem = installableItem(for: item) {
-                store.openApp(installableItem)
-            }
+            openApp(for: item)
         } label: {
             primaryCapsuleActionLabel("Open")
         }
         .buttonStyle(.plain)
-        .disabled(item.appURL == nil && !item.hasInstaller)
-        .opacity(item.appURL != nil || item.hasInstaller ? 1 : 0.5)
+        .disabled(!item.canOpen)
+        .opacity(item.canOpen ? 1 : 0.5)
     }
 
     private func primaryCapsuleActionLabel(_ title: String, systemImage: String? = nil) -> some View {
@@ -494,15 +499,11 @@ struct MainWindowView: View {
 
     private func openMenuAction(for item: AppItem) -> some View {
         Button {
-            if let appURL = item.appURL {
-                NSWorkspace.shared.open(appURL)
-            } else if let installableItem = installableItem(for: item) {
-                store.openApp(installableItem)
-            }
+            openApp(for: item)
         } label: {
             Label("Open", systemImage: "arrow.up.right.square")
         }
-        .disabled(item.appURL == nil && !item.hasInstaller)
+        .disabled(!item.canOpen)
     }
 
     private func hideMenuAction(for item: AppItem) -> some View {
@@ -529,12 +530,13 @@ struct MainWindowView: View {
 
     private func revealInFinderMenuAction(for item: AppItem) -> some View {
         Button {
-            if let revealURL = item.revealURL {
+            if !item.isDebugSample, let revealURL = item.revealURL {
                 NSWorkspace.shared.activateFileViewerSelecting([revealURL])
             }
         } label: {
             Label("Show in Finder", systemImage: "finder")
         }
+        .disabled(item.isDebugSample)
     }
 
     private func installableItem(for appItem: AppItem) -> InstallableItem? {
@@ -1186,6 +1188,10 @@ private extension AppItem.State {
 private extension AppItem {
     var hasInstaller: Bool {
         fileURL != nil && !isDebugSample
+    }
+
+    var canOpen: Bool {
+        !isDebugSample && (appURL != nil || hasInstaller)
     }
 
     var revealURL: URL? {
