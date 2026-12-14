@@ -1,0 +1,31 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "3c67f2bb453b",
+  "strategy": "manual-commit",
+  "branch": "feat/clean-install-shutdown",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/3c/67f2bb453b/0/metadata.json",
+      "transcript": "/3c/67f2bb453b/0/full.jsonl",
+      "compact_transcript": "/3c/67f2bb453b/0/transcript.jsonl",
+      "content_hash": "/3c/67f2bb453b/0/content_hash.txt",
+      "prompt": "/3c/67f2bb453b/0/prompt.txt"
+    }
+  ],
+  "redaction": {
+    "replacements": 371,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 371,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
