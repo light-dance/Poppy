@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "bbf6a01c437b",
+  "strategy": "manual-commit",
+  "branch": "feat/cancel-obsolete-zip-work",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/tests/InstallStoreTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/bb/f6a01c437b/0/metadata.json",
+      "transcript": "/bb/f6a01c437b/0/full.jsonl",
+      "compact_transcript": "/bb/f6a01c437b/0/transcript.jsonl",
+      "content_hash": "/bb/f6a01c437b/0/content_hash.txt",
+      "prompt": "/bb/f6a01c437b/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 9411,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 4046313,
+    "output_tokens": 2893,
+    "api_call_count": 17
+  },
+  "redaction": {
+    "replacements": 280,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 280,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
