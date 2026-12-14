@@ -277,22 +277,8 @@ nonisolated final class InstallService: Sendable {
         return relationship == .contains
     }
 
-    /// Check bundle structure without loading any executable code. A regular file,
-    /// link or partially copied directory named *.app must never replace a working app.
     private func isApplicationBundle(_ url: URL) -> Bool {
-        guard
-            url.pathExtension.lowercased() == "app",
-            let attributes = try? fileManager.attributesOfItem(atPath: url.path),
-            attributes[.type] as? FileAttributeType == .typeDirectory,
-            let bundle = Bundle(url: url),
-            let info = bundle.infoDictionary, !info.isEmpty,
-            info["CFBundlePackageType"] == nil || info["CFBundlePackageType"] as? String == "APPL",
-            let executable = bundle.executableURL?.resolvingSymlinksInPath(),
-            contains(executable, in: url),
-            (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-            fileManager.isExecutableFile(atPath: executable.path)
-        else { return false }
-        return true
+        AppBundleMetadata.executableURL(in: url) != nil
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
