@@ -1,0 +1,34 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "e9b5187cbae7",
+  "strategy": "manual-commit",
+  "branch": "feat/safe-install-staging",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/InstallService.swift",
+    "app/tests/InstallServiceTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/e9/b5187cbae7/0/metadata.json",
+      "transcript": "/e9/b5187cbae7/0/full.jsonl",
+      "compact_transcript": "/e9/b5187cbae7/0/transcript.jsonl",
+      "content_hash": "/e9/b5187cbae7/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "redaction": {
+    "replacements": 78,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 78,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
