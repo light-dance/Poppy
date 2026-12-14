@@ -65,6 +65,7 @@ struct InstallServiceTests {
         try await testReplacement(in: root)
         try await testSourceIdentity(in: root)
         try await testSourceCleanup(in: root)
+        try await testDestinationIdentity(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -329,6 +330,60 @@ struct InstallServiceTests {
         }
         try expect(changed.sourceCleanup == .failed, "Missed a changed executable inside an unchanged folder")
         try expect(try Data(contentsOf: executable) == newData, "Lost the changed executable")
+    }
+
+    private static func testDestinationIdentity(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Identity", isDirectory: true)
+        let source = try makeApp(named: "SameName", in: root)
+        let destination = try makeApp(named: "SameName", in: folder)
+        let marker = destination.appendingPathComponent("original")
+        try Data().write(to: marker)
+        let info = source.appendingPathComponent("Contents/Info.plist")
+        func setIdentifier(_ identifier: String?) throws {
+            var metadata = ["CFBundleExecutable": "SameName", "CFBundlePackageType": "APPL"]
+            metadata["CFBundleIdentifier"] = identifier
+            let plist = try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0)
+            try plist.write(to: info)
+        }
+
+        let service = InstallService(fileManager: files, runningAppURLs: { [] })
+        try setIdentifier("test.another.SameName")
+        do {
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: true
+            ) { _ in }
+            throw Failure(description: "Replaced an unrelated same-name app")
+        } catch InstallServiceError.replaceFailed(_, let reason) {
+            try expect(reason.contains("bundle identifiers"), "Missing identifier mismatch explanation")
+            try expect(files.fileExists(atPath: marker.path), "Removed the unrelated app")
+            try expect(files.fileExists(atPath: source.path), "Cleaned up a rejected installer")
+        }
+
+        for id in ["TEST.POPPY.SAMENAME", nil] {
+            try setIdentifier(id)
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
+            ) { _ in }
+            try expect(!files.fileExists(atPath: marker.path), "Rejected a compatible update")
+            try Data().write(to: marker)
+        }
+
+        let replacement = try makeApp(named: "Concurrent", in: root)
+        let previous = folder.appendingPathComponent("Previous.app")
+        let raced = InstallService(fileManager: files) {
+            try? files.moveItem(at: destination, to: previous)
+            try? files.moveItem(at: replacement, to: destination)
+            return []
+        }
+        do {
+            _ = try await raced.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
+            ) { _ in }
+            throw Failure(description: "Overwrote a concurrent installation")
+        } catch InstallServiceError.replaceFailed {
+            let executable = destination.appendingPathComponent("Contents/MacOS/Concurrent")
+            try expect(files.fileExists(atPath: executable.path), "Lost the concurrent installation")
+        }
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.

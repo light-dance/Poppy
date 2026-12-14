@@ -254,6 +254,7 @@ nonisolated final class InstallService: Sendable {
         try installer.verify()
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
+        let original = InstallerFileSnapshot.read(at: destinationApp)
 
         // Let macOS allocate an independent temporary folder for this install. A filename
         // prefix alone cannot establish ownership of leftovers, especially across processes.
@@ -290,7 +291,7 @@ nonisolated final class InstallService: Sendable {
         // change during the copy or contain links that no longer work after the move.
         guard isApplicationBundle(stagedApp) else { throw InstallServiceError.noAppFound }
         try installer.verify()
-        guard fileManager.fileExists(atPath: destinationApp.path) else {
+        guard let original else {
             do {
                 try fileManager.moveItem(at: stagedApp, to: destinationApp)
                 return InstallResult(appURL: destinationApp, warnings: [])
@@ -299,16 +300,33 @@ nonisolated final class InstallService: Sendable {
             }
         }
 
-        guard AppBundleMetadata.applicationInfo(in: destinationApp) != nil else {
-            throw InstallServiceError.replaceFailed(appName: appName, message: "The destination is not an app bundle.")
-        }
-        guard relationship(of: destinationApp, to: installer.url) == .other else {
-            throw InstallServiceError.copyFailed("The existing app contains the installer.")
-        }
         if await isRunning(destinationApp) {
             throw InstallServiceError.appRunning(appName)
         }
         try installer.verify()
+        guard InstallerFileSnapshot.read(at: destinationApp) == original else {
+            throw InstallServiceError.replaceFailed(appName: appName, message: "The destination changed. Try again.")
+        }
+        guard let existing = AppBundleMetadata.applicationInfo(in: destinationApp) else {
+            throw InstallServiceError.replaceFailed(appName: appName, message: "The destination is not an app bundle.")
+        }
+        // The filename alone is not an application identity. Preserve compatibility
+        // with older bundles that do not declare an identifier.
+        guard let incoming = AppBundleMetadata.applicationInfo(in: stagedApp) else {
+            throw InstallServiceError.noAppFound
+        }
+        if let oldID = bundleIdentifier(in: existing),
+           let newID = bundleIdentifier(in: incoming),
+           oldID.caseInsensitiveCompare(newID) != .orderedSame {
+            throw InstallServiceError.replaceFailed(
+                appName: appName,
+                message: "The apps have different bundle identifiers. Choose another install folder or move the existing app first."
+            )
+        }
+        guard relationship(of: destinationApp, to: installer.url) == .other else {
+            throw InstallServiceError.copyFailed("The existing app contains the installer.")
+        }
+        try checkCancellation()
 
         // Keep the original in place until Foundation commits the replacement. The
         // previous version stays recoverable even if moving it to the Trash fails.
@@ -362,6 +380,12 @@ nonisolated final class InstallService: Sendable {
 
     private func isApplicationBundle(_ url: URL) -> Bool {
         AppBundleMetadata.executableURL(in: url) != nil
+    }
+
+    private func bundleIdentifier(in info: [String: Any]) -> String? {
+        guard let value = info["CFBundleIdentifier"] as? String else { return nil }
+        let identifier = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return identifier.isEmpty ? nil : identifier
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
