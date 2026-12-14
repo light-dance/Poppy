@@ -129,6 +129,10 @@ final class InstallStore: ObservableObject {
     }
 
     func setWatchedFolder(_ folderURL: URL) {
+        guard watchedFolderURL.standardizedFileURL != folderURL.standardizedFileURL else {
+            scanWatchedFolder()
+            return
+        }
         let wasWatching = isWatching
         stop()
         watchedFolderURL = folderURL
@@ -137,10 +141,10 @@ final class InstallStore: ObservableObject {
         currentJob = nil
         // The cancelled task clears the active install when it actually stops, so nothing overlaps with it.
         activeInstallTask?.cancel()
-        scanWatchedFolder()
-
         if wasWatching {
             start()
+        } else {
+            scanWatchedFolder()
         }
     }
 
@@ -511,7 +515,9 @@ final class InstallStore: ObservableObject {
             approvalBehavior: approvalBehavior
         )
         scanWatchedFolder()
-        if currentJob == nil {
+        // A folder switch clears the old prompt immediately, but its cancelled task
+        // can still own the install slot. Wait until approval can actually proceed.
+        if currentJob == nil && activeInstallJobID == nil {
             currentJob = job
         } else {
             queuedJobs.append(job)

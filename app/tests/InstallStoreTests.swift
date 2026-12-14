@@ -10,14 +10,14 @@ struct InstallStoreTests {
 
     static func main() async {
         do {
-            try run()
+            try await run()
         } catch {
             print(error)
             exit(1)
         }
     }
 
-    private static func run() throws {
+    private static func run() async throws {
         let suite = "PoppyTests-\(UUID().uuidString)"
         let root = files.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
         try files.createDirectory(at: root, withIntermediateDirectories: false)
@@ -30,6 +30,38 @@ struct InstallStoreTests {
         defaults.set(false, forKey: DeleteAfterInstall.storageKey)
 
         try testHidesAcrossFolders(in: root, defaults: defaults)
+        try await testSwitchDuringInstall(in: root, defaults: defaults)
+    }
+
+    private static func testSwitchDuringInstall(in root: URL, defaults: UserDefaults) async throws {
+        let first = root.appendingPathComponent("One", isDirectory: true)
+        let second = root.appendingPathComponent("Two", isDirectory: true)
+        for folder in [first, second] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data([1]).write(to: folder.appendingPathComponent("Item.dmg"))
+        }
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(first)
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing first installer") }
+        store.installNow(item)
+        // Switch before the new task can run. The old task still owns the install slot.
+        store.setWatchedFolder(second)
+        store.promptForLatestInstallableInWatchedFolder()
+        try expect(store.currentJob == nil, "Showed a prompt while approval could not start an install")
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.currentJob == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard let prompt = store.currentJob else { throw Failure(description: "Lost the new folder's prompt") }
+        try expect(prompt.sourceURL.deletingLastPathComponent().standardizedFileURL == second.standardizedFileURL,
+                   "Prompt belongs to a previous folder")
+        try expect(prompt.state == .awaitingApproval && store.records.first?.result == .cancelled,
+                   "Expected a cancelled install followed by a working prompt")
+        store.setWatchedFolder(second)
+        try expect(store.currentJob == prompt, "Choosing the same folder discarded pending work")
+        store.cancelCurrentInstall()
+        try expect(store.currentJob == nil, "Unexpected duplicate approval")
     }
 
     private static func testHidesAcrossFolders(in root: URL, defaults: UserDefaults) throws {
