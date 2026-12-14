@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "ff7c72acc818",
+  "strategy": "manual-commit",
+  "branch": "feat/recover-watch-gap",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/ff/7c72acc818/0/metadata.json",
+      "transcript": "/ff/7c72acc818/0/full.jsonl",
+      "compact_transcript": "/ff/7c72acc818/0/transcript.jsonl",
+      "content_hash": "/ff/7c72acc818/0/content_hash.txt",
+      "prompt": "/ff/7c72acc818/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 4574,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 845133,
+    "output_tokens": 1221,
+    "api_call_count": 12
+  },
+  "redaction": {
+    "replacements": 358,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 358,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
