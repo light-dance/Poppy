@@ -204,21 +204,30 @@ nonisolated final class InstallService: Sendable {
         return InstallResult(appURL: destinationApp, warnings: warnings)
     }
 
-    /// Stages the new app next to its destination, then swaps it in so a failed copy never removes the existing app.
+    /// Stage on the destination volume so the final move never needs a second copy.
     private func placeApp(_ sourceApp: URL, in installDirectory: URL, moveSource: Bool) async throws -> URL {
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
 
-        removeStaleStagingDirectories(in: installDirectory)
-        let stagingDirectory = installDirectory
-            .appendingPathComponent(".poppy-staging-\(UUID().uuidString)", isDirectory: true)
+        // Let macOS allocate an independent temporary folder for this install. A filename
+        // prefix alone cannot establish ownership of leftovers, especially across processes.
+        let stagingDirectory: URL
+        do {
+            stagingDirectory = try fileManager.url(
+                for: .itemReplacementDirectory,
+                in: .userDomainMask,
+                appropriateFor: destinationApp,
+                create: true
+            )
+        } catch {
+            throw InstallServiceError.copyFailed(error.localizedDescription)
+        }
         let stagedApp = stagingDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
         defer {
             try? fileManager.removeItem(at: stagingDirectory)
         }
 
         do {
-            try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: false)
             if moveSource {
                 try fileManager.moveItem(at: sourceApp, to: stagedApp)
             } else {
@@ -253,14 +262,6 @@ nonisolated final class InstallService: Sendable {
         }
 
         return destinationApp
-    }
-
-    /// Removes staging folders left behind if Poppy quit mid-install. Installs are serialized, so none are in use.
-    private func removeStaleStagingDirectories(in installDirectory: URL) {
-        let contents = (try? fileManager.contentsOfDirectory(at: installDirectory, includingPropertiesForKeys: nil)) ?? []
-        for url in contents where url.lastPathComponent.hasPrefix(".poppy-staging-") {
-            try? fileManager.removeItem(at: url)
-        }
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
