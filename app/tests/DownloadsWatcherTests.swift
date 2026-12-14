@@ -255,6 +255,29 @@ struct DownloadsWatcherTests {
         try writer.close()
         precondition(detected.isEmpty, "Prompted while a framework resource was still being copied")
         try await eventually("Did not detect the completed app") { detected == ["Copy.app"] }
+
+        // The root, executable and shallow directories can all look complete while a deep
+        // directory is temporarily unreadable. Two failed walks do not prove the app is stable.
+        let second = folder.appendingPathComponent("Retry.app", isDirectory: true)
+        try files.copyItem(at: contents.deletingLastPathComponent(), to: second)
+        let blocked = second.appendingPathComponent("Contents/Frameworks/Plugin.framework/Versions/A/Resources")
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path) }
+        try await Task.sleep(for: .milliseconds(1_300))
+        precondition(detected == ["Copy.app"], "Prompted for an unreadable app")
+
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path)
+        let lateFile = blocked.appendingPathComponent("Asset")
+        let shallow = InstallerFileSnapshot.read(at: second)
+        let lateWriter = try FileHandle(forWritingTo: lateFile)
+        for _ in 0..<7 {
+            try lateWriter.write(contentsOf: Data([3]))
+            try await Task.sleep(for: .milliseconds(180))
+        }
+        try lateWriter.close()
+        precondition(InstallerFileSnapshot.read(at: second) == shallow)
+        precondition(detected == ["Copy.app"], "A late write to a deep resource was missed")
+        try await eventually("A readable, completed app never recovered") { detected == ["Copy.app", "Retry.app"] }
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {

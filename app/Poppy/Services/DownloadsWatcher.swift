@@ -260,12 +260,15 @@ final class DownloadsWatcher {
             ]
             var failures = 0
             var previous = await InstallerSample.read(at: url, kind: kind)
+            var previousContents: AppBundleFingerprint?
+            if !Task.isCancelled, kind == .appBundle, previous?.isReady == true {
+                previousContents = await AppBundleActivity.shared.fingerprint(at: url)
+            }
             while self != nil, !Task.isCancelled, failures < delays.count {
                 if failures >= 2, let file = previous?.file, file.isRegularFile {
                     self?.watchForResume(url, file: file)
                     return
                 }
-                let observedAt = Date.now
                 try? await Task.sleep(for: delays[failures])
                 guard !Task.isCancelled else { return }
                 let latest = await InstallerSample.read(at: url, kind: kind)
@@ -277,6 +280,7 @@ final class DownloadsWatcher {
 
                 if sample != previous {
                     previous = sample
+                    previousContents = nil
                     failures = 0
                     continue
                 }
@@ -286,10 +290,12 @@ final class DownloadsWatcher {
                 }
 
                 if kind == .appBundle {
-                    let changing = await AppBundleActivity.shared.hasChanges(in: url, since: observedAt)
+                    // A write can start in a previously visited directory while a walk is still
+                    // running. Require two complete matching walks separated by the settling delay.
+                    let contents = await AppBundleActivity.shared.fingerprint(at: url)
                     guard !Task.isCancelled else { return }
-                    if changing {
-                        // Back off during a long copy, without ever treating continued writes as a failure.
+                    guard let contents, contents == previousContents else {
+                        previousContents = contents
                         failures = min(failures + 1, 2)
                         continue
                     }
@@ -382,23 +388,8 @@ private nonisolated struct InstallerSample: Equatable, Sendable {
 private actor AppBundleActivity {
     static let shared = AppBundleActivity()
 
-    /// Only check an otherwise ready bundle. A write deep inside a framework need not touch
-    /// the app root, executable or top-level directories. Stop at the first sign of activity.
-    func hasChanges(in url: URL, since cutoff: Date) -> Bool {
-        guard !Task.isCancelled else { return false }
-        let keys: Set<URLResourceKey> = [.attributeModificationDateKey, .contentModificationDateKey]
-        guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) else {
-            return false
-        }
-        for case let child as URL in entries {
-            guard !Task.isCancelled else { return false }
-            guard let values = try? child.resourceValues(forKeys: keys) else { continue }
-            // ctime still changes if a copying tool restores the original modification date.
-            if let date = values.attributeModificationDate ?? values.contentModificationDate,
-               date > cutoff, date <= .now {
-                return true
-            }
-        }
-        return false
+    // Unreadable subtrees and transient failures must never count as a stable bundle.
+    func fingerprint(at url: URL) -> AppBundleFingerprint? {
+        try? AppBundleFingerprint.read(at: url)
     }
 }
