@@ -206,7 +206,13 @@ nonisolated final class InstallService: Sendable {
         try checkCancellation()
         await progress("Mounting disk image")
         try source.verify()
-        let attachment = try await diskImages.attach(source.url)
+        let attachment: DiskImageService.Attachment
+        do {
+            attachment = try await diskImages.attach(source.url)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
+            throw error
+        }
 
         var result: InstallResult
         do {
