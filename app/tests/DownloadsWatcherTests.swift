@@ -161,7 +161,17 @@ struct DownloadsWatcherTests {
         let app = folder.appendingPathComponent("Growing.app", isDirectory: true)
         try Data().write(to: disk)
         try Data([1]).write(to: archive)
-        try files.createDirectory(at: app, withIntermediateDirectories: false)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
+        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = binaries.appendingPathComponent("Fixture")
+        try Data().write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let originalApp = InstallerFileSnapshot.read(at: app)
+        let originalBinaries = InstallerFileSnapshot.read(at: binaries)
         try await eventually("No failed read of incomplete ZIP") { failedReads > 0 }
         precondition(detected.isEmpty, "Empty, incomplete or unreadable files should not trigger prompts")
 
@@ -182,15 +192,13 @@ struct DownloadsWatcherTests {
             detected == ["Growing.dmg", "Growing.dmg"]
         }
 
-        let contents = app.appendingPathComponent("Contents", isDirectory: true)
-        let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
-        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
-        let info = ["CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
-        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-            .write(to: contents.appendingPathComponent("Info.plist"))
-        let executable = binaries.appendingPathComponent("Fixture")
-        try Data([1]).write(to: executable)
-        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        // The executable can stay empty until long after the parent directories are copied.
+        // Resuming it in place triggers no directory event and must still produce one prompt.
+        let executableWriter = try FileHandle(forWritingTo: executable)
+        try executableWriter.write(contentsOf: Data([1]))
+        try executableWriter.close()
+        precondition(InstallerFileSnapshot.read(at: app) == originalApp)
+        precondition(InstallerFileSnapshot.read(at: binaries) == originalBinaries)
         let fixture = root.appendingPathComponent("Fixture.zip")
         let result = try await Shell.run(
             "/usr/bin/ditto",

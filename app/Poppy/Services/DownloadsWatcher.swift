@@ -225,23 +225,40 @@ final class DownloadsWatcher {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
                 guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
-                let changed = await Self.stalledFilesChanged(files)
+                let updates = await Self.stalledFileUpdates(files)
                 guard !Task.isCancelled, let self else { return }
-                if changed {
+                if updates.needsScan {
                     self.scheduleScan()
                 }
-                delay = changed ? 2 : min(delay * 2, 15)
+                // A newly executable file deep inside an app does not touch the app directory.
+                for url in updates.readyApps where self.stalledDownloads[url] == files[url] {
+                    guard let file = self.stalledDownloads.removeValue(forKey: url) else { continue }
+                    self.waitUntilReady(url, identity: file.identity)
+                }
+                if self.stalledDownloads.isEmpty {
+                    self.stalledCheck = nil
+                    return
+                }
+                delay = updates.needsScan ? 2 : min(delay * 2, 15)
             }
         }
     }
 
     @concurrent
-    private nonisolated static func stalledFilesChanged(_ files: [URL: InstallerFileSnapshot]) async -> Bool {
+    private nonisolated static func stalledFileUpdates(
+        _ files: [URL: InstallerFileSnapshot]
+    ) async -> (needsScan: Bool, readyApps: [URL]) {
+        var needsScan = false
+        var readyApps: [URL] = []
         for (url, file) in files {
-            guard !Task.isCancelled else { return false }
-            if InstallerFileSnapshot.read(at: url) != file { return true }
+            guard !Task.isCancelled else { break }
+            if InstallerFileSnapshot.read(at: url) != file {
+                needsScan = true
+            } else if file.isDirectory, AppBundleMetadata.executableURL(in: url) != nil {
+                readyApps.append(url)
+            }
         }
-        return false
+        return (needsScan, readyApps)
     }
 
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
@@ -254,19 +271,16 @@ final class DownloadsWatcher {
                 }
             }
 
-            // Give partially copied app bundles time to acquire an executable before giving up.
-            let delays: [Duration] = [
-                .milliseconds(750), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30)
-            ]
             var failures = 0
             var previous = await InstallerSample.read(at: url, kind: kind)
-            while self != nil, !Task.isCancelled, failures < delays.count {
-                if failures >= 2, let file = previous?.file, file.isRegularFile {
-                    self?.watchForResume(url, file: file)
+            while self != nil, !Task.isCancelled {
+                if failures >= 2, let sample = previous, sample.file.isRegularFile || !sample.isReady {
+                    self?.watchForResume(url, file: sample.file)
                     return
                 }
                 let observedAt = Date.now
-                try? await Task.sleep(for: delays[failures])
+                let delay: Duration = failures == 0 ? .milliseconds(750) : .seconds(min(failures, 2))
+                try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
                 let latest = await InstallerSample.read(at: url, kind: kind)
                 guard !Task.isCancelled else { return }
