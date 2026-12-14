@@ -1,0 +1,31 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "b42f35f317ce",
+  "strategy": "manual-commit",
+  "branch": "feat/guard-app-identity",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/b4/2f35f317ce/0/metadata.json",
+      "transcript": "/b4/2f35f317ce/0/full.jsonl",
+      "compact_transcript": "/b4/2f35f317ce/0/transcript.jsonl",
+      "content_hash": "/b4/2f35f317ce/0/content_hash.txt",
+      "prompt": "/b4/2f35f317ce/0/prompt.txt"
+    }
+  ],
+  "redaction": {
+    "replacements": 280,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 280,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
