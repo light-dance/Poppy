@@ -81,6 +81,10 @@ final class FloatingInstallPanelController {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        // Timed prompts still need a working Cancel button while Poppy is
+        // hidden or a folder picker or Settings alert is running modally.
+        panel.canHide = false
+        panel.worksWhenModal = true
         return panel
     }
 
