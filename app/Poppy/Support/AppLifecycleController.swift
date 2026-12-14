@@ -13,6 +13,7 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     private weak var mainWindow: NSWindow?
     private weak var settingsWindow: NSWindow?
     private var shouldBringMainWindowForward = false
+    private var openMainWindow: (() -> Void)?
 
     init(userDefaults: UserDefaults = .standard) {
         hideInDock = userDefaults.object(forKey: Self.hideInDockKey) as? Bool ?? true
@@ -34,7 +35,18 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         hideInMenuBar = isHidden
     }
 
-    func showMainWindow(openMainWindow: () -> Void) {
+    func setMainWindowOpener(_ open: @escaping () -> Void) {
+        let wasWaitingForOpener = openMainWindow == nil && shouldBringMainWindowForward
+        openMainWindow = open
+        if wasWaitingForOpener {
+            showMainWindow()
+        }
+    }
+
+    func showMainWindow(openMainWindow: (() -> Void)? = nil) {
+        if let openMainWindow {
+            self.openMainWindow = openMainWindow
+        }
         NSApp.setActivationPolicy(.regular)
 
         if let mainWindow {
@@ -43,7 +55,7 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         }
 
         shouldBringMainWindowForward = true
-        openMainWindow()
+        self.openMainWindow?()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -64,12 +76,10 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     }
 
     func applicationShouldHandleReopen(hasVisibleWindows: Bool) -> Bool {
-        // Let SwiftUI create the main scene if there is no window to bring forward yet.
-        guard let mainWindow else {
-            shouldBringMainWindowForward = true
-            return true
-        }
-        bringMainWindowForward(mainWindow)
+        // Default reopen can focus Logs or Settings. Only defer to it before SwiftUI
+        // provides an opener and when there are no other windows to intercept the request.
+        guard mainWindow != nil || openMainWindow != nil || hasVisibleWindows else { return true }
+        showMainWindow()
         return false
     }
 

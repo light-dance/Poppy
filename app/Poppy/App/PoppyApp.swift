@@ -146,9 +146,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 @main
 struct PoppyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         PoppyScenes(appDelegate: appDelegate, store: appDelegate.store)
+            .onChange(of: scenePhase, initial: true) {
+                appDelegate.lifecycle.setMainWindowOpener { [openWindow] in
+                    openWindow(id: "main")
+                }
+            }
     }
 }
 
@@ -314,7 +321,7 @@ private struct PoppyScenes: Scene {
             )
         ) {
             Button {
-                appDelegate.lifecycle.showMainWindow {
+                appDelegate.lifecycle.showMainWindow { [openWindow] in
                     openWindow(id: "main")
                 }
             } label: {
