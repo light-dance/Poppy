@@ -13,7 +13,6 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     private weak var mainWindow: NSWindow?
     private weak var settingsWindow: NSWindow?
     private var shouldBringMainWindowForward = false
-    private var openMainWindow: (() -> Void)?
 
     init(userDefaults: UserDefaults = .standard) {
         hideInDock = userDefaults.object(forKey: Self.hideInDockKey) as? Bool ?? true
@@ -26,10 +25,6 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func configure(openMainWindow: @escaping () -> Void) {
-        self.openMainWindow = openMainWindow
-    }
-
     func setHideInDock(_ isHidden: Bool) {
         hideInDock = isHidden
         updateActivationPolicy()
@@ -39,7 +34,7 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         hideInMenuBar = isHidden
     }
 
-    func showMainWindow() {
+    func showMainWindow(openMainWindow: () -> Void) {
         NSApp.setActivationPolicy(.regular)
 
         if let mainWindow {
@@ -48,7 +43,7 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         }
 
         shouldBringMainWindowForward = true
-        openMainWindow?()
+        openMainWindow()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -69,7 +64,12 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     }
 
     func applicationShouldHandleReopen(hasVisibleWindows: Bool) -> Bool {
-        showMainWindow()
+        // Let SwiftUI create the main scene if there is no window to bring forward yet.
+        guard let mainWindow else {
+            shouldBringMainWindowForward = true
+            return true
+        }
+        bringMainWindowForward(mainWindow)
         return false
     }
 
