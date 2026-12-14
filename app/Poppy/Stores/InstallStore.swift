@@ -130,6 +130,7 @@ final class InstallStore: ObservableObject {
 
     func setWatchedFolder(_ folderURL: URL) {
         guard watchedFolderURL.standardizedFileURL != folderURL.standardizedFileURL else {
+            removeJobsForMissingInstallers()
             scanWatchedFolder()
             return
         }

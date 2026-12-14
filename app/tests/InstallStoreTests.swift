@@ -62,6 +62,10 @@ struct InstallStoreTests {
         try expect(store.currentJob == prompt, "Choosing the same folder discarded pending work")
         store.cancelCurrentInstall()
         try expect(store.currentJob == nil, "Unexpected duplicate approval")
+        store.promptForLatestInstallableInWatchedFolder()
+        try files.removeItem(at: second.appendingPathComponent("Item.dmg"))
+        store.setWatchedFolder(second)
+        try expect(store.currentJob == nil, "Refreshing a paused folder left a deleted installer pending")
     }
 
     private static func testHidesAcrossFolders(in root: URL, defaults: UserDefaults) throws {
