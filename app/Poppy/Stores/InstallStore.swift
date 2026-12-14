@@ -37,6 +37,7 @@ final class InstallStore: ObservableObject {
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
+    private let trashInstaller: (URL) throws -> Void
 
     private var detectedInstallApprovalBehavior: InstallJob.ApprovalBehavior {
         if defaults.bool(forKey: AutoInstallDetectedApplications.storageKey) {
@@ -61,9 +62,16 @@ final class InstallStore: ObservableObject {
         self.init(defaults: .standard, modelContext: Self.makeModelContext())
     }
 
-    init(defaults: UserDefaults, modelContext: ModelContext?) {
+    init(
+        defaults: UserDefaults,
+        modelContext: ModelContext?,
+        trashInstaller: @escaping (URL) throws -> Void = {
+            try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+        }
+    ) {
         self.defaults = defaults
         self.modelContext = modelContext
+        self.trashInstaller = trashInstaller
 
         if let storedPath = defaults.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
             watchedFolderURL = URL(fileURLWithPath: storedPath, isDirectory: true)
@@ -180,7 +188,21 @@ final class InstallStore: ObservableObject {
     func setInstallFolder(_ folderURL: URL) {
         installFolderURL = folderURL
         defaults.set(folderURL.path, forKey: Self.installFolderPathKey)
+        if watchesInstallFolder {
+            queuedJobs.removeAll { $0.kind == .appBundle }
+            if currentJob?.kind == .appBundle, currentJob?.state == .awaitingApproval {
+                advanceToNextJob()
+            }
+        }
         scanWatchedFolder()
+    }
+
+    private var watchesInstallFolder: Bool {
+        let watched = watchedFolderURL.resolvingSymlinksInPath()
+        let destination = installFolderURL.resolvingSymlinksInPath()
+        if watched == destination { return true }
+        guard let folder = InstallerFileSnapshot.read(at: watched) else { return false }
+        return folder.identity == InstallerFileSnapshot.read(at: destination)?.identity
     }
 
     func resetWatchedFolder() {
@@ -215,8 +237,9 @@ final class InstallStore: ObservableObject {
             return
         }
 
+        let includeAppBundles = !watchesInstallFolder
         let latestInstallable = urls
-            .filter { shouldShowInstallable($0) && !isHiddenInstallable($0) }
+            .filter { shouldShowInstallable($0, includeAppBundles: includeAppBundles) && !isHiddenInstallable($0) }
             .sorted {
                 let lhsDate = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let rhsDate = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -272,8 +295,16 @@ final class InstallStore: ObservableObject {
     }
 
     func cleanup(_ item: InstallableItem) {
+        guard isCurrentItem(item), !isInstalling(item.url), !isQueuedToInstall(item.url) else { return }
+        // A menu may have been left open while this path was overwritten in place.
+        guard InstallerFileSnapshot.read(at: item.url) == item.snapshot else {
+            scanWatchedFolder()
+            return
+        }
+        if case .installed(let appURL, _) = item.status,
+           InstallerFileSnapshot.read(at: appURL)?.identity == item.snapshot.identity { return }
         do {
-            try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+            try trashInstaller(item.url)
             removeHiddenInstallable(item.url)
             removePendingJobs(for: item.url)
             addRecord(
@@ -294,13 +325,14 @@ final class InstallStore: ObservableObject {
     }
 
     func hide(_ item: InstallableItem) {
-        guard !isInstalling(item.url) else { return }
+        guard isCurrentItem(item), !isInstalling(item.url), !isQueuedToInstall(item.url) else { return }
         insertHiddenInstallable(item.url)
         removePendingJobs(for: item.url)
         scanWatchedFolder()
     }
 
     func unhide(_ item: InstallableItem) {
+        guard isCurrentItem(item) else { return }
         removeHiddenInstallable(item.url)
         scanWatchedFolder()
     }
@@ -533,6 +565,7 @@ final class InstallStore: ObservableObject {
     ) {
         guard !isHiddenInstallable(sourceURL),
               let kind = InstallableKind(url: sourceURL),
+              kind != .appBundle || !watchesInstallFolder,
               let snapshot = InstallerFileSnapshot.read(at: sourceURL), kind.accepts(snapshot) else { return }
         queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
         if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
@@ -589,7 +622,8 @@ final class InstallStore: ObservableObject {
     }
 
     private func isCurrentItem(_ item: InstallableItem) -> Bool {
-        guard item.url.deletingLastPathComponent().resolvingSymlinksInPath() == watchedFolderURL.resolvingSymlinksInPath(),
+        guard item.kind != .appBundle || !watchesInstallFolder,
+              item.url.deletingLastPathComponent().resolvingSymlinksInPath() == watchedFolderURL.resolvingSymlinksInPath(),
               InstallerFileSnapshot.read(at: item.url)?.identity == item.snapshot.identity else {
             removeJobsForMissingInstallers()
             scanWatchedFolder()
@@ -802,8 +836,9 @@ final class InstallStore: ObservableObject {
         appBundleSizeCache = appBundleSizeCache.filter { currentURLSet.contains($0.key) }
         appBundleSizeTasks.formIntersection(currentURLSet)
 
+        let includeAppBundles = !watchesInstallFolder
         let items: [InstallableItem] = urls
-            .filter { shouldShowInstallable($0) }
+            .filter { shouldShowInstallable($0, includeAppBundles: includeAppBundles) }
             .sorted {
                 let lhsDate = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let rhsDate = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -940,8 +975,9 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func shouldShowInstallable(_ url: URL) -> Bool {
+    private func shouldShowInstallable(_ url: URL, includeAppBundles: Bool) -> Bool {
         guard let kind = InstallableKind.recognized(at: url) else { return false }
+        if kind == .appBundle { return includeAppBundles }
         guard kind == .zipArchive else { return true }
 
         guard let fingerprint = zipFingerprint(for: url) else {
