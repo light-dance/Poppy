@@ -297,7 +297,9 @@ nonisolated final class InstallService: Sendable {
 
         // Check the actual copy before touching an existing installation. A source can
         // change during the copy or contain links that no longer work after the move.
-        guard isApplicationBundle(stagedApp) else { throw InstallServiceError.noAppFound }
+        guard isApplicationBundle(stagedApp) else {
+            throw InstallServiceError.copyFailed("The copied app bundle is incomplete or invalid.")
+        }
         try installer.verify()
         guard fileManager.fileExists(atPath: destinationApp.path) else {
             do {
