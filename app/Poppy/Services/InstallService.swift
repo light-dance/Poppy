@@ -64,8 +64,26 @@ nonisolated final class InstallService: Sendable {
         deleteAfterInstall: Bool,
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
+        try checkCancellation()
         guard fileManager.fileExists(atPath: sourceURL.path) else {
             throw InstallServiceError.missingFile(sourceURL)
+        }
+        if case .appBundle = kind {
+            guard isApplicationBundle(sourceURL) else { throw InstallServiceError.noAppFound }
+            // A symlink, case variation or /private prefix can give the same folder two URLs.
+            if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
+                return InstallResult(appURL: sourceURL, warnings: [])
+            }
+
+            // Check the nearest existing parent before ensureWritable creates anything
+            // inside the bundle that would later be moved to the Trash.
+            var parent = installDirectory
+            while !fileManager.fileExists(atPath: parent.path), parent.pathComponents.count > 1 {
+                parent.deleteLastPathComponent()
+            }
+            guard relationship(of: sourceURL, to: parent) == .other else {
+                throw InstallServiceError.copyFailed("Choose an install folder outside the downloaded app.")
+            }
         }
         try ensureWritable(installDirectory)
 
@@ -102,7 +120,7 @@ nonisolated final class InstallService: Sendable {
     ) async throws -> InstallResult {
         try checkCancellation()
         await progress("Copying \(appURL.deletingPathExtension().lastPathComponent)")
-        let destinationApp = try await placeApp(appURL, in: installDirectory, moveSource: false)
+        let destinationApp = try await placeApp(appURL, from: appURL, in: installDirectory, moveSource: false)
 
         var warnings: [String] = []
         if deleteAfterInstall, appURL.standardizedFileURL != destinationApp.standardizedFileURL {
@@ -133,7 +151,7 @@ nonisolated final class InstallService: Sendable {
 
             try checkCancellation()
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
-            destinationApp = try await placeApp(sourceApp, in: installDirectory, moveSource: false)
+            destinationApp = try await placeApp(sourceApp, from: dmgURL, in: installDirectory, moveSource: false)
         } catch {
             await detachIgnoringCancellation(mountPoint: mountPoint)
             throw error
@@ -187,13 +205,14 @@ nonisolated final class InstallService: Sendable {
         try await extractArchive(zipURL, to: extractionDirectory)
 
         let sourceApp = extractionDirectory.appendingPathComponent(appEntry, isDirectory: true).standardizedFileURL
-        guard contains(sourceApp, in: extractionDirectory) else {
+        guard relationship(of: extractionDirectory, to: sourceApp) == .contains else {
             throw InstallServiceError.archiveExtractFailed("The ZIP archive did not contain the expected app bundle.")
         }
+        guard isApplicationBundle(sourceApp) else { throw InstallServiceError.noAppFound }
 
         try checkCancellation()
         await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
-        let destinationApp = try await placeApp(sourceApp, in: installDirectory, moveSource: true)
+        let destinationApp = try await placeApp(sourceApp, from: zipURL, in: installDirectory, moveSource: true)
 
         var warnings: [String] = []
         if deleteAfterInstall {
@@ -207,8 +226,12 @@ nonisolated final class InstallService: Sendable {
     }
 
     /// Stage on the destination volume so the final move never needs a second copy.
-    private func placeApp(_ sourceApp: URL, in installDirectory: URL, moveSource: Bool) async throws -> URL {
-        guard isApplicationBundle(sourceApp) else { throw InstallServiceError.noAppFound }
+    private func placeApp(
+        _ sourceApp: URL,
+        from installer: URL,
+        in installDirectory: URL,
+        moveSource: Bool
+    ) async throws -> URL {
         let appName = sourceApp.deletingPathExtension().lastPathComponent
         let destinationApp = installDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
 
@@ -252,6 +275,9 @@ nonisolated final class InstallService: Sendable {
 
         var trashedAppURL: NSURL?
         if fileManager.fileExists(atPath: destinationApp.path) {
+            guard relationship(of: destinationApp, to: installer) == .other else {
+                throw InstallServiceError.copyFailed("The existing app contains the installer.")
+            }
             do {
                 try fileManager.trashItem(at: destinationApp, resultingItemURL: &trashedAppURL)
             } catch {
@@ -271,10 +297,18 @@ nonisolated final class InstallService: Sendable {
         return destinationApp
     }
 
-    private func contains(_ item: URL, in directory: URL) -> Bool {
+    private func relationship(of directory: URL, to item: URL) -> FileManager.URLRelationship? {
         var relationship: FileManager.URLRelationship = .other
-        try? fileManager.getRelationship(&relationship, ofDirectoryAt: directory, toItemAt: item.resolvingSymlinksInPath())
-        return relationship == .contains
+        do {
+            try fileManager.getRelationship(
+                &relationship,
+                ofDirectoryAt: directory.resolvingSymlinksInPath(),
+                toItemAt: item.resolvingSymlinksInPath()
+            )
+            return relationship
+        } catch {
+            return nil
+        }
     }
 
     /// Check bundle structure without loading any executable code. A regular file,
@@ -288,7 +322,7 @@ nonisolated final class InstallService: Sendable {
             let info = bundle.infoDictionary, !info.isEmpty,
             info["CFBundlePackageType"] == nil || info["CFBundlePackageType"] as? String == "APPL",
             let executable = bundle.executableURL?.resolvingSymlinksInPath(),
-            contains(executable, in: url),
+            relationship(of: url, to: executable) == .contains,
             (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
             fileManager.isExecutableFile(atPath: executable.path)
         else { return false }

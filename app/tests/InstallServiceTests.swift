@@ -34,6 +34,7 @@ struct InstallServiceTests {
         try await testStaging(in: root)
         try await testInvalidBundles(in: root)
         try await testZip(in: root)
+        try await testOverlappingFolders(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -112,6 +113,33 @@ struct InstallServiceTests {
         ) { _ in }
         try expect(result.appURL.lastPathComponent == "Zipped.app", "Expected a valid extracted app")
         try expect(files.fileExists(atPath: zip.path), "Expected the original ZIP to be kept")
+    }
+
+    private static func testOverlappingFolders(in root: URL) async throws {
+        let source = try makeApp(named: "Overlap", in: root)
+        let alias = root.appendingPathComponent("Alias", isDirectory: true)
+        try files.createSymbolicLink(at: alias, withDestinationURL: root)
+        let service = InstallService(fileManager: files)
+        for folder in [root, alias] {
+            let result = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: true
+            ) { _ in }
+            try expect(result.appURL == source && result.warnings.isEmpty, "Installing in place must leave the app alone")
+        }
+
+        let inside = alias.appendingPathComponent("Overlap.app/Contents/New/Folder", isDirectory: true)
+        let nested = try makeApp(named: "Overlap", in: source)
+        for (input, destination) in [(source, source), (source, inside), (nested, root)] {
+            do {
+                _ = try await service.install(
+                    sourceURL: input, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+                ) { _ in }
+                throw Failure(description: "Allowed overlapping source and destination")
+            } catch InstallServiceError.copyFailed {
+                try expect(files.fileExists(atPath: input.path), "Lost the original download")
+            }
+        }
+        try expect(!files.fileExists(atPath: inside.path), "Created a folder inside the original download")
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.
