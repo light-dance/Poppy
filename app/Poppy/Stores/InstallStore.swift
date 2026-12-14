@@ -9,7 +9,12 @@ final class InstallStore: ObservableObject {
     private static let installFolderPathKey = "installFolderPath"
     private static let hiddenInstallablePathsKey = "hiddenInstallablePaths"
 
-    @Published var currentJob: InstallJob?
+    @Published private(set) var currentJob: InstallJob? {
+        didSet {
+            if simulatedJob != nil { simulatedJob = nil }
+        }
+    }
+    @Published private(set) var simulatedJob: InstallJob?
     @Published private(set) var installableItems: [InstallableItem] = []
     @Published private(set) var hiddenInstallableItems: [InstallableItem] = []
     @Published private(set) var debugAppItems: [AppItem] = []
@@ -297,7 +302,8 @@ final class InstallStore: ObservableObject {
     }
 
     func simulateNotification(_ state: InstallJob.State) {
-        currentJob = InstallJob(
+        guard currentJob == nil, activeInstallJobID == nil else { return }
+        simulatedJob = InstallJob(
             sourceURL: watchedFolderURL.appendingPathComponent("ExampleApp-2.4.1.dmg"),
             appName: simulatedAppName(for: state),
             state: state
@@ -305,7 +311,16 @@ final class InstallStore: ObservableObject {
     }
 
     func dismissSimulatedNotification() {
-        currentJob = nil
+        simulatedJob = nil
+    }
+
+    func performNotificationAction(for job: InstallJob, _ action: (InstallStore) -> Void) {
+        // A sample may have the same filename as a real installer. Never act on its path.
+        if simulatedJob == job {
+            dismissSimulatedNotification()
+        } else if currentJob == job {
+            action(self)
+        }
     }
 
     func populateDebugAppItems() {

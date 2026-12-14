@@ -31,6 +31,33 @@ struct InstallStoreTests {
 
         try testHidesAcrossFolders(in: root, defaults: defaults)
         try await testSwitchDuringInstall(in: root, defaults: defaults)
+        try testSampleNotifications(in: root, defaults: defaults)
+    }
+
+    private static func testSampleNotifications(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Preview", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let realFile = folder.appendingPathComponent("ExampleApp-2.4.1.dmg")
+        try Data([1]).write(to: realFile)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.simulateNotification(.awaitingApproval)
+        guard let preview = store.simulatedJob else { throw Failure(description: "Missing simulation") }
+        var acted = false
+        store.performNotificationAction(for: preview) { _ in acted = true }
+        try expect(!acted && store.currentJob == nil && store.simulatedJob == nil && store.records.isEmpty,
+                   "Sample approval acted on a real installer")
+
+        store.simulateNotification(.installing("Preview"))
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let prompt = store.currentJob else { throw Failure(description: "Simulation blocked a real prompt") }
+        store.simulateNotification(.failed("Preview"))
+        store.dismissSimulatedNotification()
+        store.performNotificationAction(for: preview) { _ in acted = true }
+        try expect(!acted && store.currentJob == prompt && store.simulatedJob == nil,
+                   "A debug action affected a real prompt with the same filename")
+        store.performNotificationAction(for: prompt) { $0.cancelCurrentInstall() }
+        try expect(store.currentJob == nil && store.records.count == 1, "Lost the real prompt's action")
     }
 
     private static func testSwitchDuringInstall(in root: URL, defaults: UserDefaults) async throws {
