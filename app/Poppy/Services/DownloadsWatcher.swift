@@ -30,6 +30,10 @@ final class DownloadsWatcher {
         self.onLog = onLog
     }
 
+    func retryIfDisconnected() {
+        if reconnectTask != nil { start() }
+    }
+
     func start() {
         stop()
         onLog("Starting watcher for \(downloadsURL.path)")
