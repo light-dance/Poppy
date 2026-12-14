@@ -45,8 +45,11 @@ nonisolated enum InstallServiceError: LocalizedError {
 
 nonisolated struct InstallResult: Sendable {
     enum SourceCleanup: Sendable, Equatable {
+        /// Cleanup was disabled, unnecessary, or cancelled after installation.
         case kept
         case trashed
+        /// Requested cleanup could not finish, including when the original changed
+        /// or moved and it was no longer safe to attempt a Trash operation.
         case failed
     }
 
