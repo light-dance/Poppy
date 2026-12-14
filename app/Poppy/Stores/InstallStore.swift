@@ -28,6 +28,7 @@ final class InstallStore: ObservableObject {
     private var activeInstallTask: Task<Void, Never>?
     private var activeInstallJobID: UUID?
     private var watcher: DownloadsWatcher?
+    private var manualSelections = [URL: InstallerFileSnapshot.Identity]()
     private var hiddenInstallablePaths: Set<String>
     private var zipInstallableCache = [URL: ZipInstallableCacheEntry]()
     private var zipInspections = [URL: ZipInspection]()
@@ -95,11 +96,7 @@ final class InstallStore: ObservableObject {
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
             onDetected: { [weak self] sourceURL in
-                guard let self else { return }
-                self.handleDetectedInstallable(
-                    sourceURL,
-                    approvalBehavior: self.detectedInstallApprovalBehavior
-                )
+                self?.didDetectInstaller(sourceURL)
             },
             onChanged: { [weak self] in
                 self?.removeJobsForMissingInstallers()
@@ -117,6 +114,7 @@ final class InstallStore: ObservableObject {
         addDiagnosticLog("Stopping watcher")
         watcher?.stop()
         watcher = nil
+        manualSelections.removeAll()
         isWatching = false
     }
 
@@ -268,6 +266,7 @@ final class InstallStore: ObservableObject {
         removeJobsForMissingInstallers()
         guard !(isInstalling(sourceURL) && currentJob?.sourceIdentity == item.snapshot.identity),
               !isQueuedToInstall(sourceURL) else { return }
+        if watcher != nil { manualSelections[sourceURL] = item.snapshot.identity }
         removeHiddenInstallable(sourceURL)
         queuedJobs.removeAll { $0.sourceURL == sourceURL }
         let job = InstallJob(
@@ -562,6 +561,15 @@ final class InstallStore: ObservableObject {
         advanceToNextJob()
     }
 
+    func didDetectInstaller(_ sourceURL: URL) {
+        guard watcher != nil else { return }
+        // A quick manual install can finish and be dismissed before the watcher
+        // confirms readiness. Consume only the event for that exact download.
+        if let selected = manualSelections.removeValue(forKey: sourceURL),
+           InstallerFileSnapshot.read(at: sourceURL)?.identity == selected { return }
+        handleDetectedInstallable(sourceURL, approvalBehavior: detectedInstallApprovalBehavior)
+    }
+
     private func handleDetectedInstallable(
         _ sourceURL: URL,
         approvalBehavior: InstallJob.ApprovalBehavior = .manual
@@ -828,6 +836,7 @@ final class InstallStore: ObservableObject {
         }
 
         let currentURLSet = Set(urls)
+        manualSelections = manualSelections.filter { currentURLSet.contains($0.key) }
         if !hiddenInstallablePaths.isEmpty {
             let watchedPath = watchedFolderURL.standardizedFileURL.path
             let currentPaths = Set(urls.map { $0.standardizedFileURL.path })
