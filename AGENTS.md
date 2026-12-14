@@ -54,7 +54,7 @@ Run app commands on a macOS machine with Xcode installed:
 dinggy run --platform macos --project app/Poppy.xcodeproj --scheme Poppy
 ```
 
-Use `dinggy` for normal build/run validation; do not run direct `xcodebuild` commands for that workflow. The GitHub Actions build job performs a non-signing Release compile on macOS. There is currently no separate automated app test suite.
+Use `dinggy` for normal build/run validation; do not run direct `xcodebuild` commands for that workflow. The GitHub Actions build job performs a non-signing Release compile on macOS and runs the native regression suites with `app/scripts/test.sh`.
 
 Release and packaging instructions are in `app/README.md`; they require macOS signing and notarization credentials.
 

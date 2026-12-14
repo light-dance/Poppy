@@ -10,8 +10,8 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     @Published private(set) var hideInDock: Bool
     @Published private(set) var hideInMenuBar: Bool
 
-    private var notificationObserversByWindow: [ObjectIdentifier: NSObjectProtocol] = [:]
     private weak var mainWindow: NSWindow?
+    private weak var settingsWindow: NSWindow?
     private var shouldBringMainWindowForward = false
     private var openMainWindow: (() -> Void)?
 
@@ -26,10 +26,6 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func configure(openMainWindow: @escaping () -> Void) {
-        self.openMainWindow = openMainWindow
-    }
-
     func setHideInDock(_ isHidden: Bool) {
         hideInDock = isHidden
         updateActivationPolicy()
@@ -39,7 +35,18 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         hideInMenuBar = isHidden
     }
 
-    func showMainWindow() {
+    func setMainWindowOpener(_ open: @escaping () -> Void) {
+        let wasWaitingForOpener = openMainWindow == nil && shouldBringMainWindowForward
+        openMainWindow = open
+        if wasWaitingForOpener {
+            showMainWindow()
+        }
+    }
+
+    func showMainWindow(openMainWindow: (() -> Void)? = nil) {
+        if let openMainWindow {
+            self.openMainWindow = openMainWindow
+        }
         NSApp.setActivationPolicy(.regular)
 
         if let mainWindow {
@@ -48,24 +55,30 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         }
 
         shouldBringMainWindowForward = true
-        openMainWindow?()
+        self.openMainWindow?()
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func showSettings(openSettings: () -> Void) {
-        let windowsBeforeOpeningSettings = Set(NSApp.windows.map { ObjectIdentifier($0) })
-
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         openSettings()
 
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            // Use the window reported by the Settings scene. About and Logs can also be visible.
+            guard let window = self?.settingsWindow, window.isVisible || window.isMiniaturized else { return }
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            self.bringSettingsWindowForward(excluding: windowsBeforeOpeningSettings)
         }
     }
 
     func applicationShouldHandleReopen(hasVisibleWindows: Bool) -> Bool {
+        // Default reopen can focus Logs or Settings. Only defer to it before SwiftUI
+        // provides an opener and when there are no other windows to intercept the request.
+        guard mainWindow != nil || openMainWindow != nil || hasVisibleWindows else { return true }
         showMainWindow()
         return false
     }
@@ -101,50 +114,38 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         }
 
         sender.orderOut(nil)
-        applyActivationPolicyAfterMainWindowHides()
+        updateActivationPolicy()
         return false
     }
 
     func observeSettingsWindow(_ window: NSWindow) {
+        guard settingsWindow !== window else { return }
+
+        if let settingsWindow {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: settingsWindow)
+        }
+        settingsWindow = window
         configureSettingsWindow(window)
-        observePresentedWindow(window)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(settingsWindowWillClose),
+            name: NSWindow.willCloseNotification,
+            object: window
+        )
     }
 
-    private func observePresentedWindow(_ window: NSWindow) {
-        let id = ObjectIdentifier(window)
-        guard window !== mainWindow, notificationObserversByWindow[id] == nil else { return }
-
-        let observer = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: window,
-            queue: .main
-        ) { [weak self, id] _ in
-            guard let self else { return }
-
-            Task { @MainActor in
-                if let observer = self.notificationObserversByWindow.removeValue(forKey: id) {
-                    NotificationCenter.default.removeObserver(observer)
-                }
-            }
+    @objc private func settingsWindowWillClose(_ notification: Notification) {
+        // willClose fires before isVisible changes. SwiftUI may reuse this window on the next open.
+        DispatchQueue.main.async { [weak self] in
+            self?.updateActivationPolicy()
         }
-
-        notificationObserversByWindow[id] = observer
     }
 
     private func updateActivationPolicy() {
-        if hideInDock && mainWindow?.isVisible != true {
-            NSApp.setActivationPolicy(.accessory)
-        } else {
-            NSApp.setActivationPolicy(.regular)
+        let hasWindow = [mainWindow, settingsWindow].contains { window in
+            window?.isVisible == true || window?.isMiniaturized == true
         }
-    }
-
-    private func applyActivationPolicyAfterMainWindowHides() {
-        if hideInDock {
-            NSApp.setActivationPolicy(.accessory)
-        } else {
-            NSApp.setActivationPolicy(.regular)
-        }
+        NSApp.setActivationPolicy(hideInDock && !hasWindow ? .accessory : .regular)
     }
 
     private func configureSettingsWindow(_ window: NSWindow) {
@@ -167,32 +168,5 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func bringSettingsWindowForward(excluding previousWindowIDs: Set<ObjectIdentifier>) {
-        let settingsWindow = newlyPresentedSettingsWindow(excluding: previousWindowIDs) ?? existingPresentedSettingsWindow()
-
-        if let settingsWindow {
-            observePresentedWindow(settingsWindow)
-            settingsWindow.makeKeyAndOrderFront(nil)
-        }
-    }
-
-    private func newlyPresentedSettingsWindow(excluding previousWindowIDs: Set<ObjectIdentifier>) -> NSWindow? {
-        NSApp.windows.first { window in
-            isSettingsWindowCandidate(window) && !previousWindowIDs.contains(ObjectIdentifier(window))
-        }
-    }
-
-    private func existingPresentedSettingsWindow() -> NSWindow? {
-        NSApp.windows.first { window in
-            isSettingsWindowCandidate(window)
-                && window !== mainWindow
-                && !(window is NSPanel)
-        }
-    }
-
-    private func isSettingsWindowCandidate(_ window: NSWindow) -> Bool {
-        window.isVisible && window.canBecomeKey
     }
 }
