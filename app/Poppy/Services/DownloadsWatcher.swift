@@ -12,6 +12,7 @@ final class DownloadsWatcher {
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var stalledDownloads = [URL: StalledDownload]()
     private var stalledCheck: Task<Void, Never>?
+    private var stalledDelaySeconds = 2
     private var scanTask: Task<Void, Never>?
     private var needsRescan = false
     private var source: DispatchSourceFileSystemObject?
@@ -224,10 +225,13 @@ final class DownloadsWatcher {
     /// two failed reads. Never keep handles open or relaunch zipinfo for unchanged data.
     private func watchForResume(_ url: URL, file: InstallerFileSnapshot, archiveFooter: Data?) {
         stalledDownloads[url] = StalledDownload(file: file, archiveFooter: archiveFooter)
-        guard stalledCheck == nil else { return }
+        // A new arrival must not inherit a long backoff from unrelated stalled downloads.
+        // Once a fast check is pending, more arrivals share it instead of postponing it.
+        guard stalledCheck == nil || stalledDelaySeconds > 2 else { return }
+        stalledCheck?.cancel()
+        stalledDelaySeconds = 2
         stalledCheck = Task { [weak self] in
-            var delay = 2
-            while !Task.isCancelled {
+            while !Task.isCancelled, let delay = self?.stalledDelaySeconds {
                 try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
                 guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
                 let updates = await Self.stalledFileUpdates(files)
@@ -244,7 +248,7 @@ final class DownloadsWatcher {
                     self.stalledCheck = nil
                     return
                 }
-                delay = updates.needsScan ? 2 : min(delay * 2, 15)
+                self.stalledDelaySeconds = updates.needsScan ? 2 : min(delay * 2, 15)
             }
         }
     }

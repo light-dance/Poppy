@@ -21,10 +21,12 @@ struct DownloadsWatcherTests {
         )
         defer { watcher.stop() }
 
+        async let stalledBackoff: Void = checkNewStall(in: root)
         try checkFileSnapshots(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
+        try await stalledBackoff
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -140,6 +142,28 @@ struct DownloadsWatcherTests {
             detected.sorted() == ["Immediate.dmg", "Replaced.dmg"] && ignored == 12
         }
         precondition(changes > 0 && changes < 12, "Every non-app archive requested a separate list refresh")
+    }
+
+    private static func checkNewStall(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Backoff", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(downloadsURL: folder, onDetected: { detected.append($0.lastPathComponent) })
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Let one empty download reach the long retry interval while other test cases run.
+        try Data().write(to: folder.appendingPathComponent("Old.dmg"))
+        try await Task.sleep(for: .seconds(15))
+        let recent = folder.appendingPathComponent("Recent.dmg")
+        try Data().write(to: recent)
+        try await Task.sleep(for: .milliseconds(2_700))
+        let writer = try FileHandle(forWritingTo: recent)
+        try writer.write(contentsOf: Data([1]))
+        try writer.close()
+        try await eventually("A recent download inherited the old file's long retry interval") {
+            detected == ["Recent.dmg"]
+        }
     }
 
     private static func checkReadiness(in root: URL) async throws {
