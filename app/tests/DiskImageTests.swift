@@ -34,12 +34,14 @@ private actor ImageTool {
         self.fixture = fixture
     }
 
-    func run(_ arguments: [String]) async throws -> ShellResult {
+    func run(_ arguments: [String], timeout: Duration) async throws -> ShellResult {
         let files = FileManager.default
         guard let command = arguments.first else { throw Failure(description: "Missing image command") }
         commands.append(command)
         switch command {
         case "info":
+            let expected: Duration = commands.count == 1 ? .seconds(15) : .seconds(4)
+            guard timeout == expected else { throw Failure(description: "Unexpected inventory timeout \(timeout)") }
             if scenario == .cancelledCheck {
                 withUnsafeCurrentTask { $0?.cancel() }
                 try Task.checkCancellation()
@@ -56,7 +58,7 @@ private actor ImageTool {
             }
             return try plist(["images": images])
         case "attach":
-            guard arguments.last == image.path,
+            guard timeout == .seconds(5 * 60), arguments.last == image.path,
                   arguments.contains("-readonly"),
                   let index = arguments.firstIndex(of: "-mountrandom"), index + 1 < arguments.count else {
                 throw Failure(description: "Expected a read-only private mount")
@@ -104,7 +106,8 @@ private actor ImageTool {
             }
             return try plist(["system-entities": entities(at: point)])
         case "detach":
-            guard arguments == ["detach", point?.path ?? device], point != fixture, !Task.isCancelled else {
+            guard timeout == .seconds(7), arguments == ["detach", point?.path ?? device],
+                  point != fixture, !Task.isCancelled else {
                 throw Failure(description: "Unexpected, forced or cancelled detach")
             }
             if scenario == .cleanupFailure { throw Shell.Failure.timedOut("hdiutil") }
@@ -156,7 +159,7 @@ struct DiskImageTests {
         let tool = ImageTool(scenario: scenario, image: image, fixture: volume)
         let service = InstallService(
             fileManager: files,
-            diskImages: DiskImageService(temporaryDirectory: root) { try await tool.run($0) }
+            diskImages: DiskImageService(temporaryDirectory: root) { try await tool.run($0, timeout: $1) }
         )
 
         let task = Task {
