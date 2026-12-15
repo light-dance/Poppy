@@ -427,6 +427,7 @@ final class InstallStore: ObservableObject {
                 addRecord(
                     appName: appName,
                     sourceName: job.sourceURL.lastPathComponent,
+                    sourceKey: result.sourceKey,
                     appURL: result.appURL,
                     result: .success,
                     detail: (["Installed into \(installDirectory.path)"] + result.warnings).joined(separator: " ")
@@ -747,10 +748,14 @@ final class InstallStore: ObservableObject {
         scanWatchedFolder()
     }
 
-    private func addRecord(appName: String, sourceName: String, appURL: URL? = nil, result: InstallRecord.Result, detail: String) {
+    private func addRecord(
+        appName: String, sourceName: String, sourceKey: String? = nil, appURL: URL? = nil,
+        result: InstallRecord.Result, detail: String
+    ) {
         let record = InstallRecord(
             appName: appName,
             sourceName: sourceName,
+            sourceKey: sourceKey,
             appURL: appURL,
             date: Date(),
             result: result,
@@ -869,7 +874,7 @@ final class InstallStore: ObservableObject {
                     url: url,
                     snapshot: snapshot,
                     kind: kind,
-                    status: status(for: url, identity: snapshot.identity, kind: kind, installerDate: metadata.date),
+                    status: status(for: url, snapshot: snapshot, kind: kind, installerDate: metadata.date),
                     metadataDate: metadata.date,
                     sizeBytes: metadata.sizeBytes
                 )
@@ -1077,34 +1082,18 @@ final class InstallStore: ObservableObject {
     }
 
     private func status(
-        for sourceURL: URL, identity: InstallerFileSnapshot.Identity, kind: InstallableKind, installerDate: Date?
+        for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind, installerDate: Date?
     ) -> InstallableItem.Status {
-        if currentJob?.sourceIdentity == identity, let installingStatus = installingStatus(for: sourceURL) {
-            return installingStatus
+        if let currentJob, currentJob.sourceIdentity == snapshot.identity,
+           currentJob.sourceURL == sourceURL, case .installing(let step) = currentJob.state {
+            return .installing(step, startedAt: currentJob.startedAt)
         }
 
         if isQueuedToInstall(sourceURL) {
             return .installing("Waiting to install", startedAt: nil)
         }
 
-        if let installedAppURL = installedAppURL(for: sourceURL, kind: kind, installerDate: installerDate) {
-            return .installed(appURL: installedAppURL, installedAt: installedDate(for: sourceURL))
-        }
-
-        return .ready
-    }
-
-    private func installingStatus(for sourceURL: URL) -> InstallableItem.Status? {
-        guard currentJob?.sourceURL == sourceURL else { return nil }
-
-        switch currentJob?.state {
-        case .installing(let step):
-            return .installing(step, startedAt: currentJob?.startedAt)
-        case .some(.installed(let appURL, _)):
-            return .installed(appURL: appURL, installedAt: installedDate(for: sourceURL))
-        default:
-            return nil
-        }
+        return installedStatus(for: sourceURL, snapshot: snapshot, kind: kind, installerDate: installerDate)
     }
 
     private func isInstalling(_ sourceURL: URL) -> Bool {
@@ -1115,36 +1104,31 @@ final class InstallStore: ObservableObject {
         return false
     }
 
-    private func installedAppURL(for sourceURL: URL, kind: InstallableKind, installerDate: Date?) -> URL? {
-        // Prefer what Poppy actually installed from this file; app names often differ from installer names.
-        if let record = records.first(where: {
-            $0.result == .success && $0.sourceName == sourceURL.lastPathComponent && $0.appURL != nil
-        }),
-            let appURL = record.appURL,
-            installerDate.map({ record.date >= $0 }) ?? true,
-            FileManager.default.fileExists(atPath: appURL.path) {
-            return appURL
+    private func installedStatus(
+        for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind, installerDate: Date?
+    ) -> InstallableItem.Status {
+        let key = snapshot.historyKey(for: kind)
+        let sourceName = sourceURL.lastPathComponent
+        var hasHistory = false
+        for record in records where record.result == .success && record.sourceName == sourceName {
+            guard let appURL = record.appURL else { continue }
+            hasHistory = true
+            if record.sourceKey == key, AppBundleMetadata.executableURL(in: appURL) != nil {
+                return .installed(appURL: appURL, installedAt: record.date)
+            }
         }
+        // A filename shared with an older download is not proof this one was installed.
+        // Legacy history remains visible, but must never authorize bulk cleanup.
+        guard !hasHistory, let installerDate else { return .ready }
 
         for name in appNameCandidates(for: sourceURL, kind: kind) {
             let appURL = installFolderURL.appendingPathComponent(name).appendingPathExtension("app")
-            guard FileManager.default.fileExists(atPath: appURL.path) else { continue }
-
-            // An app that was already there before this download is an older copy, not this installer.
-            if let installerDate,
-               let appAddedDate = (try? appURL.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate,
-               appAddedDate < installerDate {
-                continue
-            }
-            return appURL
+            guard let added = (try? appURL.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate,
+                  added > max(installerDate, snapshot.modificationDate),
+                  AppBundleMetadata.executableURL(in: appURL) != nil else { continue }
+            return .installed(appURL: appURL, installedAt: added)
         }
-        return nil
-    }
-
-    private func installedDate(for sourceURL: URL) -> Date? {
-        records.first {
-            $0.result == .success && $0.sourceName == sourceURL.lastPathComponent
-        }?.date
+        return .ready
     }
 
     private func appNameCandidates(for sourceURL: URL, kind: InstallableKind) -> [String] {

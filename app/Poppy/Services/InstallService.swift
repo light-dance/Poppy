@@ -57,6 +57,7 @@ nonisolated struct InstallResult: Sendable {
     /// Non-fatal cleanup problems that happened after the app was installed.
     var warnings: [String]
     var sourceCleanup: SourceCleanup = .kept
+    var sourceKey: String?
 }
 
 nonisolated final class InstallService: Sendable {
@@ -162,6 +163,7 @@ nonisolated final class InstallService: Sendable {
             result = try await installZipArchive(source, installDirectory: installDirectory, progress: progress)
         }
 
+        result.sourceKey = source.snapshot.historyKey(for: kind)
         // The app is committed. Never delete a new download that reused this path
         // during the copy, extraction, unmount or the final progress callback.
         guard deleteAfterInstall, !Task.isCancelled else { return result }
