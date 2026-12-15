@@ -114,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         window.isReleasedWhenClosed = false
         window.center()
 
+        lifecycle.observeSecondaryWindow(window)
         let controller = NSWindowController(window: window)
         aboutWindowController = controller
         controller.showWindow(nil)
@@ -122,17 +123,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func installDebugMenuShortcutMonitor() {
         debugMenuShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 47 else {
-                return event
-            }
+            // Command-Shift-period belongs to the folder picker while it is open.
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option, .function])
+            guard let self, modifiers == [.command, .shift],
+                  event.characters(byApplyingModifiers: []) == ".",
+                  NSApp.modalWindow == nil, !(event.window is NSSavePanel), !(NSApp.keyWindow is NSSavePanel)
+            else { return event }
 
-            let requiredModifiers: NSEvent.ModifierFlags = [.command, .shift]
-            let activeModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard activeModifiers.isSuperset(of: requiredModifiers) else {
-                return event
+            if !event.isARepeat {
+                self.toggleDebugMenu()
             }
-
-            self?.toggleDebugMenu()
             return nil
         }
     }
@@ -216,13 +216,6 @@ private struct PoppyScenes: Scene {
                     appDelegate.checkForUpdates()
                 }
                 .disabled(!appDelegate.canCheckForUpdates)
-            }
-            CommandGroup(after: .appInfo) {
-                Button("Toggle Debug Menu") {
-                    showsDebugMenu.toggle()
-                }
-                .keyboardShortcut(".", modifiers: [.command, .shift])
-                .hidden()
             }
             CommandGroup(replacing: .newItem) {
                 Button(store.isWatching ? "Pause Watching" : "Start Watching") {
@@ -321,8 +314,11 @@ private struct PoppyScenes: Scene {
             )
         ) {
             Button {
-                appDelegate.lifecycle.showMainWindow { [openWindow] in
-                    openWindow(id: "main")
+                // Let the status menu finish tracking before activating a window.
+                DispatchQueue.main.async { [appDelegate, openWindow] in
+                    appDelegate.lifecycle.showMainWindow {
+                        openWindow(id: "main")
+                    }
                 }
             } label: {
                 Label("Open Poppy", systemImage: "sidebar.left")
@@ -371,8 +367,10 @@ private struct PoppyScenes: Scene {
             Divider()
 
             Button {
-                appDelegate.lifecycle.showSettings {
-                    openSettings()
+                DispatchQueue.main.async { [appDelegate, openSettings] in
+                    appDelegate.lifecycle.showSettings {
+                        openSettings()
+                    }
                 }
             } label: {
                 Label("Settings", systemImage: "gearshape")
@@ -442,6 +440,12 @@ private struct PoppyScenes: Scene {
 
         Window("Poppy Logs", id: "logs") {
             DiagnosticLogView(store: store)
+                .background {
+                    WindowLifecycleReporter { window in
+                        appDelegate.lifecycle.observeSecondaryWindow(window)
+                    }
+                    .frame(width: 0, height: 0)
+                }
         }
         .defaultSize(width: 760, height: 480)
     }
