@@ -219,9 +219,8 @@ nonisolated final class InstallService: Sendable {
         var result: InstallResult
         do {
             try source.verify()
-            guard let mountPoint = attachment.mountPoints.first else { throw InstallServiceError.noMountPoint }
             await progress("Finding app bundle")
-            let sourceApp = try findApp(in: mountPoint)
+            let sourceApp = try findApp(in: attachment.mountPoints)
 
             try checkCancellation()
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
@@ -320,11 +319,16 @@ nonisolated final class InstallService: Sendable {
         }
 
         do {
-            if moveSource {
+            // Moving an extracted ZIP across volumes would perform another
+            // uninterruptible copy. Leave its removal to the extraction cleanup.
+            if moveSource, let device = InstallerFileSnapshot.read(at: sourceApp)?.identity.device,
+               InstallerFileSnapshot.read(at: stagingDirectory)?.identity.device == device {
                 try fileManager.moveItem(at: sourceApp, to: stagedApp)
             } else {
-                try fileManager.copyItem(at: sourceApp, to: stagedApp)
+                try Self.copyBundle(at: sourceApp, to: stagedApp)
             }
+        } catch is CancellationError {
+            throw InstallServiceError.cancelled
         } catch {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
@@ -407,6 +411,44 @@ nonisolated final class InstallService: Sendable {
         } catch {
             return InstallResult(appURL: installedApp, warnings: ["The previous version was kept at \(backup.path)."])
         }
+    }
+
+    /// Copy into a fresh staging path. The caller owns removal of a partial copy.
+    static func copyBundle(at source: URL, to destination: URL, didCopyFile: (@Sendable () -> Void)? = nil) throws {
+        guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
+        defer { copyfile_state_free(state) }
+
+        // copyfile calls back synchronously for each entry and for writes when
+        // cloning isn't possible. Continuing after a write error would retry it.
+        let callback: copyfile_callback_t = { kind, stage, _, _, _, context in
+            if kind == COPYFILE_RECURSE_FILE, stage == COPYFILE_FINISH, let context {
+                context.assumingMemoryBound(to: (@Sendable () -> Void).self).pointee()
+            }
+            return stage == COPYFILE_ERR || Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
+        }
+        let pointer = unsafeBitCast(callback, to: UnsafeRawPointer.self)
+        guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), pointer) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
+        // Preserve permissions, ACLs and extended attributes (including quarantine).
+        // Copy symlinks themselves and use APFS clones when available.
+        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        let result: Int32
+        if let didCopyFile {
+            // The synchronous copy is the only place that can use the borrowed callback.
+            result = try withUnsafePointer(to: didCopyFile) { context in
+                guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), context) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                return copyfile(source.path, destination.path, state, flags)
+            }
+        } else {
+            result = copyfile(source.path, destination.path, state, flags)
+        }
+        let failure = errno
+        try Task.checkCancellation()
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
     }
 
     private func relationship(of directory: URL, to item: URL) -> FileManager.URLRelationship? {
@@ -495,33 +537,46 @@ nonisolated final class InstallService: Sendable {
             .joined(separator: "\n")
     }
 
-    /// Picks the shallowest valid app, skipping uninstallers unless nothing else is available.
-    private func findApp(in mountPoint: URL) throws -> URL {
-        guard let enumerator = fileManager.enumerator(
-            at: mountPoint,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else {
-            throw InstallServiceError.noAppFound
-        }
-
-        var apps: [(url: URL, depth: Int)] = []
-        for case let url as URL in enumerator where isApplicationBundle(url) {
-            apps.append((url, enumerator.level))
-        }
-
-        let installableApps = apps.filter { !$0.url.lastPathComponent.localizedCaseInsensitiveContains("uninstall") }
-        let candidates = installableApps.isEmpty ? apps : installableApps
-        let app = candidates.min {
-            if $0.depth != $1.depth {
-                return $0.depth < $1.depth
+    /// Search all volumes at the same depth before inspecting nested folders. Most
+    /// images have an app at the root, so their documentation never needs a walk.
+    private func findApp(in mountPoints: [URL]) throws -> URL {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
+        var directories = mountPoints
+        var fallback: URL?
+        while !directories.isEmpty {
+            var nested: [URL] = []
+            var apps: [URL] = []
+            var uninstallers: [URL] = []
+            for directory in directories {
+                try checkCancellation()
+                guard let entries = try? fileManager.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+                ) else { continue }
+                for entry in entries {
+                    try checkCancellation()
+                    if entry.pathExtension.lowercased() == "app" {
+                        guard isApplicationBundle(entry) else { continue }
+                        if entry.lastPathComponent.localizedCaseInsensitiveContains("uninstall") {
+                            uninstallers.append(entry)
+                        } else {
+                            apps.append(entry)
+                        }
+                    } else if apps.isEmpty,
+                              let values = try? entry.resourceValues(forKeys: keys),
+                              values.isDirectory == true, values.isSymbolicLink == false, values.isPackage != true {
+                        nested.append(entry)
+                    }
+                }
             }
-            return $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
+            if let app = apps.min(by: orderedByName) { return app }
+            fallback = fallback ?? uninstallers.min(by: orderedByName)
+            directories = nested
         }
+        guard let fallback else { throw InstallServiceError.noAppFound }
+        return fallback
+    }
 
-        guard let app else {
-            throw InstallServiceError.noAppFound
-        }
-        return app.url
+    private func orderedByName(_ lhs: URL, _ rhs: URL) -> Bool {
+        lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
     }
 }
