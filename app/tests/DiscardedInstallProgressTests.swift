@@ -51,6 +51,14 @@ struct DiscardedInstallProgressTests {
         try files.createDirectory(at: inbox, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: root) }
         for file in [first, second, third] { try Data([1]).write(to: file) }
+        let app = inbox.appendingPathComponent("Queued.app", isDirectory: true)
+        let executable = app.appendingPathComponent("Contents/MacOS/Queued")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Queued", "CFBundlePackageType": "APPL", "CFBundleIdentifier": "test.queued"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try Data("inert".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(inbox.path, forKey: "watchedFolderPath")
@@ -161,6 +169,28 @@ struct DiscardedInstallProgressTests {
         try await waitForFailure(first)
         store.dismissCurrentJob()
         try await waitForFailure(third)
+        store.dismissCurrentJob()
+
+        // Keep the recursive check on the worker. A nested edit can leave the
+        // root unchanged, but must still clear Waiting and preserve the source.
+        let original = try ready(app)
+        store.installNow(try ready(first))
+        store.installNow(original)
+        try await waitForFailure(first)
+        let edited = Data("changed".utf8)
+        try edited.write(to: executable)
+        guard original.snapshot == InstallerFileSnapshot.read(at: app),
+              original.bundleFingerprint != (try AppBundleFingerprint.read(at: app)) else {
+            throw Failure(description: "Expected a nested-only change")
+        }
+        store.dismissCurrentJob()
+        try await waitForFailure(app)
+        let refreshed = try ready(app)
+        guard store.installingItems.isEmpty, refreshed.bundleFingerprint != original.bundleFingerprint,
+              try Data(contentsOf: executable) == edited,
+              !files.fileExists(atPath: root.appendingPathComponent("Install/Queued.app").path) else {
+            throw Failure(description: "Stale bundle progress or install after a nested edit")
+        }
         store.dismissCurrentJob()
     }
 
