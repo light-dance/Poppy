@@ -40,7 +40,7 @@ final class InstallStore: ObservableObject {
     private var applicationIdentities = [InstallerInventory.Destination: InstallerFileSnapshot.Identity]()
     private var needsFolderScan = false
     private let cleanupVerifier = CleanupVerifier()
-    private var cleanupChecks = [URL: (fingerprint: AppBundleFingerprint, task: Task<Void, Never>)]()
+    private var cleanupChecks = [URL: (item: InstallableItem, task: Task<Void, Never>)]()
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
@@ -342,35 +342,45 @@ final class InstallStore: ObservableObject {
             scanWatchedFolder()
             return nil
         }
-        if case .installed(let appURL, _) = item.status,
-           InstallerFileSnapshot.read(at: appURL)?.identity == item.snapshot.identity { return nil }
-        guard let fingerprint = item.bundleFingerprint else {
-            guard item.kind != .appBundle else { return nil }
+        guard item.kind != .appBundle || item.bundleFingerprint != nil else { return nil }
+        let installedIdentity: InstallerFileSnapshot.Identity?
+        if case .installed(let appURL, _) = item.status {
+            let destination = InstallerInventory.Destination(path: appURL.path, bundleIdentifier: item.installedBundleIdentifier)
+            guard let current = InstallerFileSnapshot.read(at: appURL), current.isDirectory,
+                  current.identity != item.snapshot.identity,
+                  applicationIdentities[destination].map({ $0 == current.identity }) ?? true else {
+                scanWatchedFolder()
+                return nil
+            }
+            installedIdentity = current.identity
+        } else if item.kind != .appBundle {
             finishCleanup(item, result: Result { try trashInstaller(item.url) })
             return nil
+        } else {
+            installedIdentity = nil
         }
 
         if let check = cleanupChecks[item.url] {
-            if check.fingerprint == fingerprint { return check.task }
+            if check.item == item { return check.task }
             check.task.cancel()
         }
         // Compare and move within one coordinated write, without a trip
         // back through the main actor between those two operations.
         let check = Task { [weak self, cleanupVerifier, trashInstaller] in
-            let result = await cleanupVerifier.remove(item, matching: fingerprint, using: trashInstaller)
+            let result = await cleanupVerifier.remove(item, installedIdentity: installedIdentity, using: trashInstaller)
             guard let self else { return }
             // A cancellation may race a completed move. Record the actual
             // outcome without clearing a newer check for the same path.
             if !Task.isCancelled { self.cleanupChecks.removeValue(forKey: item.url) }
             guard let result else {
                 guard !Task.isCancelled else { return }
-                self.addDiagnosticLog("Skipped cleanup of a changed app: \(item.url.lastPathComponent)")
+                self.addDiagnosticLog("Skipped cleanup after the installer or installed app changed: \(item.url.lastPathComponent)")
                 self.scanWatchedFolder()
                 return
             }
             self.finishCleanup(item, result: result)
         }
-        cleanupChecks[item.url] = (fingerprint, check)
+        cleanupChecks[item.url] = (item, check)
         return check
     }
 
@@ -1266,20 +1276,38 @@ private struct ZipInspection {
 // Bulk cleanup must not run an unbounded number of filesystem walks in parallel.
 private actor CleanupVerifier {
     func remove(
-        _ item: InstallableItem, matching fingerprint: AppBundleFingerprint,
+        _ item: InstallableItem, installedIdentity: InstallerFileSnapshot.Identity?,
         using trash: @Sendable (URL) throws -> Void
     ) -> Result<Void, Error>? {
         guard !Task.isCancelled else { return nil }
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var error: NSError?
         var result: Result<Void, Error>?
-        coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
-            guard !Task.isCancelled,
-                  InstallerFileSnapshot.read(at: url) == item.snapshot,
-                  (try? AppBundleFingerprint.read(at: url)) == fingerprint,
-                  InstallerFileSnapshot.read(at: item.url) == item.snapshot,
-                  !Task.isCancelled else { return }
-            result = Result { try trash(item.url) }
+        func removeIfUnchanged(_ url: URL) -> Result<Void, Error>? {
+            guard !Task.isCancelled, InstallerFileSnapshot.read(at: url) == item.snapshot else { return nil }
+            if let fingerprint = item.bundleFingerprint {
+                guard (try? AppBundleFingerprint.read(at: url)) == fingerprint else { return nil }
+            }
+            if case .installed(let app, _) = item.status {
+                guard let installedIdentity,
+                      InstallerInventory.validApplication(
+                          at: app, expectedBundleIdentifier: item.installedBundleIdentifier
+                      ) == installedIdentity else { return nil }
+            }
+            guard InstallerFileSnapshot.read(at: item.url) == item.snapshot,
+                  !Task.isCancelled else { return nil }
+            return Result { try trash(item.url) }
+        }
+        if case .installed(let app, _) = item.status {
+            // Cleanup depends on the installed copy still being usable.
+            coordinator.coordinate(
+                readingItemAt: app, options: .withoutChanges,
+                writingItemAt: item.url, options: .forDeleting, error: &error
+            ) { _, url in result = removeIfUnchanged(url) }
+        } else {
+            coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
+                result = removeIfUnchanged(url)
+            }
         }
         if let error { return .failure(error) }
         return result

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 @main
 struct InstalledApplicationTests {
@@ -107,7 +108,64 @@ struct InstalledApplicationTests {
         precondition(obsolete?.isCancelled == true)
         precondition(store.readyItems.count == 2 && store.installedItems.isEmpty && !store.isWatching)
         try await testBundleIdentity(in: root)
+        try await testCleanupDestination(in: root)
         print("Installed application tests passed")
+    }
+
+    private static func testCleanupDestination(in root: URL) async throws {
+        let downloads = root.appendingPathComponent("Cleanup downloads", isDirectory: true)
+        let destination = root.appendingPathComponent("Cleanup apps", isDirectory: true)
+        let identifier = "com.example.Keep"
+        let app = try makeApp("Keep", in: destination, identifier: identifier)
+        let bundle = try makeApp("Keep", in: downloads, identifier: identifier)
+        let image = downloads.appendingPathComponent("Keep.dmg")
+        try Data([1]).write(to: image)
+        let moves = Mutex<[URL]>([])
+        let store = InstallStore(defaults: FixtureDefaults(downloads, destination), modelContext: nil) { url in
+            moves.withLock { $0.append(url) }
+        }
+        for source in [image, bundle] {
+            let kind = InstallableKind(url: source)!
+            let contents = source == bundle ? try AppBundleFingerprint.read(at: source) : nil
+            let key = InstallerFileSnapshot.read(at: source)!.historyKey(for: kind, contents: contents)
+            store.records.append(InstallRecord(
+                appName: "Keep", sourceName: source.lastPathComponent, sourceKey: key, bundleIdentifier: identifier,
+                appURL: app, date: Date(), result: .success, detail: ""
+            ))
+        }
+        func refresh() async {
+            store.setWatchedFolder(downloads)
+            await store.folderScan?.value
+            await store.applicationScan?.value
+        }
+        await refresh()
+        let stale = store.installedItems
+        precondition(stale.count == 2)
+        try files.moveItem(at: app, to: root.appendingPathComponent("Moved.app"))
+        for item in stale { await store.cleanup(item)?.value }
+        await store.folderScan?.value
+        precondition(moves.withLock { $0.isEmpty } && store.readyItems.count == 2,
+                     "Cleanup used a missing installed copy")
+
+        _ = try makeApp("Keep", in: destination, identifier: identifier)
+        await refresh()
+        let current = store.installedItems
+        precondition(current.count == 2)
+        // Replacing only Info.plist leaves the root identity unchanged.
+        let checks = current.compactMap { store.cleanup($0) }
+        _ = try makeApp("Keep", in: destination, identifier: "com.example.Other")
+        for check in checks { await check.value }
+        await store.folderScan?.value
+        precondition(moves.withLock { $0.isEmpty } && store.readyItems.count == 2,
+                     "Cleanup trusted a different app at the same path")
+
+        _ = try makeApp("Keep", in: destination, identifier: identifier)
+        await refresh()
+        for item in store.installedItems { await store.cleanup(item)?.value }
+        let deleted = moves.withLock { $0.map { $0.resolvingSymlinksInPath().path } }
+        let expected = [image, bundle].map { $0.resolvingSymlinksInPath().path }
+        precondition(deleted.count == 2 && Set(deleted) == Set(expected),
+                     "Fresh cleanup did not reach the two selected installers")
     }
 
     private static func testBundleIdentity(in root: URL) async throws {
