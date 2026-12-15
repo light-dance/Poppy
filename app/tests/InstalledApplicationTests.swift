@@ -175,6 +175,10 @@ struct InstalledApplicationTests {
         await refresh()
         precondition(store.installedRecordItems == [AppItem(installRecord: record)])
 
+        let padded = " \(identifier) "
+        _ = try makeApp("Tagged", in: destination, identifier: padded)
+        precondition(AppBundleMetadata.validatedApplication(in: app)?.bundleIdentifier == padded)
+        precondition(InstallerInventory.validApplication(at: app, expectedBundleIdentifier: identifier) == nil)
         _ = try makeApp("Tagged", in: destination, identifier: "  ")
         precondition(AppBundleMetadata.validatedApplication(in: app)?.bundleIdentifier == nil)
         await store.openApp(at: app, expectedBundleIdentifier: record.bundleIdentifier) { launched.append($0) }.value
