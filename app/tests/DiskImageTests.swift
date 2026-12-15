@@ -4,6 +4,7 @@ private nonisolated enum Scenario: CaseIterable, Sendable {
     case interrupted, lateMount, interruptedReuse, stalled, cleanupFailure, incompleteDetach
     case cancelledCheck
     case fresh, existing, reused, unmounted, noVolume, staleDevice, malformed, failedAttach, noApp, cancelled, changed, busy
+    case multiVolume, nested, uninstallerOnly
 }
 
 private nonisolated struct Failure: Error, CustomStringConvertible {
@@ -23,6 +24,7 @@ private actor ImageTool {
     let fixture: URL
     private let device = "/dev/disk999999"
     private var point: URL?
+    private var secondVolume: URL?
     private(set) var commands: [String] = []
 
     init(scenario: Scenario, image: URL, fixture: URL) {
@@ -68,6 +70,21 @@ private actor ImageTool {
                 point = mount
                 if scenario == .noApp {
                     try files.createDirectory(at: mount, withIntermediateDirectories: false)
+                } else if [.multiVolume, .nested, .uninstallerOnly].contains(scenario) {
+                    let sample = fixture.appendingPathComponent("Sample.app")
+                    let extras = mount.appendingPathComponent("Extras", isDirectory: true)
+                    try files.createDirectory(at: extras, withIntermediateDirectories: true)
+                    try files.copyItem(at: sample, to: mount.appendingPathComponent("Uninstall.app"))
+                    try files.createSymbolicLink(at: mount.appendingPathComponent("Applications"), withDestinationURL: fixture)
+                    try files.createSymbolicLink(at: mount.appendingPathComponent("Alias.app"), withDestinationURL: sample)
+                    if scenario != .uninstallerOnly {
+                        try files.copyItem(at: sample, to: extras.appendingPathComponent("Nested.app"))
+                    }
+                    if scenario == .multiVolume {
+                        let other = root.appendingPathComponent("dmg.other", isDirectory: true)
+                        try files.copyItem(at: fixture, to: other)
+                        secondVolume = other
+                    }
                 } else {
                     try files.copyItem(at: fixture, to: mount)
                 }
@@ -90,6 +107,7 @@ private actor ImageTool {
             if scenario == .incompleteDetach { return ShellResult(status: 0, output: "", error: "") }
             if scenario == .busy { return ShellResult(status: 1, output: "", error: "busy") }
             if let point { try files.removeItem(at: point) }
+            if let secondVolume { try files.removeItem(at: secondVolume) }
             return ShellResult(status: 0, output: "", error: "")
         default:
             throw Failure(description: "Unexpected image command \(command)")
@@ -99,6 +117,7 @@ private actor ImageTool {
     private func entities(at mount: URL?) -> [[String: String]] {
         var entries = [["dev-entry": device]]
         if let mount { entries.append(["dev-entry": "\(device)s1", "mount-point": mount.path]) }
+        if let secondVolume { entries.append(["dev-entry": "\(device)s2", "mount-point": secondVolume.path]) }
         return entries
     }
 
@@ -145,6 +164,7 @@ struct DiskImageTests {
                 if scenario == .cancelled, step == "Finding app bundle" { withUnsafeCurrentTask { $0?.cancel() } }
             }
         }
+        let shouldTrash = [Scenario.fresh, .malformed, .multiVolume, .nested, .uninstallerOnly].contains(scenario)
         do {
             if scenario == .stalled {
                 let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -157,9 +177,16 @@ struct DiskImageTests {
                 guard .now < deadline else { throw Failure(description: "Stalled mount ignored cancellation") }
             }
             let result = try await task.value
-            guard [.fresh, .malformed, .existing, .reused, .busy].contains(scenario),
-                  result.sourceCleanup == ([.fresh, .malformed].contains(scenario) ? .trashed : .kept),
+            let expectedName: String
+            switch scenario {
+            case .nested: expectedName = "Nested.app"
+            case .uninstallerOnly: expectedName = "Uninstall.app"
+            default: expectedName = "Sample.app"
+            }
+            guard shouldTrash || [.existing, .reused, .busy].contains(scenario),
+                  result.sourceCleanup == (shouldTrash ? .trashed : .kept),
                   result.warnings.isEmpty == (scenario != .busy),
+                  result.appURL.lastPathComponent == expectedName,
                   files.fileExists(atPath: result.appURL.path) else {
                 throw Failure(description: "Unexpected install result for \(scenario)")
             }
@@ -193,7 +220,7 @@ struct DiskImageTests {
         }
         guard detachCount == expected,
               commands.contains("attach") == (scenario != .existing && scenario != .unmounted),
-              files.fileExists(atPath: image.path) == ![.fresh, .malformed].contains(scenario),
+              files.fileExists(atPath: image.path) == !shouldTrash,
               files.fileExists(atPath: executable.path) else {
             throw Failure(description: "Wrong cleanup for \(scenario), commands \(commands)")
         }

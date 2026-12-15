@@ -22,7 +22,9 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
+        try await checkStartupAndBatch(in: root)
         try await checkReadiness(in: root)
+        try await checkNestedBundleCopy(in: root)
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -43,10 +45,26 @@ struct DownloadsWatcherTests {
         try await eventually("Watcher did not notice a moved folder") { changes > previousChanges }
         let afterMove = changes
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
-        try await eventually("Watcher did not reopen the configured folder") { changes > afterMove }
+        try Data([3]).write(to: folder.appendingPathComponent("During outage.dmg"))
+        try await eventually("Watcher missed a file created before reconnecting") {
+            changes > afterMove && detected == ["New.dmg", "During outage.dmg"]
+        }
         try Data([3]).write(to: folder.appendingPathComponent("After move.dmg"))
         try await eventually("Installer missed after folder recreation") {
-            detected == ["New.dmg", "After move.dmg"]
+            detected == ["New.dmg", "During outage.dmg", "After move.dmg"]
+        }
+
+        // When the original directory is restored, a manual retry must not re-prompt for
+        // existing files. Only additions made while it was away should produce new prompts.
+        let saved = root.appendingPathComponent("Saved", isDirectory: true)
+        let beforeRetry = changes
+        try files.moveItem(at: folder, to: saved)
+        try await eventually("Watcher did not notice the second outage") { changes > beforeRetry }
+        try Data([7]).write(to: saved.appendingPathComponent("During retry.dmg"))
+        try files.moveItem(at: saved, to: folder)
+        watcher.retryIfDisconnected()
+        try await eventually("Explicit retry lost a new file or re-prompted for an old one") {
+            detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"]
         }
 
         try files.createDirectory(at: folder.appendingPathComponent("Folder.dmg"), withIntermediateDirectories: false)
@@ -66,7 +84,7 @@ struct DownloadsWatcherTests {
         try Data([5]).write(to: folder.appendingPathComponent("Ignored.dmg"))
         try await Task.sleep(for: .milliseconds(1_200))
         precondition(log.count == stoppedCount, "A stopped watcher retried a stale ZIP")
-        precondition(detected == ["New.dmg", "After move.dmg"])
+        precondition(detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"])
     }
 
     private static func checkFileSnapshots(in root: URL) throws {
@@ -102,16 +120,62 @@ struct DownloadsWatcherTests {
         precondition(written.identity != replaced.identity && written.size == replaced.size)
     }
 
+    private static func checkStartupAndBatch(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Startup", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let existing = folder.appendingPathComponent("Déjà vu.DMG")
+        let replacement = folder.appendingPathComponent("Replaced.dmg")
+        let reused = folder.appendingPathComponent("Reused.dmg")
+        try Data([1]).write(to: existing)
+        try Data([2]).write(to: replacement)
+        try Data([3]).write(to: reused)
+        let originalIdentity = InstallerFileSnapshot.read(at: reused)!.identity
+
+        let document = root.appendingPathComponent("Document.txt")
+        let archive = root.appendingPathComponent("Document.zip")
+        try Data("fixture".utf8).write(to: document)
+        let result = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", document.path, archive.path])
+        precondition(result.status == 0)
+        var detected: [String] = []
+        var changes = 0
+        var ignored = 0
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { detected.append($0.lastPathComponent) },
+            onChanged: { changes += 1 },
+            onLog: { if $0.contains("Zip ignored") { ignored += 1 } }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Do not yield after start: these files precede the first dispatch source callback.
+        try Data([3]).write(to: replacement, options: .atomic)
+        try Data([4]).write(to: folder.appendingPathComponent("Immediate.dmg"))
+        // Simulate a reused inode deterministically by changing only the birth time.
+        try files.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: reused.path)
+        let newIdentity = InstallerFileSnapshot.read(at: reused)!.identity
+        precondition(newIdentity.inode == originalIdentity.inode && newIdentity != originalIdentity)
+        for index in 0..<12 {
+            try files.copyItem(at: archive, to: folder.appendingPathComponent("Document-\(index).zip"))
+        }
+        try await eventually("Missed files added immediately at startup or detected a preexisting item") {
+            detected.sorted() == ["Immediate.dmg", "Replaced.dmg", "Reused.dmg"] && ignored == 12
+        }
+        // Allow a registration scan plus one coalesced event batch. Each ignored ZIP must stay quiet.
+        precondition((1...2).contains(changes), "The startup batch caused excessive list refreshes")
+    }
+
     private static func checkReadiness(in root: URL) async throws {
         let files = FileManager.default
         let folder = root.appendingPathComponent("Readiness", isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         var detected: [String] = []
-        var failedRead = false
+        var failedReads = 0
         let watcher = DownloadsWatcher(
             downloadsURL: folder,
             onDetected: { detected.append($0.lastPathComponent) },
-            onLog: { if $0.contains("Zip inspection failed") { failedRead = true } }
+            onLog: { if $0.contains("Zip inspection failed") { failedReads += 1 } }
         )
         watcher.start()
         defer { watcher.stop() }
@@ -122,7 +186,7 @@ struct DownloadsWatcherTests {
         try Data().write(to: disk)
         try Data([1]).write(to: archive)
         try files.createDirectory(at: app, withIntermediateDirectories: false)
-        try await eventually("No failed read of incomplete ZIP") { failedRead }
+        try await eventually("No failed read of incomplete ZIP") { failedReads > 0 }
         precondition(detected.isEmpty, "Empty, incomplete or unreadable files should not trigger prompts")
 
         // File writes are not directory events. The watcher must check fresh sizes until they settle.
@@ -157,6 +221,7 @@ struct DownloadsWatcherTests {
             arguments: ["-c", "-k", "--keepParent", app.path, fixture.path]
         )
         precondition(result.status == 0)
+        precondition(failedReads == 2, "Unchanged ZIP data was repeatedly inspected")
         let zipWriter = try FileHandle(forWritingTo: archive)
         try zipWriter.write(contentsOf: Data(contentsOf: fixture))
         try zipWriter.close()
@@ -164,13 +229,79 @@ struct DownloadsWatcherTests {
             detected.sorted() == ["Growing.app", "Growing.dmg", "Growing.dmg", "Growing.zip"]
         }
 
+        // An in-place repair can preserve both size and modification date.
+        let paused = folder.appendingPathComponent("Paused.zip")
+        let valid = try Data(contentsOf: fixture)
+        try Data(repeating: 0, count: valid.count).write(to: paused)
+        let originalDate = InstallerFileSnapshot.read(at: paused)!.modificationDate
+        try await eventually("ZIP did not enter stalled monitoring") { failedReads == 4 }
+        let pausedWriter = try FileHandle(forWritingTo: paused)
+        try pausedWriter.write(contentsOf: valid)
+        try pausedWriter.close()
+        try files.setAttributes([.modificationDate: originalDate], ofItemAtPath: paused.path)
+        try await eventually("Missed an in-place ZIP repair") { detected.last == "Paused.zip" }
+
         // A file that disappears before the stability check must never trigger an install.
         let transient = folder.appendingPathComponent("Transient.dmg")
         try Data([1]).write(to: transient)
         try await Task.sleep(for: .milliseconds(250))
         try files.removeItem(at: transient)
         try await Task.sleep(for: .seconds(1))
-        precondition(detected.count == 4, "Stale or duplicate prompt")
+        precondition(detected.count == 5, "Stale or duplicate prompt")
+    }
+
+    private static func checkNestedBundleCopy(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Bundle copy", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(downloadsURL: folder, onDetected: { detected.append($0.lastPathComponent) })
+        watcher.start()
+        defer { watcher.stop() }
+
+        // The executable and shallow directory structure can be complete long before the resources.
+        let contents = folder.appendingPathComponent("Copy.app/Contents", isDirectory: true)
+        let executable = contents.appendingPathComponent("MacOS/Copy")
+        let data = contents.appendingPathComponent("Frameworks/Plugin.framework/Versions/A/Resources/Asset")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.createDirectory(at: data.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Copy", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        try Data([1]).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try Data().write(to: data)
+        let writer = try FileHandle(forWritingTo: data)
+        for _ in 0..<8 {
+            try writer.write(contentsOf: Data([2]))
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try writer.close()
+        precondition(detected.isEmpty, "Prompted while a framework resource was still being copied")
+        try await eventually("Did not detect the completed app") { detected == ["Copy.app"] }
+
+        // The root, executable and shallow directories can all look complete while a deep
+        // directory is temporarily unreadable. Two failed walks do not prove the app is stable.
+        let second = folder.appendingPathComponent("Retry.app", isDirectory: true)
+        try files.copyItem(at: contents.deletingLastPathComponent(), to: second)
+        let blocked = second.appendingPathComponent("Contents/Frameworks/Plugin.framework/Versions/A/Resources")
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path) }
+        try await Task.sleep(for: .milliseconds(1_300))
+        precondition(detected == ["Copy.app"], "Prompted for an unreadable app")
+
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path)
+        let lateFile = blocked.appendingPathComponent("Asset")
+        let shallow = InstallerFileSnapshot.read(at: second)
+        let lateWriter = try FileHandle(forWritingTo: lateFile)
+        for _ in 0..<7 {
+            try lateWriter.write(contentsOf: Data([3]))
+            try await Task.sleep(for: .milliseconds(180))
+        }
+        try lateWriter.close()
+        precondition(InstallerFileSnapshot.read(at: second) == shallow)
+        precondition(detected == ["Copy.app"], "A late write to a deep resource was missed")
+        try await eventually("A readable, completed app never recovered") { detected == ["Copy.app", "Retry.app"] }
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {
