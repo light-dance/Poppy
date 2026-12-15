@@ -177,7 +177,7 @@ struct MainWindowView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         AppItemElement(item: item, showsSeparator: index < items.count - 1, actions: {
                             controls(for: item)
@@ -207,7 +207,7 @@ struct MainWindowView: View {
             }
 
             if !availableItems.isEmpty || !hiddenItems.isEmpty {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(availableItems.enumerated()), id: \.element.id) { index, item in
                         AppItemElement(item: item, showsSeparator: index < availableItems.count - 1, actions: {
                             controls(for: item)
