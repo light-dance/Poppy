@@ -900,8 +900,14 @@ final class InstallStore: ObservableObject {
 
     private func hasCurrentPendingVersion(_ job: InstallJob) -> Bool {
         guard !job.hasCurrentVersion else { return true }
-        // A stale notification can be acted on before the next watcher check.
-        watcher?.refreshPendingApproval(at: job.sourceURL)
+        if job.approvalBehavior == .startImmediately {
+            // Queued manual installs show progress, but have no pending prompt to monitor.
+            // An in-place edit may produce no folder event, even with watching enabled.
+            scanWatchedFolder()
+        } else {
+            // A stale notification can be acted on before the next watcher check.
+            watcher?.refreshPendingApproval(at: job.sourceURL)
+        }
         return false
     }
 
