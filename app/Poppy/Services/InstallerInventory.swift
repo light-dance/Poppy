@@ -74,11 +74,18 @@ nonisolated struct InstallerInventory: Sendable {
             // Older rows have no key. Preserve them in history without marking
             // a new download with the same name as safe for cleanup.
             let key = snapshot.historyKey(for: kind, contents: bundle)
-            for record in history where record.key == key {
+            let legacyKey = kind == .appBundle ? snapshot.historyKey(for: kind) : nil
+            for record in history where record.key == key || (legacyKey != nil && record.key == legacyKey) {
                 let app = URL(fileURLWithPath: record.path, isDirectory: true)
-                if AppBundleMetadata.executableURL(in: app) != nil {
-                    return .installed(appURL: app, installedAt: record.date)
+                guard AppBundleMetadata.executableURL(in: app) != nil else { continue }
+                if record.key != key {
+                    // A directory-only key cannot vouch for the contents. Only
+                    // preserve its cleanup action for an exact copy of the app.
+                    guard let bundle, !Task.isCancelled,
+                          FileManager.default.contentsEqual(atPath: sourceURL.path, andPath: app.path),
+                          (try? AppBundleFingerprint.read(at: sourceURL)) == bundle else { continue }
                 }
+                return .installed(appURL: app, installedAt: record.date)
             }
             return .ready
         }

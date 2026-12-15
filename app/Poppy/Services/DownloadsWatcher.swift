@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 final class DownloadsWatcher {
     private let downloadsURL: URL
+    private let stalledSleep: @MainActor (ContinuousClock.Instant) async throws -> Void
     private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
@@ -18,30 +19,94 @@ final class DownloadsWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var observationID = UUID()
     private var reconnectTask: Task<Void, Never>?
+    private var openingDirectory = false
+    private var nextRetryDelay = 1
+    private var refreshAfterReconnect = false
+    private var reconcileTask: Task<Void, Never>?
+    private var needsReconciliation = false
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
+        stalledSleep: @escaping @MainActor (ContinuousClock.Instant) async throws -> Void = {
+            try await Task.sleep(until: $0, tolerance: .milliseconds(250))
+        },
         onDetected: @escaping @MainActor (URL, InstallerFileSnapshot) -> Void,
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.downloadsURL = downloadsURL
+        self.stalledSleep = stalledSleep
         self.onDetected = onDetected
         self.onChanged = onChanged
         self.onLog = onLog
     }
 
     func retryIfDisconnected() {
-        guard let reconnectTask else { return }
+        guard let reconnectTask, !openingDirectory else { return }
         reconnectTask.cancel()
         self.reconnectTask = nil
-        if !startDirectoryEvents() {
+        nextRetryDelay = 1
+        if initialIdentities != nil {
+            scheduleReconnect(immediately: true)
+        } else if !startDirectoryEvents() {
             scheduleReconnect()
         }
     }
 
+    /// A mount or symlink above the watched folder may change without invalidating the
+    /// old descriptor. Reconcile missed arrivals even when the folder itself is unchanged.
+    func reconcileAfterWake() {
+        guard let source else {
+            guard reconnectTask != nil else { return } // Intentionally stopped.
+            retryIfDisconnected()
+            if self.source != nil { onChanged() }
+            return
+        }
+        // A second wake can arrive after the first lookup sampled the previous mount.
+        needsReconciliation = true
+        guard reconcileTask == nil else { return }
+        needsReconciliation = false
+
+        // The source's cancel handler may close and reuse its descriptor during a slow
+        // filesystem lookup. Give the background check its own short-lived reference.
+        guard let active = Int32(exactly: source.handle) else {
+            reconnect()
+            return
+        }
+        let descriptor = fcntl(active, F_DUPFD_CLOEXEC, 0)
+        guard descriptor >= 0 else {
+            reconnect()
+            return
+        }
+        let id = observationID
+        reconcileTask = Task { [weak self, downloadsURL] in
+            let sameFolder = await Self.matchesDirectory(downloadsURL, descriptor: descriptor)
+            guard !Task.isCancelled, let self, self.observationID == id else { return }
+            self.reconcileTask = nil
+            if !sameFolder {
+                self.reconnect()
+            } else if self.needsReconciliation {
+                self.reconcileAfterWake()
+            } else {
+                self.scheduleScan()
+            }
+        }
+    }
+
+    @concurrent
+    private nonisolated static func matchesDirectory(_ url: URL, descriptor: Int32) async -> Bool {
+        defer { close(descriptor) }
+        var current = stat()
+        var watched = stat()
+        // Follow folder symlinks, just as open(O_DIRECTORY) does when creating the source.
+        return !Task.isCancelled && fstatat(AT_FDCWD, url.path, &current, 0) == 0 &&
+            current.st_mode & S_IFMT == S_IFDIR && fstat(descriptor, &watched) == 0 &&
+            current.st_dev == watched.st_dev && current.st_ino == watched.st_ino
+    }
+
     func start() {
         stop()
+        nextRetryDelay = 1
         onLog("Starting watcher for \(downloadsURL.path)")
         if !startDirectoryEvents() {
             scheduleReconnect()
@@ -54,6 +119,11 @@ final class DownloadsWatcher {
         source = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        openingDirectory = false
+        refreshAfterReconnect = false
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        needsReconciliation = false
         scanTask?.cancel()
         scanTask = nil
         needsRescan = false
@@ -64,12 +134,13 @@ final class DownloadsWatcher {
         stalledCheck?.cancel()
         stalledCheck = nil
         stalledDownloads.removeAll()
+        stalledSchedule = StalledSchedule()
         initialIdentities = nil
         knownInstallables.removeAll()
     }
 
-    private func startDirectoryEvents() -> Bool {
-        let descriptor = open(downloadsURL.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+    private func startDirectoryEvents(using opened: Int32? = nil) -> Bool {
+        let descriptor = opened ?? open(downloadsURL.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
         guard descriptor >= 0 else { return false }
 
         let invalidationEvents: DispatchSource.FileSystemEvent = [.delete, .rename, .revoke]
@@ -98,17 +169,19 @@ final class DownloadsWatcher {
         self.source = source
         source.resume()
 
+        // A reconnect already has a handled baseline. The registration scan checks the
+        // directory off the main actor and confirms it is readable before refreshing jobs.
+        if initialIdentities != nil {
+            refreshAfterReconnect = true
+            return true
+        }
         guard let existing = initialInstallerIdentities() else {
             source.cancel()
             self.source = nil
             return false
         }
-        if initialIdentities == nil {
-            initialIdentities = existing
-            onLog("Seeded \(existing.count) existing installable file(s)")
-        } else {
-            onLog("Reconnected watcher for \(downloadsURL.path)")
-        }
+        initialIdentities = existing
+        onLog("Seeded \(existing.count) existing installable file(s)")
         return true
     }
 
@@ -136,7 +209,7 @@ final class DownloadsWatcher {
         }
     }
 
-    private func reconnect() {
+    private func reconnect(afterReadFailure: Bool = false) {
         // A temporary outage is different from the first observation of a folder. Keep only
         // entries already handled, so arrivals during the gap and unfinished downloads are checked.
         var handled = initialIdentities ?? [:]
@@ -145,29 +218,49 @@ final class DownloadsWatcher {
         }
         stop()
         initialIdentities = handled
-        if !startDirectoryEvents() {
-            scheduleReconnect()
-        }
-        onChanged()
+        scheduleReconnect(immediately: !afterReadFailure)
     }
 
-    private func scheduleReconnect() {
-        onLog("Waiting for watcher folder: \(downloadsURL.path)")
-        reconnectTask = Task { [weak self] in
-            var delay = 1
+    @concurrent
+    private nonisolated static func reopen(_ folder: URL) async -> (descriptor: Int32, missing: Bool) {
+        let descriptor = open(folder.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+        return (descriptor, descriptor < 0 && (errno == ENOENT || errno == ENOTDIR))
+    }
+
+    private func scheduleReconnect(immediately: Bool = false) {
+        if !immediately && nextRetryDelay == 1 {
+            onLog("Waiting for watcher folder: \(downloadsURL.path)")
+        }
+        reconnectTask = Task { [weak self, downloadsURL] in
+            var immediate = immediately
+            var reportedMissing = false
             while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(delay))
-                } catch {
+                if !immediate {
+                    guard let delay = self?.nextRetryDelay else { return }
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled else { return }
+                    self?.nextRetryDelay = min(delay * 2, 30)
+                }
+                self?.openingDirectory = true
+                let attempt = await Self.reopen(downloadsURL)
+                guard !Task.isCancelled, let self else {
+                    if attempt.descriptor >= 0 { close(attempt.descriptor) }
                     return
                 }
-                guard let self, !Task.isCancelled else { return }
-                if self.startDirectoryEvents() {
+                self.openingDirectory = false
+                if attempt.descriptor >= 0, self.startDirectoryEvents(using: attempt.descriptor) {
                     self.reconnectTask = nil
-                    self.onChanged()
+                    if !self.refreshAfterReconnect { self.onChanged() }
                     return
                 }
-                delay = min(delay * 2, 30)
+                if immediate {
+                    immediate = false
+                    self.onLog("Waiting for watcher folder: \(downloadsURL.path)")
+                }
+                if attempt.missing, !reportedMissing, self.initialIdentities != nil {
+                    reportedMissing = true
+                    self.onChanged()
+                }
             }
         }
     }
@@ -186,7 +279,7 @@ final class DownloadsWatcher {
                 }.value
                 guard let self, !Task.isCancelled else { return }
                 guard let current else {
-                    self.reconnect()
+                    self.reconnect(afterReadFailure: true)
                     return
                 }
                 self.scanForReadyInstallables(current)
@@ -198,6 +291,12 @@ final class DownloadsWatcher {
     }
 
     private func scanForReadyInstallables(_ current: [URL: InstallerFileSnapshot]) {
+        // Opening an event descriptor does not prove the directory is readable.
+        // Reset the retry delay only after a successful listing.
+        nextRetryDelay = 1
+        let reconnected = refreshAfterReconnect
+        refreshAfterReconnect = false
+        if reconnected { onLog("Reconnected watcher for \(downloadsURL.path)") }
         var previous = knownInstallables
         knownInstallables = current
         if let initialIdentities {
@@ -205,7 +304,7 @@ final class DownloadsWatcher {
             previous = current.filter { url, file in
                 initialIdentities[url.lastPathComponent] == file.identity
             }
-            guard previous.count != current.count || previous.count != initialIdentities.count else { return }
+            guard reconnected || previous.count != current.count || previous.count != initialIdentities.count else { return }
         } else if current == previous {
             return
         }
@@ -219,6 +318,7 @@ final class DownloadsWatcher {
         if stalledDownloads.isEmpty {
             stalledCheck?.cancel()
             stalledCheck = nil
+            stalledSchedule = StalledSchedule()
         }
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
             task.cancel()
@@ -265,13 +365,44 @@ final class DownloadsWatcher {
         }
     }
 
-    /// One timer checks pending apps every two seconds. Keep the regular-file checks and
-    /// complete bundle validation on their slower schedule even when many apps are pending.
+    /// Full archive and bundle checks back off together. Pending apps and new arrivals can
+    /// use an earlier check without resetting the schedule of unrelated downloads.
     struct StalledSchedule {
-        private(set) var delay = 2
-        private var fileInterval = 2
-        private var remaining = 2
-        var checksAllFiles: Bool { delay >= remaining }
+        static let prompt = 2
+        private(set) var delay = Self.prompt
+        private var fileInterval = Self.prompt
+        private var remaining = Self.prompt
+        private var deadline: ContinuousClock.Instant?
+        private var arrivals = Set<URL>()
+
+        struct Check: Sendable {
+            let allFiles: Bool
+            let arrivals: Set<URL>
+        }
+
+        mutating func beginSleep(at now: ContinuousClock.Instant = .now) -> ContinuousClock.Instant {
+            let wake = now.advanced(by: .seconds(delay))
+            deadline = wake
+            return wake
+        }
+
+        mutating func shouldRestartForArrival(_ url: URL, at now: ContinuousClock.Instant = .now) -> Bool {
+            if let deadline, now.duration(to: deadline) > .seconds(Self.prompt) {
+                self = Self()
+                return true
+            }
+            // Share an imminent check. If its snapshot is already taken, request a prompt
+            // follow-up instead of cancelling the background work and losing its results.
+            arrivals.insert(url)
+            return false
+        }
+
+        mutating func beginCheck() -> Check {
+            deadline = nil
+            let check = Check(allFiles: delay >= remaining, arrivals: arrivals)
+            arrivals.removeAll()
+            return check
+        }
 
         mutating func advance(needsScan: Bool, pendingApps: Bool) {
             if needsScan {
@@ -283,36 +414,40 @@ final class DownloadsWatcher {
                 fileInterval = min(fileInterval * 2, 15)
                 remaining = fileInterval
             }
-            delay = pendingApps ? min(remaining, 2) : remaining
+            delay = pendingApps || !arrivals.isEmpty ? min(remaining, Self.prompt) : remaining
         }
     }
 
     private struct StalledDownload: Equatable, Sendable {
         let file: InstallerFileSnapshot
         let components: [PendingComponent]
+        let archiveFooter: Data?
     }
 
-    private func watchForResume(_ url: URL, file: InstallerFileSnapshot, components: [PendingComponent]) {
-        stalledDownloads[url] = StalledDownload(file: file, components: components)
-        guard stalledCheck == nil || (file.isDirectory && stalledSchedule.delay > 2) else { return }
+    private func watchForResume(
+        _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?
+    ) {
+        stalledDownloads[url] = StalledDownload(file: file, components: components, archiveFooter: archiveFooter)
+        guard stalledCheck == nil || stalledSchedule.shouldRestartForArrival(url) else { return }
         stalledCheck?.cancel()
-        stalledSchedule = StalledSchedule()
-        stalledCheck = Task { [weak self] in
-            while !Task.isCancelled, let schedule = self?.stalledSchedule {
-                try? await Task.sleep(for: .seconds(schedule.delay), tolerance: .milliseconds(250))
-                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
-                let updates = await Self.stalledFileUpdates(files, checkAll: schedule.checksAllFiles)
+        stalledCheck = Task { [weak self, stalledSleep] in
+            while !Task.isCancelled, let deadline = self?.stalledSchedule.beginSleep() {
+                try? await stalledSleep(deadline)
+                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty,
+                      let check = self?.stalledSchedule.beginCheck() else { return }
+                let updates = await Self.stalledFileUpdates(files, check: check)
                 guard !Task.isCancelled, let self else { return }
                 if updates.needsScan {
                     self.scheduleScan()
                 }
-                // A newly executable file deep inside an app does not touch the app directory.
-                for url in updates.readyApps where self.stalledDownloads[url] == files[url] {
+                // A completed executable or archive can leave the outer file metadata unchanged.
+                for url in updates.resumed where self.stalledDownloads[url] == files[url] {
                     guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
                     self.waitUntilReady(url, identity: stalled.file.identity)
                 }
                 if self.stalledDownloads.isEmpty {
                     self.stalledCheck = nil
+                    self.stalledSchedule = StalledSchedule()
                     return
                 }
                 self.stalledSchedule.advance(
@@ -325,22 +460,25 @@ final class DownloadsWatcher {
 
     @concurrent
     private nonisolated static func stalledFileUpdates(
-        _ files: [URL: StalledDownload], checkAll: Bool
-    ) async -> (needsScan: Bool, readyApps: [URL]) {
+        _ files: [URL: StalledDownload], check: StalledSchedule.Check
+    ) async -> (needsScan: Bool, resumed: [URL]) {
         var needsScan = false
-        var readyApps: [URL] = []
+        var resumed: [URL] = []
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
-            guard checkAll || stalled.file.isDirectory else { continue }
+            guard check.allFiles || stalled.file.isDirectory || check.arrivals.contains(url) else { continue }
             if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
             } else if stalled.file.isDirectory,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
-                      (checkAll && AppBundleMetadata.executableURL(in: url) != nil) {
-                readyApps.append(url)
+                      (check.allFiles && AppBundleMetadata.executableURL(in: url) != nil) {
+                resumed.append(url)
+            } else if let old = stalled.archiveFooter,
+                      let latest = await ZipArchiveInspector.footer(at: url, matching: stalled.file), old != latest {
+                resumed.append(url)
             }
         }
-        return (needsScan, readyApps)
+        return (needsScan, resumed)
     }
 
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
@@ -354,6 +492,7 @@ final class DownloadsWatcher {
             }
 
             var failures = 0
+            var archiveFooter: Data?
             var previous = await InstallerSample.read(at: url, kind: kind)
             var previousContents: AppBundleFingerprint?
             if !Task.isCancelled, kind == .appBundle, previous?.isReady == true {
@@ -363,7 +502,9 @@ final class DownloadsWatcher {
                 if failures >= 2, let sample = previous, sample.file.isRegularFile || !sample.isReady {
                     let components = sample.file.isDirectory ? await PendingComponent.observe(in: url) : []
                     guard !Task.isCancelled else { return }
-                    self?.watchForResume(url, file: sample.file, components: components)
+                    self?.watchForResume(
+                        url, file: sample.file, components: components, archiveFooter: archiveFooter
+                    )
                     return
                 }
                 let delay: Duration = failures == 0 ? .milliseconds(750) : .seconds(min(failures, 2))
@@ -378,6 +519,7 @@ final class DownloadsWatcher {
 
                 if sample != previous {
                     previous = sample
+                    archiveFooter = nil
                     previousContents = nil
                     failures = 0
                     continue
@@ -404,6 +546,10 @@ final class DownloadsWatcher {
 
                 var shouldDetect = true
                 if kind == .zipArchive {
+                    if failures == 1 {
+                        archiveFooter = await ZipArchiveInspector.stalledFooterIfNeeded(at: url, matching: sample.file)
+                        guard !Task.isCancelled else { return }
+                    }
                     do {
                         shouldDetect = try await ZipArchiveInspector.findAppEntry(in: url) != nil
                     } catch {

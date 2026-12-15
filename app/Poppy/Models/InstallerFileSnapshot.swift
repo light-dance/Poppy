@@ -28,7 +28,7 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
         let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern
         let changed = changeDate.timeIntervalSinceReferenceDate.bitPattern
         let key = "\(identity.device):\(identity.inode):\(birth):\(modified):\(changed):\(size)"
-        if kind == .appBundle, let contents { return key + ":" + contents.historyKey }
+        if kind == .appBundle, let contents { return "bundle-v1:" + key + ":" + contents.historyKey }
         return key
     }
 

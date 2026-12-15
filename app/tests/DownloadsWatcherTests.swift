@@ -22,11 +22,17 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
-        checkStalledSchedule()
+        checkStalledSchedule(in: root)
+        async let freshDownload: Void = checkNewStall(in: root)
+        async let wake: Void = checkWakeReconciliation(in: root)
+        async let inaccessible: Void = checkUnreadableReconnect(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
+        try await freshDownload
+        try await wake
+        try await inaccessible
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -89,7 +95,7 @@ struct DownloadsWatcherTests {
         precondition(detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"])
     }
 
-    private static func checkStalledSchedule() {
+    private static func checkStalledSchedule(in root: URL) {
         var files = DownloadsWatcher.StalledSchedule()
         var mixed = DownloadsWatcher.StalledSchedule()
         // Pending apps should not force expensive checks on unrelated, idle archives.
@@ -98,12 +104,181 @@ struct DownloadsWatcherTests {
             while true {
                 precondition((1...2).contains(mixed.delay), "A delayed executable inherited the file backoff")
                 elapsed += mixed.delay
-                let checksFiles = mixed.checksAllFiles
+                let checksFiles = mixed.beginCheck().allFiles
                 mixed.advance(needsScan: false, pendingApps: true)
                 if checksFiles { break }
             }
             precondition(elapsed == files.delay, "A pending app changed the archive retry interval")
+            let checksFiles = files.beginCheck().allFiles
+            precondition(checksFiles)
             files.advance(needsScan: false, pendingApps: false)
+        }
+
+        // Check the actual time left, not the original interval, before restarting a sleep.
+        let prompt = DownloadsWatcher.StalledSchedule.prompt
+        let incoming = root.appendingPathComponent("Recent.dmg")
+        let now = ContinuousClock.now
+        let deadline = files.beginSleep(at: now)
+        var almostDue = files
+        let tooLate = almostDue.shouldRestartForArrival(incoming, at: deadline.advanced(by: .seconds(-1)))
+        precondition(!tooLate && almostDue.delay == files.delay)
+        let restart = files.shouldRestartForArrival(incoming, at: now)
+        let restartAgain = files.shouldRestartForArrival(incoming, at: now)
+        precondition(restart && !restartAgain && files.delay == prompt)
+
+        // A download joining after the snapshot gets a prompt check without resetting older files.
+        var duringCheck = DownloadsWatcher.StalledSchedule()
+        let first = duringCheck.beginCheck()
+        let cancelActive = duringCheck.shouldRestartForArrival(incoming)
+        duringCheck.advance(needsScan: false, pendingApps: false)
+        precondition(first.allFiles && !cancelActive && duringCheck.delay == prompt)
+        let followUp = duringCheck.beginCheck()
+        precondition(!followUp.allFiles && followUp.arrivals == [incoming])
+
+        // A regular download joining an app-only sleep does not force a full archive scan.
+        _ = files.beginCheck()
+        files.advance(needsScan: false, pendingApps: true)
+        _ = files.beginSleep(at: now)
+        let restartShortSleep = files.shouldRestartForArrival(incoming, at: now)
+        let brief = files.beginCheck()
+        precondition(!restartShortSleep && !brief.allFiles && brief.arrivals == [incoming])
+        files.advance(needsScan: false, pendingApps: true)
+        let due = files.beginCheck()
+        precondition(due.allFiles && due.arrivals.isEmpty)
+    }
+
+    private static func checkNewStall(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Backoff", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let prompt = Duration.seconds(DownloadsWatcher.StalledSchedule.prompt)
+        var sleeping = false
+        var restarted = false
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            stalledSleep: { deadline in
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                // Skip the initial short waits. Once the older download has backed off, use
+                // real sleeps so only cancellation by a new arrival can prompt an early check.
+                if !sleeping && remaining <= prompt * 2 { return }
+                if sleeping && remaining <= prompt { restarted = true }
+                sleeping = true
+                try await Task.sleep(until: deadline)
+            },
+            onDetected: { url, _ in detected.append(url.lastPathComponent) }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        try Data().write(to: folder.appendingPathComponent("Old.dmg"))
+        try await eventually("Old download never reached the long retry") { sleeping }
+        let recent = folder.appendingPathComponent("Recent.dmg")
+        try Data().write(to: recent)
+        try await eventually("A new stall did not restart the long retry") { restarted }
+        let writer = try FileHandle(forWritingTo: recent)
+        try writer.write(contentsOf: Data([1]))
+        try writer.close()
+        try await eventually("The recent download was missed") { detected == ["Recent.dmg"] }
+    }
+
+    private static func checkWakeReconciliation(in root: URL) async throws {
+        let files = FileManager.default
+        let first = root.appendingPathComponent("Volume one", isDirectory: true)
+        let second = root.appendingPathComponent("Volume two", isDirectory: true)
+        let original = first.appendingPathComponent("Downloads", isDirectory: true)
+        let replacement = second.appendingPathComponent("Downloads", isDirectory: true)
+        try files.createDirectory(at: original, withIntermediateDirectories: true)
+        try files.createDirectory(at: replacement, withIntermediateDirectories: true)
+        let link = root.appendingPathComponent("Mounted", isDirectory: false)
+        try files.createSymbolicLink(at: link, withDestinationURL: first)
+        var detected: [String] = []
+        var log: [String] = []
+        let watcher = DownloadsWatcher(
+            downloadsURL: link.appendingPathComponent("Downloads", isDirectory: true),
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onLog: { log.append($0) }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        let handled = original.appendingPathComponent("Handled.dmg")
+        try Data([1]).write(to: handled)
+        try await eventually("No initial detection") { detected == ["Handled.dmg"] }
+
+        // Swap an ancestor without renaming or deleting the directory the source is watching.
+        // Retain a handled inode in both folders to catch duplicate prompts on reconnection.
+        try files.linkItem(at: handled, to: replacement.appendingPathComponent("Handled.dmg"))
+        try Data([2]).write(to: replacement.appendingPathComponent("During sleep.dmg"))
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: second)
+        watcher.reconcileAfterWake()
+        watcher.reconcileAfterWake()
+        try await eventually("Missed the replacement folder or prompted twice") {
+            detected == ["Handled.dmg", "During sleep.dmg"]
+        }
+        try Data([3]).write(to: replacement.appendingPathComponent("After wake.dmg"))
+        try await eventually("The watcher was still attached to the old directory") {
+            detected == ["Handled.dmg", "During sleep.dmg", "After wake.dmg"]
+        }
+
+        try files.removeItem(at: link)
+        watcher.reconcileAfterWake()
+        try await eventually("Missing folder was not scheduled for retry") {
+            log.contains { $0.contains("Waiting for watcher folder") }
+        }
+        try Data([4]).write(to: replacement.appendingPathComponent("Remounted.dmg"))
+        try files.createSymbolicLink(at: link, withDestinationURL: second)
+        watcher.reconcileAfterWake()
+        try await eventually("Wake did not recover from a missing mount") {
+            detected == ["Handled.dmg", "During sleep.dmg", "After wake.dmg", "Remounted.dmg"]
+        }
+
+        // A late wake callback must never reactivate a stopped watcher.
+        watcher.reconcileAfterWake()
+        watcher.stop()
+        let count = log.count
+        watcher.reconcileAfterWake()
+        try Data([5]).write(to: replacement.appendingPathComponent("Stopped.dmg"))
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(log.count == count && detected.count == 4)
+    }
+
+    private static func checkUnreadableReconnect(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Read failure", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        let handled = folder.appendingPathComponent("Handled.dmg")
+        var detected: [String] = []
+        var changes = 0
+        var waiting = 0
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onChanged: { changes += 1 },
+            onLog: { if $0.contains("Waiting for watcher folder") { waiting += 1 } }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+        try Data([1]).write(to: handled)
+        try await eventually("No first detection") { detected == ["Handled.dmg"] }
+
+        let unfinished = folder.appendingPathComponent("Pending.dmg")
+        try Data().write(to: unfinished)
+        try await eventually("The pending download was not seen") { changes >= 2 }
+        let notifications = changes
+        // A directory can still open for events when its contents cannot be listed.
+        try files.setAttributes([.posixPermissions: 0o100], ofItemAtPath: folder.path)
+        watcher.reconcileAfterWake()
+        try await eventually("Failed folder read did not enter backoff") { waiting == 1 }
+        try await Task.sleep(for: .milliseconds(350))
+        precondition(changes == notifications && waiting == 1, "An unreadable folder was treated as empty")
+
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        try Data([2]).write(to: unfinished)
+        try Data([3]).write(to: folder.appendingPathComponent("While away.dmg"))
+        try await eventually("Recovery lost a download or repeated the old prompt") {
+            detected.sorted() == ["Handled.dmg", "Pending.dmg", "While away.dmg"]
         }
     }
 

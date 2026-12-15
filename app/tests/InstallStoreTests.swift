@@ -185,6 +185,11 @@ struct InstallStoreTests {
         try expect(reloaded.installedItems.isEmpty && store.installedItems.isEmpty,
                    "A missing app was still offered for cleanup")
         try files.moveItem(at: destination.appendingPathComponent("Moved.app"), to: url)
+        let versionedKey = reloaded.records.first?.sourceKey
+        reloaded.records.first?.sourceKey = item.snapshot.historyKey(for: .appBundle)
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        try expect(reloaded.installedItems.count == 1, "An unchanged retained app lost its directory-only history")
         let executable = source.appendingPathComponent("Contents/MacOS/Sample")
         let previous = try Data(contentsOf: executable)
         let attributes = try files.attributesOfItem(atPath: executable.path)
@@ -193,6 +198,10 @@ struct InstallStoreTests {
             try files.setAttributes([.modificationDate: modified], ofItemAtPath: executable.path)
         }
         try expect(InstallerFileSnapshot.read(at: source) == item.snapshot, "Outer app metadata unexpectedly changed")
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        try expect(reloaded.readyItems.count == 1, "Directory-only history authorized cleanup of an edited app")
+        reloaded.records.first?.sourceKey = versionedKey
         reloaded.setWatchedFolder(folder)
         await reloaded.folderScan?.value
         try expect(reloaded.readyItems.count == 1, "A changed executable inherited the old install's cleanup status")
