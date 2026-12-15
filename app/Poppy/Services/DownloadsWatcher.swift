@@ -6,10 +6,10 @@ final class DownloadsWatcher {
     private let onDetected: @MainActor (URL) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
-    private let maxZipInspectionStableFailures = 5
-    private var knownInstallables = Set<URL>()
-    private var zipInspectionTasks = [URL: Task<Void, Never>]()
-    private var zipRetryStates = [URL: ZipRetryState]()
+    private var knownInstallables = [URL: InstallerFileSnapshot]()
+    private var readinessTasks = [URL: Task<Void, Never>]()
+    private var scanTask: Task<Void, Never>?
+    private var needsRescan = false
     private var source: DispatchSourceFileSystemObject?
     private var observationID = UUID()
     private var reconnectTask: Task<Void, Never>?
@@ -44,11 +44,13 @@ final class DownloadsWatcher {
         source = nil
         reconnectTask?.cancel()
         reconnectTask = nil
-        for task in zipInspectionTasks.values {
+        scanTask?.cancel()
+        scanTask = nil
+        needsRescan = false
+        for task in readinessTasks.values {
             task.cancel()
         }
-        zipInspectionTasks.removeAll()
-        zipRetryStates.removeAll()
+        readinessTasks.removeAll()
         knownInstallables.removeAll()
     }
 
@@ -70,20 +72,19 @@ final class DownloadsWatcher {
                 self.reconnect()
                 return
             }
-            self.onLog("Filesystem event received")
-            self.scanForReadyInstallables()
+            self.scheduleScan()
         }
         // Dispatch may still use the descriptor until this handler runs. A restart has its own descriptor.
         source.setCancelHandler { close(descriptor) }
         self.source = source
         source.resume()
 
-        guard let existing = currentInstallables() else {
+        guard let existing = Self.currentInstallables(in: downloadsURL) else {
             source.cancel()
             self.source = nil
             return false
         }
-        knownInstallables = Set(existing)
+        knownInstallables = existing
         onLog("Seeded \(knownInstallables.count) existing installable file(s)")
         return true
     }
@@ -106,7 +107,7 @@ final class DownloadsWatcher {
                 } catch {
                     return
                 }
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 if self.startDirectoryEvents() {
                     self.reconnectTask = nil
                     self.onChanged()
@@ -117,100 +118,116 @@ final class DownloadsWatcher {
         }
     }
 
-    private func scanForReadyInstallables() {
-        guard let currentInstallables = currentInstallables() else {
-            reconnect()
-            return
+    private func scheduleScan() {
+        // A single operation such as renaming a browser download can emit several directory events.
+        needsRescan = true
+        guard scanTask == nil else { return }
+        scanTask = Task { [weak self, downloadsURL] in
+            while self?.needsRescan == true {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                self?.needsRescan = false
+                let current = await Task.detached(priority: .utility) {
+                    Self.currentInstallables(in: downloadsURL)
+                }.value
+                guard let self, !Task.isCancelled else { return }
+                guard let current else {
+                    self.reconnect()
+                    return
+                }
+                self.scanForReadyInstallables(current)
+            }
+            if !Task.isCancelled {
+                self?.scanTask = nil
+            }
         }
-        let currentInstallableSet = Set(currentInstallables)
-        onLog("Scanned \(currentInstallables.count) installable-looking file(s)")
+    }
 
-        knownInstallables.formIntersection(currentInstallableSet)
-        for (url, task) in zipInspectionTasks where !currentInstallableSet.contains(url) {
+    private func scanForReadyInstallables(_ current: [URL: InstallerFileSnapshot]) {
+        let previous = knownInstallables
+        guard current != previous else { return }
+        knownInstallables = current
+        onLog("Scanned \(current.count) installable-looking file(s)")
+
+        for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
             task.cancel()
-            zipInspectionTasks.removeValue(forKey: url)
+            readinessTasks.removeValue(forKey: url)
         }
-        zipRetryStates = zipRetryStates.filter { currentInstallableSet.contains($0.key) }
-
+        let id = observationID
         onChanged()
+        guard id == observationID else { return }
 
-        for url in currentInstallables where !knownInstallables.contains(url) {
-            if InstallableKind(url: url) == .zipArchive {
-                onLog("Inspecting zip before detection: \(url.lastPathComponent)")
-                inspectZipInstallable(url)
-                continue
-            }
-            knownInstallables.insert(url)
-            onLog("Detected installer: \(url.lastPathComponent)")
-            onDetected(url)
+        for (url, file) in current where previous[url]?.identity != file.identity {
+            waitUntilReady(url, identity: file.identity)
         }
     }
 
-    private func inspectZipInstallable(_ url: URL, retry: Bool = false) {
-        guard zipInspectionTasks[url] == nil else { return }
-        zipInspectionTasks[url] = Task { [weak self] in
-            if retry {
-                do {
-                    try await Task.sleep(for: .seconds(1))
-                } catch {
+    private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
+        guard let kind = InstallableKind(url: url) else { return }
+        readinessTasks[url] = Task { [weak self] in
+            defer {
+                // Cancellation removed this task already. Another file may now occupy the same path.
+                if !Task.isCancelled {
+                    self?.readinessTasks.removeValue(forKey: url)
+                }
+            }
+
+            // Directory events do not cover writes to the files inside it. Recheck only new candidates,
+            // slowing down and eventually stopping if a download remains empty or unreadable.
+            let delays: [Duration] = [
+                .milliseconds(750), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30)
+            ]
+            var failures = 0
+            var previous = await InstallerSample.read(at: url, kind: kind)
+            while self != nil, !Task.isCancelled, failures < delays.count {
+                try? await Task.sleep(for: delays[failures])
+                guard !Task.isCancelled else { return }
+                let latest = await InstallerSample.read(at: url, kind: kind)
+                guard !Task.isCancelled else { return }
+                guard let sample = latest, sample.file.identity == identity else {
+                    self?.scheduleScan()
                     return
                 }
-                guard let self else { return }
-                guard FileManager.default.fileExists(atPath: url.path) else {
-                    self.zipInspectionTasks.removeValue(forKey: url)
-                    return
+
+                if sample != previous {
+                    previous = sample
+                    failures = 0
+                    continue
                 }
-                self.onLog("Retrying zip inspection: \(url.lastPathComponent)")
-            }
+                // Two failed reads of unchanged bytes are enough. Later checks only sample metadata.
+                guard sample.isReady, failures < 2 else {
+                    failures += 1
+                    continue
+                }
 
-            let result: Result<String?, Error>
-            do {
-                result = .success(try await ZipArchiveInspector.findAppEntry(in: url))
-            } catch {
-                result = .failure(error)
-            }
+                var shouldDetect = true
+                if kind == .zipArchive {
+                    do {
+                        shouldDetect = try await ZipArchiveInspector.findAppEntry(in: url) != nil
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        self?.onLog("Zip inspection failed for \(url.lastPathComponent): \(error.localizedDescription)")
+                        failures += 1
+                        continue
+                    }
+                }
 
-            guard let self, !Task.isCancelled else { return }
-            self.zipInspectionTasks.removeValue(forKey: url)
-            switch result {
-            case .success(.some):
-                self.zipRetryStates.removeValue(forKey: url)
-                self.knownInstallables.insert(url)
-                self.onLog("Zip contains an app: \(url.lastPathComponent)")
-                self.onDetected(url)
-            case .success(.none):
-                self.zipRetryStates.removeValue(forKey: url)
-                self.knownInstallables.insert(url)
-                self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
-                self.onChanged()
-            case .failure(let error):
-                self.onLog("Zip inspection failed for \(url.lastPathComponent): \(error.localizedDescription)")
-                self.scheduleZipInspectionRetry(for: url)
+                guard let self, !Task.isCancelled else { return }
+                // The file may have changed during ZIP inspection. Never enqueue its stale result.
+                guard InstallerFileSnapshot.read(at: url) == sample.file else { continue }
+                if shouldDetect {
+                    self.onLog("Detected installer: \(url.lastPathComponent)")
+                    self.onDetected(url)
+                } else {
+                    self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
+                    self.onChanged()
+                }
+                return
             }
         }
     }
 
-    private func scheduleZipInspectionRetry(for url: URL) {
-        let currentSize = fileSize(for: url)
-        let state = zipRetryStates[url] ?? ZipRetryState(lastObservedSize: currentSize, stableFailureCount: 0)
-        let nextStableFailureCount = state.lastObservedSize == currentSize ? state.stableFailureCount + 1 : 0
-
-        guard nextStableFailureCount <= maxZipInspectionStableFailures else {
-            zipRetryStates.removeValue(forKey: url)
-            knownInstallables.insert(url)
-            onLog("Stopped retrying zip inspection after stable failures: \(url.lastPathComponent)")
-            onChanged()
-            return
-        }
-
-        zipRetryStates[url] = ZipRetryState(
-            lastObservedSize: currentSize,
-            stableFailureCount: nextStableFailureCount
-        )
-        inspectZipInstallable(url, retry: true)
-    }
-
-    private func currentInstallables() -> [URL]? {
+    private nonisolated static func currentInstallables(in downloadsURL: URL) -> [URL: InstallerFileSnapshot]? {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: downloadsURL,
             includingPropertiesForKeys: nil,
@@ -219,15 +236,42 @@ final class DownloadsWatcher {
             return nil
         }
 
-        return urls.filter { InstallableKind.recognized(at: $0) != nil }
-    }
-
-    private func fileSize(for url: URL) -> Int? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        var result = [URL: InstallerFileSnapshot]()
+        for url in urls {
+            guard let kind = InstallableKind(url: url),
+                  let file = InstallerFileSnapshot.read(at: url),
+                  kind.accepts(file) else { continue }
+            result[url] = file
+        }
+        return result
     }
 }
 
-private struct ZipRetryState {
-    let lastObservedSize: Int?
-    let stableFailureCount: Int
+private nonisolated struct InstallerSample: Equatable, Sendable {
+    let file: InstallerFileSnapshot
+    let executable: InstallerFileSnapshot?
+    let bundleContents: [InstallerFileSnapshot?]
+
+    var isReady: Bool {
+        if file.isRegularFile { return file.size > 0 }
+        guard let executable else { return false }
+        return executable.isRegularFile && executable.size > 0
+    }
+
+    @concurrent
+    static func read(at url: URL, kind: InstallableKind) async -> Self? {
+        guard !Task.isCancelled, let file = InstallerFileSnapshot.read(at: url), kind.accepts(file) else { return nil }
+        // A package's root can be unchanged while Finder is still copying its executable or resources.
+        guard kind == .appBundle else {
+            return Self(file: file, executable: nil, bundleContents: [])
+        }
+        // Check common package directories without repeatedly walking the entire app.
+        let contents = url.appendingPathComponent("Contents", isDirectory: true)
+        let paths = ["Info.plist", "MacOS", "Frameworks", "Resources", "PlugIns", "_CodeSignature"]
+        return Self(
+            file: file,
+            executable: AppBundleMetadata.executableURL(in: url).flatMap(InstallerFileSnapshot.read),
+            bundleContents: paths.map { InstallerFileSnapshot.read(at: contents.appendingPathComponent($0)) }
+        )
+    }
 }
