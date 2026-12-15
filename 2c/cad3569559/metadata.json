@@ -1,0 +1,44 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "2ccad3569559",
+  "strategy": "manual-commit",
+  "branch": "feat/clean-install-shutdown",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/App/PoppyApp.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/Poppy/Support/InstallTerminationController.swift",
+    "app/scripts/test.sh",
+    "app/tests/InstallShutdownTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/2c/cad3569559/0/metadata.json",
+      "transcript": "/2c/cad3569559/0/full.jsonl",
+      "compact_transcript": "/2c/cad3569559/0/transcript.jsonl",
+      "content_hash": "/2c/cad3569559/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 2668,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1178639,
+    "output_tokens": 756,
+    "api_call_count": 7
+  },
+  "redaction": {
+    "replacements": 621,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 621,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
