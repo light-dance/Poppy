@@ -12,9 +12,26 @@ final class InstallStore: ObservableObject {
     private static let configuredHiddenPathsKey = "hiddenPathsUseConfiguredFolder"
     private static let pendingHiddenPathsKey = "pendingHiddenPathMigration"
 
+    private enum CleanupAction {
+        case approve(UUID, automatically: Bool)
+        case install(InstallableItem), hide(InstallableItem), unhide(InstallableItem)
+    }
+
+    private struct CleanupCheck {
+        let id: UUID
+        let item: InstallableItem
+        let task: Task<Void, Never>
+        var retryIfKept: CleanupAction?
+    }
+
     @Published private(set) var currentJob: InstallJob? {
         didSet {
             if simulatedJob != nil { simulatedJob = nil }
+            // Returning to a queued prompt starts a fresh countdown.
+            if let oldValue, oldValue.id != currentJob?.id,
+               case .approve? = cleanupChecks[oldValue.sourceURL]?.retryIfKept {
+                cleanupChecks[oldValue.sourceURL]?.retryIfKept = nil
+            }
         }
     }
     @Published private(set) var simulatedJob: InstallJob?
@@ -44,7 +61,7 @@ final class InstallStore: ObservableObject {
     private var applicationIdentities = [InstallerInventory.Destination: InstallerFileSnapshot.Identity]()
     private var needsFolderScan = false
     private let cleanupVerifier = CleanupVerifier()
-    private var cleanupChecks = [URL: (item: InstallableItem, task: Task<Void, Never>)]()
+    private var cleanupChecks = [URL: CleanupCheck]()
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
     private let readinessClock: any Clock<Duration>
@@ -317,8 +334,15 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    func approveCurrentInstall() {
+    func approveCurrentInstall(automatically: Bool = false) {
         guard let job = currentJob, job.state == .awaitingApproval, activeInstallJobID == nil else { return }
+        if automatically {
+            guard case .autoInstall = job.approvalBehavior,
+                  defaults.bool(forKey: AutoInstallDetectedApplications.storageKey) else { return }
+        }
+        if deferDuringCleanup(
+            at: job.sourceURL, matching: job.sourceVersion?.file, then: .approve(job.id, automatically: automatically)
+        ) { return }
         switch pendingVersion(of: job) {
         case .unavailable:
             return
@@ -338,8 +362,8 @@ final class InstallStore: ObservableObject {
         removeJobsForMissingInstallers()
         guard !(isInstalling(sourceURL) && currentJob?.sourceIdentity == item.snapshot.identity),
               !isQueuedToInstall(item) else { return }
+        if deferDuringCleanup(at: sourceURL, matching: item.snapshot, then: .install(item)) { return }
         watcher?.stopMonitoringApproval(at: sourceURL)
-        cleanupChecks.removeValue(forKey: sourceURL)?.task.cancel()
         if watcher != nil { manualSelections[sourceURL] = item.snapshot.identity }
         if isHiddenInstallable(sourceURL) {
             removeHiddenInstallable(sourceURL)
@@ -385,9 +409,6 @@ final class InstallStore: ObservableObject {
                 scanWatchedFolder()
                 return nil
             }
-        } else if item.kind != .appBundle {
-            finishCleanup(item, result: Result { try trashInstaller(item.url) })
-            return nil
         }
 
         if let check = cleanupChecks[item.url] {
@@ -396,22 +417,48 @@ final class InstallStore: ObservableObject {
         }
         // Compare and move within one coordinated write, without a trip
         // back through the main actor between those two operations.
+        let id = UUID()
         let check = Task { [weak self, cleanupVerifier, trashInstaller] in
             let result = await cleanupVerifier.remove(item, using: trashInstaller)
             guard let self else { return }
             // A cancellation may race a completed move. Record the actual
             // outcome without clearing a newer check for the same path.
-            if !Task.isCancelled { self.cleanupChecks.removeValue(forKey: item.url) }
-            guard let result else {
-                guard !Task.isCancelled else { return }
+            let retry = self.cleanupChecks[item.url]?.id == id
+                ? self.cleanupChecks.removeValue(forKey: item.url)?.retryIfKept : nil
+            if let result {
+                self.finishCleanup(item, result: result)
+                if case .success = result { return }
+            } else if !Task.isCancelled {
                 self.addDiagnosticLog("Skipped cleanup after the installer or installed app changed: \(item.url.lastPathComponent)")
                 self.scanWatchedFolder()
-                return
             }
-            self.finishCleanup(item, result: result)
+            switch retry {
+            case .approve(let id, let automatically):
+                if self.currentJob?.id == id { self.approveCurrentInstall(automatically: automatically) }
+            case .install(let item): self.installNow(item)
+            case .hide(let item): self.hide(item)
+            case .unhide(let item): self.unhide(item)
+            case nil: break
+            }
         }
-        cleanupChecks[item.url] = (item, check)
+        cleanupChecks[item.url] = CleanupCheck(id: id, item: item, task: check)
         return check
+    }
+
+    // Cancellation stops a pending verification but cannot undo a move once
+    // granted. Revalidate the latest action only after that worker has stopped.
+    private func deferDuringCleanup(
+        at url: URL, matching snapshot: InstallerFileSnapshot?, then action: CleanupAction
+    ) -> Bool {
+        guard let check = cleanupChecks[url], check.item.snapshot == snapshot else { return false }
+        // A countdown must not cancel an explicit Delete or override a later choice.
+        if case .approve(_, true) = action {
+            if check.retryIfKept == nil { cleanupChecks[url]?.retryIfKept = action }
+        } else {
+            cleanupChecks[url]?.retryIfKept = action
+            check.task.cancel()
+        }
+        return true
     }
 
     private func cancelCleanupChecks() {
@@ -446,7 +493,7 @@ final class InstallStore: ObservableObject {
 
     func hide(_ item: InstallableItem) {
         guard isCurrentItem(item), !isInstalling(item.url), !isQueuedToInstall(item) else { return }
-        cleanupChecks.removeValue(forKey: item.url)?.task.cancel()
+        if deferDuringCleanup(at: item.url, matching: item.snapshot, then: .hide(item)) { return }
         insertHiddenInstallable(item.url)
         removePendingJobs(for: item)
         scanWatchedFolder()
@@ -454,6 +501,7 @@ final class InstallStore: ObservableObject {
 
     func unhide(_ item: InstallableItem) {
         guard isCurrentItem(item) else { return }
+        if deferDuringCleanup(at: item.url, matching: item.snapshot, then: .unhide(item)) { return }
         removeHiddenInstallable(item.url)
         scanWatchedFolder()
     }
@@ -753,6 +801,12 @@ final class InstallStore: ObservableObject {
             return
         }
 
+        // A row Install can be waiting behind an already committed move.
+        // A subsequent decline of that same source takes precedence.
+        if case .install(let item)? = cleanupChecks[job.sourceURL]?.retryIfKept,
+           item.snapshot == job.sourceVersion?.file {
+            cleanupChecks[job.sourceURL]?.retryIfKept = nil
+        }
         watcher?.stopMonitoringApproval(at: job.sourceURL)
         addRecord(
             appName: job.displayName,
@@ -837,7 +891,11 @@ final class InstallStore: ObservableObject {
             addDiagnosticLog("Ignoring duplicate detection: \(sourceURL.lastPathComponent)")
             return
         }
-        cleanupChecks.removeValue(forKey: sourceURL)?.task.cancel()
+        // A late detection of the same download must not interrupt deletion.
+        if let check = cleanupChecks[sourceURL],
+           check.item.snapshot != snapshot || check.item.bundleFingerprint != bundle {
+            cleanupChecks.removeValue(forKey: sourceURL)?.task.cancel()
+        }
         addDiagnosticLog("Queuing detected installer: \(sourceURL.lastPathComponent)")
         let job = InstallJob(
             sourceURL: sourceURL,

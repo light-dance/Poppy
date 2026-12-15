@@ -35,7 +35,7 @@ struct FloatingInstallPanelView: View {
             guard !Task.isCancelled, countdown == currentCountdown(in: .standard) else { return }
             performAction { store in
                 switch countdown.action {
-                case .approve: store.approveCurrentInstall()
+                case .approve: store.approveCurrentInstall(automatically: true)
                 case .cancel: store.cancelCurrentInstall()
                 case .dismiss: store.dismissCurrentJob()
                 }
