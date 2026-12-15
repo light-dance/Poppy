@@ -44,7 +44,7 @@ final class InstallStore: ObservableObject {
     private var applicationIdentities = [InstallerInventory.Destination: InstallerFileSnapshot.Identity]()
     private var needsFolderScan = false
     private let cleanupVerifier = CleanupVerifier()
-    private var cleanupChecks = [URL: (fingerprint: AppBundleFingerprint, task: Task<Void, Never>)]()
+    private var cleanupChecks = [URL: (item: InstallableItem, task: Task<Void, Never>)]()
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
     private let readinessClock: any Clock<Duration>
@@ -370,35 +370,41 @@ final class InstallStore: ObservableObject {
             scanWatchedFolder()
             return nil
         }
-        if case .installed(let appURL, _) = item.status,
-           InstallerFileSnapshot.read(at: appURL)?.identity == item.snapshot.identity { return nil }
-        guard let fingerprint = item.bundleFingerprint else {
-            guard item.kind != .appBundle else { return nil }
+        guard item.kind != .appBundle || item.bundleFingerprint != nil else { return nil }
+        if case .installed(let appURL, _) = item.status {
+            // Open can follow updates with the same bundle ID. Cleanup must
+            // still match the exact directory verified for the selected row.
+            guard let current = InstallerFileSnapshot.read(at: appURL), current.isDirectory,
+                  current.identity != item.snapshot.identity, current.identity == item.installedIdentity else {
+                scanWatchedFolder()
+                return nil
+            }
+        } else if item.kind != .appBundle {
             finishCleanup(item, result: Result { try trashInstaller(item.url) })
             return nil
         }
 
         if let check = cleanupChecks[item.url] {
-            if check.fingerprint == fingerprint, !check.task.isCancelled { return check.task }
+            if check.item == item, !check.task.isCancelled { return check.task }
             check.task.cancel()
         }
         // Compare and move within one coordinated write, without a trip
         // back through the main actor between those two operations.
         let check = Task { [weak self, cleanupVerifier, trashInstaller] in
-            let result = await cleanupVerifier.remove(item, matching: fingerprint, using: trashInstaller)
+            let result = await cleanupVerifier.remove(item, using: trashInstaller)
             guard let self else { return }
             // A cancellation may race a completed move. Record the actual
             // outcome without clearing a newer check for the same path.
             if !Task.isCancelled { self.cleanupChecks.removeValue(forKey: item.url) }
             guard let result else {
                 guard !Task.isCancelled else { return }
-                self.addDiagnosticLog("Skipped cleanup of a changed app: \(item.url.lastPathComponent)")
+                self.addDiagnosticLog("Skipped cleanup after the installer or installed app changed: \(item.url.lastPathComponent)")
                 self.scanWatchedFolder()
                 return
             }
             self.finishCleanup(item, result: result)
         }
-        cleanupChecks[item.url] = (fingerprint, check)
+        cleanupChecks[item.url] = (item, check)
         return check
     }
 
@@ -968,6 +974,7 @@ final class InstallStore: ObservableObject {
             item.snapshot = current
             item.status = .installed(appURL: result.appURL, installedAt: Date())
             item.installedBundleIdentifier = result.bundleIdentifier
+            item.installedIdentity = result.installedIdentity
         } else {
             item.status = .ready
         }
@@ -1433,8 +1440,7 @@ private actor CleanupVerifier {
     }
 
     func remove(
-        _ item: InstallableItem, matching fingerprint: AppBundleFingerprint,
-        using trash: @Sendable (URL) throws -> Void
+        _ item: InstallableItem, using trash: @Sendable (URL) throws -> Void
     ) async -> Result<Void, Error>? {
         guard !Task.isCancelled else { return nil }
         let write = Write()
@@ -1444,13 +1450,32 @@ private actor CleanupVerifier {
             defer { deadline.cancel() }
             var error: NSError?
             var result: Result<Void, Error>?
-            write.coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
+            func removeIfUnchanged(_ url: URL) -> Result<Void, Error>? {
                 guard write.claim(.writing), !Task.isCancelled,
-                      InstallerFileSnapshot.read(at: url) == item.snapshot,
-                      (try? AppBundleFingerprint.read(at: url)) == fingerprint,
-                      InstallerFileSnapshot.read(at: item.url) == item.snapshot,
-                      !Task.isCancelled else { return }
-                result = Result { try trash(item.url) }
+                      InstallerFileSnapshot.read(at: url) == item.snapshot else { return nil }
+                if let fingerprint = item.bundleFingerprint {
+                    guard (try? AppBundleFingerprint.read(at: url)) == fingerprint else { return nil }
+                }
+                if case .installed(let app, _) = item.status {
+                    guard let installedIdentity = item.installedIdentity,
+                          InstallerInventory.validApplication(
+                              at: app, expectedBundleIdentifier: item.installedBundleIdentifier
+                          ) == installedIdentity else { return nil }
+                }
+                guard InstallerFileSnapshot.read(at: item.url) == item.snapshot,
+                      !Task.isCancelled else { return nil }
+                return Result { try trash(item.url) }
+            }
+            if case .installed(let app, _) = item.status {
+                // Cleanup depends on the installed copy still being usable.
+                write.coordinator.coordinate(
+                    readingItemAt: app, options: .withoutChanges,
+                    writingItemAt: item.url, options: .forDeleting, error: &error
+                ) { _, url in result = removeIfUnchanged(url) }
+            } else {
+                write.coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
+                    result = removeIfUnchanged(url)
+                }
             }
             if let result { return result }
             guard !Task.isCancelled else { return nil }
