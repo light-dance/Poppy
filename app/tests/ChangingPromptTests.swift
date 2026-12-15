@@ -17,7 +17,11 @@ struct ChangingPromptTests {
             async let switched: Void = run("Reconnect", checkReconnect)
             async let archives: Void = run("ZIP", checkArchive)
             async let bundles: Void = run("App", checkApp)
-            _ = try await (growing, queued, resumed, paused, restricted, active, switched, archives, bundles)
+            async let nested: Void = run("Nested", checkNestedApp)
+            async let resumeApps: Void = run("ResumedApps", checkResumedApps)
+            async let access: Void = run("AppAccess", checkUnreadableApp)
+            _ = try await (growing, queued, resumed, paused, restricted, active,
+                           switched, archives, bundles, nested, resumeApps, access)
         } catch {
             print(error)
             exit(1)
@@ -340,16 +344,142 @@ struct ChangingPromptTests {
         guard store.currentJob == nil else { throw Failure(description: "A ZIP without an app prompted") }
     }
 
-    private static func checkApp(_ store: InstallStore, _ inbox: URL) async throws {
-        let app = inbox.appendingPathComponent("Bundle.app", isDirectory: true)
+    private static func makeApp(in inbox: URL, named name: String = "Bundle") throws -> URL {
+        let app = inbox.appendingPathComponent(name + ".app", isDirectory: true)
         let executable = app.appendingPathComponent("Contents/MacOS/Bundle")
-        store.start()
         try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": "Bundle"]
         try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
             .write(to: app.appendingPathComponent("Contents/Info.plist"))
         try Data("test fixture".utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        return app
+    }
+
+    private static func checkUnreadableApp(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        store.start()
+        let app = try makeApp(in: inbox)
+        let nested = app.appendingPathComponent("Contents/Assets", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        let original = try await prompt(store, for: app)
+        for directory in [inbox, nested] {
+            store.stop()
+            let rootBlocked = directory == inbox
+            try files.setAttributes([.posixPermissions: rootBlocked ? 0o400 : 0o000], ofItemAtPath: directory.path)
+            defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+            guard original.hasCurrentVersion != rootBlocked, (try? AppBundleFingerprint.read(at: app)) == nil else {
+                throw Failure(description: "Expected an inaccessible app or nested folder")
+            }
+            store.start()
+            await store.folderScan?.value
+            guard store.currentJob == original else {
+                throw Failure(description: "A failed inventory dropped the pending app")
+            }
+            store.approveCurrentInstall()
+            guard store.currentJob == original else {
+                throw Failure(description: "Allowed approval before the bundle could be verified")
+            }
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            if rootBlocked {
+                store.reconcileWatcherAfterWake()
+                try await wait("The pending app did not recover access") { store.readyItems.count == 1 }
+                guard store.currentJob == original else {
+                    throw Failure(description: "An unchanged restored app received another approval")
+                }
+            } else {
+                try Data([3]).write(to: nested.appendingPathComponent("New"))
+            }
+        }
+
+        // The nested edit came after access returned, before the first verifiable
+        // baseline. Restore the row without prompting for a new download.
+        try await wait("The changed original was not retired after access returned") {
+            store.currentJob == nil && store.readyItems.count == 1
+        }
+        let next = inbox.appendingPathComponent("Next.dmg")
+        try Data([1]).write(to: next)
+        _ = try await prompt(store, for: next)
+        store.cancelCurrentInstall()
+        let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil && detections.count == 2 else {
+            throw Failure(description: "A changed app prompted after losing access during resume")
+        }
+    }
+
+    private static func checkResumedApps(_ store: InstallStore, _ inbox: URL) async throws {
+        store.start()
+        let app = try makeApp(in: inbox)
+        let first = try await prompt(store, for: app)
+        let queued = try makeApp(in: inbox, named: "Queued")
+        try await wait("Missing queued app before pause") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Queued.app" }
+        }
+        store.stop()
+        try Data([1]).write(to: app.appendingPathComponent("Contents/Asset"))
+        guard first.hasCurrentVersion else { throw Failure(description: "The app root changed while paused") }
+        store.start()
+        // A held action can arrive before the background inventory gets a turn.
+        store.approveCurrentInstall()
+        guard store.currentJob == first, store.records.isEmpty else {
+            throw Failure(description: "Approved an app before verifying the resumed inventory")
+        }
+        await store.folderScan?.value
+        guard let promoted = store.currentJob, promoted.sourceURL.lastPathComponent == "Queued.app" else {
+            throw Failure(description: "Restart kept the old prompt for a nested change made while paused")
+        }
+
+        try Data([2]).write(to: queued.appendingPathComponent("Contents/Asset"))
+        _ = try await prompt(store, for: queued, replacing: promoted)
+        store.cancelCurrentInstall()
+        let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil, detections.count == 3 else {
+            throw Failure(description: "A nested edit made while paused prompted after resume")
+        }
+    }
+
+    private static func checkNestedApp(_ store: InstallStore, _ inbox: URL) async throws {
+        store.start()
+        let app = try makeApp(in: inbox)
+        let resource = app.appendingPathComponent("Contents/Asset")
+        try Data([1]).write(to: resource)
+        let first = try await prompt(store, for: app)
+        try Data([2]).write(to: resource)
+        let changed = try AppBundleFingerprint.read(at: app)
+        guard first.hasCurrentVersion, first.sourceVersion?.contents != changed else {
+            throw Failure(description: "Expected only the nested resource to change")
+        }
+        store.reconcileWatcherAfterWake()
+        let second = try await prompt(store, for: app, replacing: first)
+        guard second.sourceVersion?.contents == changed else {
+            throw Failure(description: "A nested edit inherited the old approval")
+        }
+
+        // An incomplete app cannot block other installers, even if its root still matches.
+        let next = inbox.appendingPathComponent("Next.dmg")
+        try Data([1]).write(to: next)
+        try await wait("Missing the queued installer") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Next.dmg" }
+        }
+        let executable = app.appendingPathComponent("Contents/MacOS/Bundle")
+        try FileManager.default.removeItem(at: executable)
+        _ = try await prompt(store, for: next)
+        try await wait("An incomplete app remained installable") {
+            !store.readyItems.contains { $0.kind == .appBundle }
+        }
+        try Data("restored".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let restored = try AppBundleFingerprint.read(at: app)
+        store.cancelCurrentInstall()
+        let third = try await prompt(store, for: app, replacing: second)
+        guard third.sourceVersion?.contents == restored else {
+            throw Failure(description: "Restored executable did not get its own approval")
+        }
+    }
+
+    private static func checkApp(_ store: InstallStore, _ inbox: URL) async throws {
+        store.start()
+        let app = try makeApp(in: inbox)
         let first = try await prompt(store, for: app)
         // Adding an immediate child updates the app directory the watcher samples.
         try Data([3]).write(to: app.appendingPathComponent("Added"))

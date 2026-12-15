@@ -28,6 +28,7 @@ nonisolated enum InstallServiceError: LocalizedError {
     case archiveReadFailed(String)
     case archiveExtractFailed(String)
     case noMountPoint
+    case unverifiedMount
     case noAppFound
     case installFolderNotWritable(URL)
     case appRunning(String)
@@ -48,6 +49,8 @@ nonisolated enum InstallServiceError: LocalizedError {
             "Could not extract the app from the ZIP archive. \(message)"
         case .noMountPoint:
             "The disk image mounted, but macOS did not report a mount point."
+        case .unverifiedMount:
+            "Could not verify a private mount of the disk image. Eject other copies and try again."
         case .noAppFound:
             "No .app bundle was found."
         case .installFolderNotWritable(let url):
@@ -474,12 +477,61 @@ nonisolated final class InstallService: Sendable {
     ) async throws -> (result: InstallResult, detached: Bool) {
         try checkCancellation()
         await progress("Mounting disk image")
-        let observation = ImageWriteObservation(source.url)
+        var observation = ImageWriteObservation(source.url)
         try source.verify()
+        var mountedSource = source
+        var privateCopy: TemporaryDirectory?
+        var unmountUnconfirmed = false
+        defer {
+            if unmountUnconfirmed, privateCopy != nil {
+                // An attached volume still needs its backing file, even if the
+                // original attach command failed and recovery found the mount.
+                cleanupWarnings.append(
+                    "Kept the private disk image at \(mountedSource.url.path). Eject the image before removing this copy."
+                )
+            } else {
+                privateCopy?.remove(using: clearTemporaryDirectory, warnings: &cleanupWarnings)
+            }
+        }
         let attachment: DiskImageService.Attachment
         do {
-            attachment = try await diskImages.attach(source.url)
+            let pathAlreadyMounted = try await diskImages.requiresPrivateCopy(of: source.url)
+            try source.verify()
+            if !pathAlreadyMounted, let direct = try await diskImages.attach(source.url) {
+                attachment = direct
+            } else {
+                // An existing mount can refer to an older download with this name.
+                // If attach unexpectedly reused it, recheck the file before
+                // making one independent copy. Never use or detach that mount.
+                if !pathAlreadyMounted {
+                    try source.recordMount(observation: observation)
+                    try source.verify()
+                }
+                let folder = diskImages.temporaryDirectory
+                    .appendingPathComponent("Poppy-Image-\(UUID())", isDirectory: true)
+                try fileManager.createDirectory(
+                    at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                privateCopy = try TemporaryDirectory(folder)
+                let imageURL = folder.appendingPathComponent("Installer.dmg", isDirectory: false)
+                try source.verify()
+                try Self.copyItem(at: source.url, to: imageURL, recursive: false)
+                try source.verify()
+                observation = ImageWriteObservation(imageURL)
+                mountedSource = try Source(
+                    url: imageURL, kind: .diskImage, cleanupRequested: false, expectedIdentity: nil
+                )
+                guard mountedSource.snapshot.size == source.snapshot.size,
+                      mountedSource.snapshot.identity != source.snapshot.identity else {
+                    throw InstallServiceError.missingFile(source.url)
+                }
+                guard let isolated = try await diskImages.attach(imageURL) else {
+                    throw InstallServiceError.unverifiedMount
+                }
+                attachment = isolated
+            }
         } catch let failure as InstallCleanupFailure {
+            unmountUnconfirmed = true
             throw failure
         } catch {
             if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
@@ -488,7 +540,8 @@ nonisolated final class InstallService: Sendable {
 
         var result: InstallResult
         do {
-            try source.recordMount(observation: observation)
+            try mountedSource.recordMount(observation: observation)
+            if privateCopy == nil { source = mountedSource }
             try source.verify()
             await progress("Finding app bundle")
             let sourceApp = try findApp(in: attachment.mountPoints)
@@ -500,19 +553,20 @@ nonisolated final class InstallService: Sendable {
             )
         } catch {
             if let warning = await diskImages.detach(attachment) {
+                unmountUnconfirmed = true
                 throw InstallCleanupFailure(cause: error, warning: warning)
             }
             throw error
         }
 
         // The app is installed at this point, so cleanup problems are reported as warnings.
-        guard attachment.isOwned else { return (result, false) }
         await progress("Unmounting disk image")
         if let warning = await diskImages.detach(attachment) {
+            unmountUnconfirmed = true
             result.warnings.append(warning)
             return (result, false)
         }
-        return (result, true)
+        return (result, privateCopy == nil)
     }
 
     private func installZipArchive(
@@ -622,7 +676,7 @@ nonisolated final class InstallService: Sendable {
                InstallerFileSnapshot.read(at: stagingDirectory)?.identity.device == device {
                 try fileManager.moveItem(at: sourceApp, to: stagedApp)
             } else {
-                try Self.copyBundle(at: sourceApp, to: stagedApp)
+                try Self.copyItem(at: sourceApp, to: stagedApp, recursive: true)
             }
         } catch is CancellationError {
             throw InstallServiceError.cancelled
@@ -727,7 +781,9 @@ nonisolated final class InstallService: Sendable {
     }
 
     /// Copy into a fresh staging path. The caller owns removal of a partial copy.
-    static func copyBundle(at source: URL, to destination: URL, didCopyFile: (@Sendable () -> Void)? = nil) throws {
+    static func copyItem(
+        at source: URL, to destination: URL, recursive: Bool, didCopyFile: (@Sendable () -> Void)? = nil
+    ) throws {
         guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
         defer { copyfile_state_free(state) }
 
@@ -746,7 +802,8 @@ nonisolated final class InstallService: Sendable {
 
         // Preserve permissions, ACLs and extended attributes (including quarantine).
         // Copy symlinks themselves and use APFS clones when available.
-        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        if recursive { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
         let result: Int32
         if let didCopyFile {
             // The synchronous copy is the only place that can use the borrowed callback.

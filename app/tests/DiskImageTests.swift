@@ -8,6 +8,15 @@ private nonisolated enum Scenario: CaseIterable, Sendable {
     case fresh, existing, reused, unmounted, noVolume, staleDevice, malformed, failedAttach, noApp, cancelled, changed, busy
     case multiVolume, nested, uninstallerOnly
     case rewriteWhileAttaching, rewriteBeforeCleanup
+    case existingCancelled, existingReplaced, privateCopyReplaced
+    case recoveredReuse, reusedTwice, replacedDuringReuse
+    case privateBusy, privateCleanupFailure, privateIncompleteDetach, privateInterrupted
+
+    var alreadyMounted: Bool {
+        [.existing, .existingCancelled, .existingReplaced, .privateCopyReplaced,
+         .privateBusy, .privateCleanupFailure, .privateIncompleteDetach, .privateInterrupted].contains(self)
+    }
+    var reusesMount: Bool { [.reused, .recoveredReuse, .reusedTwice, .replacedDuringReuse].contains(self) }
 }
 
 private nonisolated struct Failure: LocalizedError, CustomStringConvertible {
@@ -29,6 +38,7 @@ private actor ImageTool {
     private let device = "/dev/disk999999"
     private var point: URL?
     private var secondVolume: URL?
+    private(set) var privateImage: URL?
     private(set) var commands: [String] = []
 
     init(scenario: Scenario, image: URL, fixture: URL) {
@@ -54,26 +64,43 @@ private actor ImageTool {
                 if scenario == .failedRecoveryCheck { throw Shell.Failure.timedOut("hdiutil") }
                 if [.lateMount, .lateFailedAttach].contains(scenario) { return try plist(["images": images]) }
             }
-            if scenario == .existing || scenario == .unmounted || commands.contains("attach") {
-                let mount = scenario == .existing ? fixture : point
+            if scenario.alreadyMounted || scenario == .unmounted || commands.contains("attach") {
+                let mount = scenario.alreadyMounted ? fixture : point
                 let entries = scenario == .staleDevice ? [["dev-entry": "/dev/disk999998"]] : entities(at: mount)
                 images.append(["image-path": image.path, "system-entities": entries])
+            }
+            if let privateImage {
+                images.append(["image-path": privateImage.path, "system-entities": entities(at: point)])
             }
             return try plist(["images": images])
         case "attach":
             guard timeout == .seconds(5 * 60), let path = arguments.last,
-                  URL(fileURLWithPath: path).resolvingSymlinksInPath() == image.resolvingSymlinksInPath(),
                   arguments.contains("-readonly"),
                   let index = arguments.firstIndex(of: "-mountrandom"), index + 1 < arguments.count else {
                 throw Failure(description: "Expected a read-only private mount of \(image.path), got \(arguments) with timeout \(timeout)")
             }
+            let input = URL(fileURLWithPath: path)
+            let privateCopy = scenario.alreadyMounted || scenario == .unmounted
+                || (scenario.reusesMount && commands.filter { $0 == "attach" }.count == 2)
+            if privateCopy {
+                guard input.deletingLastPathComponent().lastPathComponent.hasPrefix("Poppy-Image-"),
+                      InstallerFileSnapshot.read(at: input)?.identity != InstallerFileSnapshot.read(at: image)?.identity,
+                      try Data(contentsOf: input) == Data(contentsOf: image) else {
+                    throw Failure(description: "Reused a stale mount or the original backing file")
+                }
+                privateImage = input
+            } else if input.resolvingSymlinksInPath() != image.resolvingSymlinksInPath() {
+                throw Failure(description: "Mounted a different image")
+            }
             let root = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
             let mount = root.appendingPathComponent("dmg.random", isDirectory: true)
-            if scenario == .cleanupFailure {
+            if [.cleanupFailure, .privateCleanupFailure].contains(scenario) {
                 point = mount
                 try files.createDirectory(at: mount, withIntermediateDirectories: false)
-            } else if scenario == .reused || scenario == .interruptedReuse {
+            } else if scenario == .interruptedReuse || scenario == .reusedTwice || (scenario.reusesMount && !privateCopy) {
                 point = fixture
+                // A reused mount can still leave an empty mount folder behind.
+                if scenario == .reused { try files.createDirectory(at: mount, withIntermediateDirectories: false) }
             } else if scenario != .noVolume, scenario != .staleDevice {
                 point = mount
                 if scenario == .noApp {
@@ -95,17 +122,29 @@ private actor ImageTool {
                     }
                 } else {
                     try files.copyItem(at: fixture, to: mount)
+                    if privateCopy {
+                        // The image now at the reported path contains a different app.
+                        try files.moveItem(at: mount.appendingPathComponent("Sample.app"),
+                                           to: mount.appendingPathComponent("Current.app"))
+                    }
                 }
             }
             // macOS can update the image's change date without changing its content.
-            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: image.path)
-            if [.interrupted, .lateMount, .interruptedReuse, .incompleteDetach].contains(scenario) {
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: input.path)
+            if [.existingReplaced, .replacedDuringReuse].contains(scenario) {
+                try Data("another".utf8).write(to: image, options: .atomic)
+            }
+            if scenario == .privateCopyReplaced { try Data("another".utf8).write(to: input, options: .atomic) }
+            if [.interrupted, .lateMount, .interruptedReuse, .incompleteDetach,
+                .privateInterrupted, .privateIncompleteDetach].contains(scenario) {
                 throw Shell.Failure.timedOut("hdiutil")
             }
             if scenario == .stalled { try await Task.sleep(for: .seconds(5)) }
             if scenario == .changed { try Data("a new download".utf8).write(to: image) }
             if scenario == .rewriteWhileAttaching { try rewriteImage() }
-            if scenario == .malformed { return ShellResult(status: 0, output: "invalid plist", error: "") }
+            if scenario == .malformed || (scenario == .recoveredReuse && !privateCopy) {
+                return ShellResult(status: 0, output: "invalid plist", error: "")
+            }
             if [.failedAttach, .lateFailedAttach, .failedRecoveryCheck].contains(scenario) {
                 return ShellResult(status: 1, output: "", error: "attach failed")
             }
@@ -115,9 +154,11 @@ private actor ImageTool {
                   point != fixture, !Task.isCancelled else {
                 throw Failure(description: "Unexpected, forced or cancelled detach")
             }
-            if scenario == .cleanupFailure { throw Shell.Failure.timedOut("hdiutil") }
-            if scenario == .incompleteDetach { return ShellResult(status: 0, output: "", error: "") }
-            if scenario == .busy { return ShellResult(status: 1, output: "", error: "busy") }
+            if [.cleanupFailure, .privateCleanupFailure].contains(scenario) { throw Shell.Failure.timedOut("hdiutil") }
+            if [.incompleteDetach, .privateIncompleteDetach].contains(scenario) {
+                return ShellResult(status: 0, output: "", error: "")
+            }
+            if [.busy, .privateBusy].contains(scenario) { return ShellResult(status: 1, output: "", error: "busy") }
             if scenario == .rewriteBeforeCleanup { try rewriteImage() }
             if let point { try files.removeItem(at: point) }
             if let secondVolume { try files.removeItem(at: secondVolume) }
@@ -200,13 +241,15 @@ struct DiskImageTests {
         let tool = ImageTool(scenario: scenario, image: image, fixture: volume)
         let service = InstallService(
             fileManager: files,
-            diskImages: DiskImageService(temporaryDirectory: root) { try await tool.run($0, timeout: $1) }
+            diskImages: DiskImageService(temporaryDirectory: root) { try await tool.run($0, timeout: $1) },
+            runningAppURLs: { [] }
         )
         if scenario == .fresh {
             let retained = ImageTool(scenario: .fresh, image: image, fixture: volume)
             try await checkRetainedRow(InstallService(
                 fileManager: files,
-                diskImages: DiskImageService(temporaryDirectory: root) { try await retained.run($0, timeout: $1) }
+                diskImages: DiskImageService(temporaryDirectory: root) { try await retained.run($0, timeout: $1) },
+                runningAppURLs: { [] }
             ), in: root)
         }
 
@@ -216,10 +259,13 @@ struct DiskImageTests {
                 installDirectory: root.appendingPathComponent("Install", isDirectory: true),
                 deleteAfterInstall: true
             ) { step in
-                if scenario == .cancelled, step == "Finding app bundle" { withUnsafeCurrentTask { $0?.cancel() } }
+                if [.cancelled, .existingCancelled].contains(scenario), step == "Finding app bundle" {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
             }
         }
         let shouldTrash = [Scenario.fresh, .malformed, .multiVolume, .nested, .uninstallerOnly].contains(scenario)
+        var cleanupWarning = ""
         do {
             if scenario == .stalled {
                 let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -236,14 +282,17 @@ struct DiskImageTests {
             switch scenario {
             case .nested: expectedName = "Nested.app"
             case .uninstallerOnly: expectedName = "Uninstall.app"
+            case .existing, .unmounted, .reused, .recoveredReuse, .privateBusy: expectedName = "Current.app"
             default: expectedName = "Sample.app"
             }
             let rewritten = scenario == .rewriteBeforeCleanup
+            let busy = scenario == .busy || scenario == .privateBusy
+            cleanupWarning = result.warnings.joined(separator: " ")
             let expectedCleanup: InstallResult.SourceCleanup = rewritten ? .failed : (shouldTrash ? .trashed : .kept)
-            guard shouldTrash || [.existing, .reused, .busy, .rewriteBeforeCleanup].contains(scenario),
+            guard shouldTrash || busy || rewritten || [.existing, .unmounted, .reused, .recoveredReuse].contains(scenario),
                   result.sourceKey != nil,
                   result.sourceCleanup == expectedCleanup,
-                  result.warnings.isEmpty == (scenario != .busy && !rewritten),
+                  result.warnings.isEmpty == (!busy && !rewritten),
                   result.appURL.lastPathComponent == expectedName,
                   files.fileExists(atPath: result.appURL.path) else {
                 throw Failure(description: "Unexpected install result for \(scenario)")
@@ -254,21 +303,25 @@ struct DiskImageTests {
                     throw Failure(description: "History matched the wrong version of the disk image")
                 }
             }
-        } catch InstallServiceError.noMountPoint where [.unmounted, .noVolume, .staleDevice].contains(scenario) {
+        } catch InstallServiceError.unverifiedMount where scenario == .reusedTwice {
+        } catch InstallServiceError.noMountPoint where [.noVolume, .staleDevice].contains(scenario) {
         } catch InstallServiceError.attachFailed(let message)
             where [.failedAttach, .lateFailedAttach, .failedRecoveryCheck].contains(scenario) {
             guard message == "attach failed" else { throw Failure(description: "Lost original attach error") }
         } catch InstallServiceError.noAppFound where scenario == .noApp {
-        } catch InstallServiceError.cancelled where [.cancelledCheck, .cancelled, .stalled].contains(scenario) {
-        } catch Shell.Failure.timedOut where [.interrupted, .lateMount, .interruptedReuse].contains(scenario) {
-        } catch let error as InstallCleanupFailure where [.cleanupFailure, .incompleteDetach].contains(scenario) {
-            let expected = scenario == .cleanupFailure
+        } catch InstallServiceError.cancelled where [.cancelledCheck, .cancelled, .existingCancelled, .stalled].contains(scenario) {
+        } catch Shell.Failure.timedOut where [.interrupted, .lateMount, .interruptedReuse, .privateInterrupted].contains(scenario) {
+        } catch let error as InstallCleanupFailure
+            where [.cleanupFailure, .incompleteDetach, .privateCleanupFailure, .privateIncompleteDetach].contains(scenario) {
+            cleanupWarning = error.warning
+            let expected = [Scenario.cleanupFailure, .privateCleanupFailure].contains(scenario)
                 ? InstallServiceError.noAppFound.localizedDescription
                 : Shell.Failure.timedOut("hdiutil").localizedDescription
             guard error.localizedDescription.contains("Poppy-Mount-"), error.localizedDescription.contains(expected) else {
                 throw Failure(description: "Discarded the cause or failed mount cleanup details")
             }
-        } catch InstallServiceError.missingFile where [.changed, .rewriteWhileAttaching].contains(scenario) {
+        } catch InstallServiceError.missingFile
+            where [.changed, .rewriteWhileAttaching, .existingReplaced, .privateCopyReplaced, .replacedDuringReuse].contains(scenario) {
         }
 
         let commands = await tool.commands
@@ -284,19 +337,35 @@ struct DiskImageTests {
                 throw Failure(description: "Continued after cancelled mount check")
             }
             return
-        case .existing, .unmounted, .reused, .staleDevice, .interruptedReuse: expected = 0
-        case .busy, .cleanupFailure: expected = 2
+        case .reusedTwice, .replacedDuringReuse, .staleDevice, .interruptedReuse: expected = 0
+        case .busy, .cleanupFailure, .privateBusy, .privateCleanupFailure: expected = 2
         default: expected = 1
         }
+        let expectedAttaches = [Scenario.reused, .recoveredReuse, .reusedTwice].contains(scenario) ? 2 : 1
         guard detachCount == expected,
-              commands.contains("attach") == (scenario != .existing && scenario != .unmounted),
+              commands.filter({ $0 == "attach" }).count == expectedAttaches,
               files.fileExists(atPath: image.path) == !shouldTrash,
               files.fileExists(atPath: executable.path) else {
             throw Failure(description: "Wrong cleanup for \(scenario), commands \(commands)")
         }
-        let leftovers = try files.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("Poppy-Mount-") }
-        guard leftovers.isEmpty == ![.busy, .cleanupFailure, .incompleteDetach].contains(scenario) else {
+        if [.reusedTwice, .replacedDuringReuse, .existingReplaced, .privateCopyReplaced, .existingCancelled].contains(scenario) {
+            let installed = try files.contentsOfDirectory(atPath: root.appendingPathComponent("Install").path)
+            guard installed.isEmpty else { throw Failure(description: "Installed an unverified app for \(scenario)") }
+        }
+        let leftovers = try files.contentsOfDirectory(atPath: root.path).filter {
+            $0.hasPrefix("Poppy-Mount-") || $0.hasPrefix("Poppy-Image-")
+        }
+        let keepBackingFile = [Scenario.privateBusy, .privateCleanupFailure, .privateIncompleteDetach].contains(scenario)
+        let keepMount = keepBackingFile || [.busy, .cleanupFailure, .incompleteDetach].contains(scenario)
+        guard leftovers.filter({ $0.hasPrefix("Poppy-Mount-") }).count == (keepMount ? 1 : 0),
+              leftovers.filter({ $0.hasPrefix("Poppy-Image-") }).count == (keepBackingFile ? 1 : 0) else {
             throw Failure(description: "Unexpected mount root state for \(scenario)")
+        }
+        if keepBackingFile {
+            guard let copy = await tool.privateImage, cleanupWarning.contains(copy.path),
+                  cleanupWarning.contains("Poppy-Mount-"), try Data(contentsOf: copy) == Data(contentsOf: image) else {
+                throw Failure(description: "Lost the private backing file or recovery path for \(scenario)")
+            }
         }
     }
 }

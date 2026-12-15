@@ -4,9 +4,7 @@ import Foundation
 nonisolated struct DiskImageService: Sendable {
     struct Attachment: Sendable {
         let mountPoints: [URL]
-        fileprivate let privateRoot: URL?
-
-        var isOwned: Bool { privateRoot != nil }
+        fileprivate let privateRoot: URL
     }
 
     private struct Image: Sendable {
@@ -30,7 +28,7 @@ nonisolated struct DiskImageService: Sendable {
     private static let recoveryTimeout: Duration = .seconds(4)
     private static let detachTimeout: Duration = .seconds(7)
 
-    private let temporaryDirectory: URL
+    let temporaryDirectory: URL
     private let run: @Sendable ([String], Duration) async throws -> ShellResult
 
     init(
@@ -43,15 +41,17 @@ nonisolated struct DiskImageService: Sendable {
         self.run = run
     }
 
-    func attach(_ imageURL: URL) async throws -> Attachment {
+    /// hdiutil retains the path it originally mounted even after another
+    /// download replaces that path. It does not report the backing file ID.
+    func requiresPrivateCopy(of imageURL: URL) async throws -> Bool {
         try Task.checkCancellation()
-        // Reattaching an image can either reuse the user's mount or fail with
-        // "Resource busy". Neither case gives Poppy permission to eject it.
-        if let existing = try await attachedImage(at: imageURL, timeout: .seconds(15)) {
-            guard !existing.mountPoints.isEmpty else { throw InstallServiceError.noMountPoint }
-            return Attachment(mountPoints: existing.mountPoints, privateRoot: nil)
-        }
+        // Even a device without mounted volumes can occupy this path.
+        return try await attachedImage(at: imageURL, timeout: .seconds(15)) != nil
+    }
 
+    /// A successful command can reuse a user's mount, even after a clean
+    /// inventory check. Return nil instead of exposing those volumes to callers.
+    func attach(_ imageURL: URL) async throws -> Attachment? {
         try Task.checkCancellation()
         let root = temporaryDirectory.appendingPathComponent("Poppy-Mount-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
@@ -78,15 +78,21 @@ nonisolated struct DiskImageService: Sendable {
         }
         let result = try? outcome.get()
         let reported = result.flatMap { Self.plist($0.output) }.map(Image.init)
-        if result?.status == 0, let reported, !reported.mountPoints.isEmpty {
-            return Self.attachment(reported.mountPoints, root: root)
-        }
 
         // If hdiutil returned an incomplete response, recover only the matching
         // image. A failed or cancelled attach may still have created a mount.
-        let observed = await recoverImage(at: imageURL, interrupted: result?.status != 0)
+        let observed: Image?
+        if result?.status == 0, let reported, !reported.mountPoints.isEmpty {
+            observed = reported
+        } else {
+            observed = await recoverImage(at: imageURL, interrupted: result?.status != 0)
+        }
         if result?.status == 0, let observed, !observed.mountPoints.isEmpty {
-            return Self.attachment(observed.mountPoints, root: root)
+            if let attachment = Self.attachment(observed.mountPoints, root: root) { return attachment }
+            if let warning = Self.removeEmptyFolders(at: root) {
+                throw InstallCleanupFailure(cause: InstallServiceError.unverifiedMount, warning: warning)
+            }
+            return nil
         }
         var points = (reported?.mountPoints ?? []) + (observed?.mountPoints ?? [])
         if points.isEmpty {
@@ -95,7 +101,9 @@ nonisolated struct DiskImageService: Sendable {
         }
         var warning: String?
         if !points.isEmpty {
-            warning = await detach(Self.attachment(points, root: root))
+            if let attachment = Self.attachment(points, root: root) {
+                warning = await detach(attachment)
+            }
         } else if let device = reported?.device, observed?.device == device {
             // A disk attached without a mount point. Check the device against the
             // current image record and never retry a potentially recycled device.
@@ -128,8 +136,8 @@ nonisolated struct DiskImageService: Sendable {
 
     @discardableResult
     func detach(_ attachment: Attachment) async -> String? {
-        guard let root = attachment.privateRoot, let point = attachment.mountPoints.first else { return nil }
-        return await detachIgnoringCancellation(point.path, root: root)
+        guard let point = attachment.mountPoints.first else { return nil }
+        return await detachIgnoringCancellation(point.path, root: attachment.privateRoot)
     }
 
     private func detachIgnoringCancellation(_ target: String, root: URL, attempts: Int = 2) async -> String? {
@@ -178,10 +186,13 @@ nonisolated struct DiskImageService: Sendable {
         }.map(Image.init)
     }
 
-    private static func attachment(_ points: [URL], root: URL) -> Attachment {
+    private static func attachment(_ points: [URL], root: URL) -> Attachment? {
         let directory = root.resolvingSymlinksInPath().path
-        let owned = points.allSatisfy { $0.deletingLastPathComponent().resolvingSymlinksInPath().path == directory }
-        return Attachment(mountPoints: points, privateRoot: owned ? root : nil)
+        guard points.allSatisfy({
+            $0.deletingLastPathComponent().resolvingSymlinksInPath().path == directory
+                && InstallerFileSnapshot.read(at: $0)?.isDirectory == true
+        }) else { return nil }
+        return Attachment(mountPoints: points, privateRoot: root)
     }
 
     private static func plist(_ string: String) -> [String: Any]? {

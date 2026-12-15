@@ -49,6 +49,7 @@ final class InstallStore: ObservableObject {
     private var activeInstallTask: Task<Void, Never>?
     private var activeInstallJobID: UUID?
     private var watcher: DownloadsWatcher?
+    private var resumingBundleApprovals = Set<UUID>()
     private var manualSelections = [URL: InstallerFileSnapshot.Identity]()
     private var hiddenInstallablePaths: Set<String>
     private var legacyHiddenPaths: (folder: URL, paths: [String])?
@@ -143,6 +144,9 @@ final class InstallStore: ObservableObject {
             onDetected: { [weak self] sourceURL, version in
                 self?.didDetectInstaller(sourceURL, inspected: version.file, contents: version.contents)
             },
+            onPendingBundleChange: { [weak self] url, version in
+                self?.invalidatePendingBundle(at: url, version: version)
+            },
             onChanged: { [weak self] in
                 self?.removeJobsForMissingInstallers()
                 self?.scanWatchedFolder(afterFileEvent: true)
@@ -157,9 +161,38 @@ final class InstallStore: ObservableObject {
         isWatching = true
     }
 
-    private func monitorPendingApproval(_ job: InstallJob, waitingForAccess: Bool = false) {
+    private func monitorPendingApproval(_ job: InstallJob, resuming: Bool = false, waitingForAccess: Bool = false) {
         guard job.monitorsSourceChanges, job.state == .awaitingApproval, let version = job.sourceVersion else { return }
-        watcher?.monitorPendingApproval(at: job.sourceURL, file: version.file, waitingForAccess: waitingForAccess)
+        if resuming && job.kind == .appBundle {
+            // The root alone cannot tell us if the bundle changed while paused.
+            // Use the first inventory already in flight to establish the baseline.
+            resumingBundleApprovals.insert(job.id)
+            return
+        }
+        watcher?.monitorPendingApproval(at: job.sourceURL, version: version, waitingForAccess: waitingForAccess)
+    }
+
+    private func resumeBundleApprovals(using inventory: InstallerInventory) {
+        guard !resumingBundleApprovals.isEmpty else { return }
+        defer { resumingBundleApprovals.removeAll() }
+        var versions = [URL: InstallerVersion]()
+        for item in inventory.items where item.kind == .appBundle {
+            versions[item.url] = InstallerVersion(file: item.snapshot, contents: item.bundleFingerprint)
+        }
+        func stale(_ job: InstallJob) -> Bool {
+            guard resumingBundleApprovals.contains(job.id), job.state == .awaitingApproval else { return false }
+            guard let version = versions[job.sourceURL] else {
+                // An unreadable nested directory can omit a bundle from the inventory.
+                // Recheck just this app until its version can be confirmed.
+                monitorPendingApproval(job, waitingForAccess: true)
+                return false
+            }
+            guard version == job.sourceVersion else { return true }
+            monitorPendingApproval(job)
+            return false
+        }
+        queuedJobs.removeAll { stale($0) }
+        if let currentJob, stale(currentJob) { advanceToNextJob() }
     }
 
     func reconcileWatcherAfterWake() {
@@ -170,6 +203,7 @@ final class InstallStore: ObservableObject {
         addDiagnosticLog("Stopping watcher")
         watcher?.stop()
         watcher = nil
+        resumingBundleApprovals.removeAll()
         manualSelections.removeAll()
         isWatching = false
     }
@@ -989,11 +1023,24 @@ final class InstallStore: ObservableObject {
         return true
     }
 
+    private func invalidatePendingBundle(at url: URL, version: InstallerVersion) {
+        func stale(_ job: InstallJob) -> Bool {
+            job.state == .awaitingApproval && job.sourceURL == url && job.sourceVersion == version
+        }
+        queuedJobs.removeAll { stale($0) }
+        if let currentJob, stale(currentJob) { advanceToNextJob() }
+        scheduleMetadataRefresh()
+    }
+
     private enum PendingVersion { case current, stale, unavailable }
 
     private func pendingVersion(of job: InstallJob) -> PendingVersion {
         do {
-            if let file = job.sourceVersion?.file, try InstallerFileSnapshot.readIfPresent(at: job.sourceURL) == file {
+            if let version = job.sourceVersion, try InstallerFileSnapshot.readIfPresent(at: job.sourceURL) == version.file {
+                if resumingBundleApprovals.contains(job.id)
+                    || watcher?.isVerifyingBundle(at: job.sourceURL, version: version) == true {
+                    return .unavailable
+                }
                 return .current
             }
         } catch {
@@ -1022,7 +1069,7 @@ final class InstallStore: ObservableObject {
         func stale(_ job: InstallJob) -> Bool {
             let version = pendingVersion(of: job)
             if resuming && version != .stale {
-                monitorPendingApproval(job, waitingForAccess: version == .unavailable)
+                monitorPendingApproval(job, resuming: version == .current, waitingForAccess: version == .unavailable)
             }
             return version == .stale
         }
@@ -1110,7 +1157,7 @@ final class InstallStore: ObservableObject {
             return "Install cancelled."
         case .attachFailed, .archiveReadFailed, .archiveExtractFailed:
             return "Could not read the installer."
-        case .noMountPoint:
+        case .noMountPoint, .unverifiedMount:
             return "Could not open the disk image."
         case .noAppFound:
             return "No app was found."
@@ -1135,7 +1182,8 @@ final class InstallStore: ObservableObject {
         switch installError {
         case .attachFailed, .archiveReadFailed, .archiveExtractFailed, .noMountPoint:
             return true
-        case .missingFile, .cancelled, .noAppFound, .installFolderNotWritable, .appRunning, .replaceFailed, .copyFailed:
+        case .missingFile, .cancelled, .unverifiedMount, .noAppFound, .installFolderNotWritable,
+             .appRunning, .replaceFailed, .copyFailed:
             return false
         }
     }
@@ -1387,6 +1435,7 @@ final class InstallStore: ObservableObject {
             return
         }
 
+        resumeBundleApprovals(using: inventory)
         if !needsFolderScan {
             let urls = Set(inventory.items.map(\.url))
             discardMissingZipInspections(keeping: urls)
