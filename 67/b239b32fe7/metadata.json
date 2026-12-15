@@ -1,0 +1,41 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "67b239b32fe7",
+  "strategy": "manual-commit",
+  "branch": "feat/bound-install-retries",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/InstallRetryTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/67/b239b32fe7/0/metadata.json",
+      "transcript": "/67/b239b32fe7/0/full.jsonl",
+      "compact_transcript": "/67/b239b32fe7/0/transcript.jsonl",
+      "content_hash": "/67/b239b32fe7/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 7594,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2460807,
+    "output_tokens": 2785,
+    "api_call_count": 12
+  },
+  "redaction": {
+    "replacements": 2002,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 2002,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
