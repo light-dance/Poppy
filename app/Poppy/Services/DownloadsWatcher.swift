@@ -222,8 +222,9 @@ final class DownloadsWatcher {
         return true
     }
 
-    /// A manual restart establishes its boundary before returning. Automatic launch
-    /// and recovery use the same snapshot on the worker before registering events.
+    /// Manual restarts take this snapshot before returning. Automatic launch and
+    /// retries before the first connection take it on a worker. Later reconnects
+    /// reuse the retained baseline so files added during an outage are detected.
     private nonisolated static func initialInstallerIdentities(
         in downloadsURL: URL, read: InitialEntryReader, matching watched: Int32? = nil
     ) -> [String: InitialIdentity]? {
