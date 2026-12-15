@@ -1,6 +1,7 @@
 import Foundation
 
 private nonisolated enum Scenario: CaseIterable, Sendable {
+    case cancelledCheck
     case fresh, existing, reused, unmounted, noVolume, staleDevice, malformed, failedAttach, noApp, cancelled, changed, busy
     case multiVolume, nested, uninstallerOnly
 }
@@ -37,6 +38,10 @@ private actor ImageTool {
         commands.append(command)
         switch command {
         case "info":
+            if scenario == .cancelledCheck {
+                withUnsafeCurrentTask { $0?.cancel() }
+                try Task.checkCancellation()
+            }
             var images = [["image-path": "unrelated.dmg", "system-entities": entities(at: fixture)] as [String: Any]]
             if scenario == .existing || scenario == .unmounted || commands.contains("attach") {
                 let mount = scenario == .existing ? fixture : point
@@ -165,7 +170,7 @@ struct DiskImageTests {
         } catch InstallServiceError.noMountPoint where [.unmounted, .noVolume, .staleDevice].contains(scenario) {
         } catch InstallServiceError.attachFailed where scenario == .failedAttach {
         } catch InstallServiceError.noAppFound where scenario == .noApp {
-        } catch InstallServiceError.cancelled where scenario == .cancelled {
+        } catch InstallServiceError.cancelled where [.cancelledCheck, .cancelled].contains(scenario) {
         } catch InstallServiceError.missingFile where scenario == .changed {
         }
 
@@ -173,6 +178,11 @@ struct DiskImageTests {
         let detachCount = commands.filter { $0 == "detach" }.count
         let expected: Int
         switch scenario {
+        case .cancelledCheck:
+            guard commands == ["info"], files.fileExists(atPath: image.path) else {
+                throw Failure(description: "Continued after cancelled mount check")
+            }
+            return
         case .existing, .unmounted, .reused, .staleDevice: expected = 0
         case .busy: expected = 2
         default: expected = 1
