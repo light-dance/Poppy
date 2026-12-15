@@ -37,7 +37,7 @@ final class InstallStore: ObservableObject {
     private var metadataRefreshTask: Task<Void, Never>?
     private(set) var folderScan: Task<Void, Never>?
     private(set) var applicationScan: Task<Void, Never>?
-    private var applicationIdentities = [String: InstallerFileSnapshot.Identity]()
+    private var applicationIdentities = [InstallerInventory.Destination: InstallerFileSnapshot.Identity]()
     private var needsFolderScan = false
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
@@ -376,19 +376,26 @@ final class InstallStore: ObservableObject {
 
     func openApp(_ item: InstallableItem) {
         guard case .installed(let appURL, _) = item.status else { return }
-        openApp(at: appURL)
+        openApp(at: appURL, expectedBundleIdentifier: item.installedBundleIdentifier)
+    }
+
+    private static func launchApplication(_ url: URL) async throws {
+        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
     @discardableResult
     func openApp(
-        at url: URL,
-        launch: @escaping @MainActor (URL) async throws -> Void = { url in
-            _ = try await NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-        }
+        at url: URL, expectedBundleIdentifier: String? = nil,
+        launch: @escaping @MainActor (URL) async throws -> Void = InstallStore.launchApplication
     ) -> Task<Void, Never> {
-        let expected = applicationIdentities[url.path]
+        let identifier = expectedBundleIdentifier ?? records.first {
+            $0.result == .success && $0.appURLString == url.path
+        }?.bundleIdentifier
+        let expected = applicationIdentities[.init(path: url.path, bundleIdentifier: identifier)]
         return Task { [weak self] in
-            let app = await InstallerInventory.openableApplication(at: url, matching: expected)
+            let app = await InstallerInventory.openableApplication(
+                at: url, matching: expected, expectedBundleIdentifier: identifier
+            )
             guard let self, !self.isTerminating, !Task.isCancelled else { return }
             do {
                 if let app {
@@ -478,14 +485,14 @@ final class InstallStore: ObservableObject {
                     deleteAfterInstall: deleteAfterInstall
                 )
                 // A successful update replaces the destination directory we last inspected.
-                applicationIdentities[result.appURL.path] = nil
+                applicationIdentities[.init(path: result.appURL.path, bundleIdentifier: result.bundleIdentifier)] = nil
                 let appName = result.appURL.deletingPathExtension().lastPathComponent
                 addDiagnosticLog("Installed \(appName)")
                 for warning in result.warnings {
                     addDiagnosticLog("Install warning for \(appName): \(warning)")
                 }
                 updateJob(
-                    jobID, appName: appName,
+                    jobID, appName: appName, bundleIdentifier: result.bundleIdentifier,
                     state: .installed(appURL: result.appURL, cleanup: result.sourceCleanup)
                 )
                 finishProgress(for: job, result: result)
@@ -493,6 +500,7 @@ final class InstallStore: ObservableObject {
                     appName: appName,
                     sourceName: job.sourceURL.lastPathComponent,
                     sourceKey: result.sourceKey,
+                    bundleIdentifier: result.bundleIdentifier,
                     appURL: result.appURL,
                     result: .success,
                     detail: (["Installed into \(installDirectory.path)"] + result.warnings).joined(separator: " ")
@@ -624,10 +632,14 @@ final class InstallStore: ObservableObject {
         advanceToNextJob()
     }
 
-    func openInstalledApp() {
-        guard case .installed(let appURL, _) = currentJob?.state else { return }
-        openApp(at: appURL)
+    @discardableResult
+    func openInstalledApp(
+        launch: @escaping @MainActor (URL) async throws -> Void = InstallStore.launchApplication
+    ) -> Task<Void, Never>? {
+        guard let job = currentJob, case .installed(let appURL, _) = job.state else { return nil }
+        let task = openApp(at: appURL, expectedBundleIdentifier: job.installedBundleIdentifier, launch: launch)
         advanceToNextJob()
+        return task
     }
 
     func didDetectInstaller(_ sourceURL: URL, inspected: InstallerFileSnapshot? = nil) {
@@ -800,6 +812,7 @@ final class InstallStore: ObservableObject {
            current.identity == item.snapshot.identity, result.sourceKey == current.historyKey(for: item.kind) {
             item.snapshot = current
             item.status = .installed(appURL: result.appURL, installedAt: Date())
+            item.installedBundleIdentifier = result.bundleIdentifier
         } else {
             item.status = .ready
         }
@@ -856,21 +869,25 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func updateJob(_ jobID: UUID, appName: String, state: InstallJob.State) {
+    private func updateJob(
+        _ jobID: UUID, appName: String, bundleIdentifier: String? = nil, state: InstallJob.State
+    ) {
         guard var job = currentJob, job.id == jobID else { return }
         job.appName = appName
+        job.installedBundleIdentifier = bundleIdentifier
         job.state = state
         currentJob = job
     }
 
     private func addRecord(
-        appName: String, sourceName: String, sourceKey: String? = nil, appURL: URL? = nil,
-        result: InstallRecord.Result, detail: String
+        appName: String, sourceName: String, sourceKey: String? = nil, bundleIdentifier: String? = nil,
+        appURL: URL? = nil, result: InstallRecord.Result, detail: String
     ) {
         let record = InstallRecord(
             appName: appName,
             sourceName: sourceName,
             sourceKey: sourceKey,
+            bundleIdentifier: bundleIdentifier,
             appURL: appURL,
             date: Date(),
             result: result,
@@ -944,15 +961,20 @@ final class InstallStore: ObservableObject {
     private var successfulInstallations: [InstallerInventory.Installation] {
         records.compactMap { record in
             guard record.result == .success, let path = record.appURLString else { return nil }
-            return .init(id: record.id, name: record.sourceName, key: record.sourceKey, date: record.date, path: path)
+            return .init(
+                id: record.id, name: record.sourceName, key: record.sourceKey,
+                bundleIdentifier: record.bundleIdentifier, date: record.date, path: path
+            )
         }
     }
 
-    private var installedApplicationURLs: [URL] {
-        installableItems.compactMap { item in
-            guard case .installed(let url, _) = item.status else { return nil }
-            return url
-        }
+    private func installedDestination(for item: InstallableItem) -> InstallerInventory.Destination? {
+        guard case .installed(let url, _) = item.status else { return nil }
+        return .init(path: url.path, bundleIdentifier: item.installedBundleIdentifier)
+    }
+
+    private var installedDestinations: [InstallerInventory.Destination] {
+        installableItems.compactMap { installedDestination(for: $0) }
     }
 
     /// Applications can change independently of Downloads, including while
@@ -961,7 +983,7 @@ final class InstallStore: ObservableObject {
         guard !isTerminating else { return }
         applicationScan?.cancel()
         let history = successfulInstallations
-        let watched = installedApplicationURLs
+        let watched = installedDestinations
         if history.isEmpty && watched.isEmpty {
             applicationScan = nil
             applicationIdentities.removeAll()
@@ -979,11 +1001,11 @@ final class InstallStore: ObservableObject {
             }
             if self.installedRecordItems != rows { self.installedRecordItems = rows }
 
-            let missing = Set(watched.filter { applications.identities[$0.path] == nil })
+            let missing = Set(watched.filter { applications.identities[$0] == nil })
             guard !missing.isEmpty else { return }
             var items = self.installableItems
             for index in items.indices {
-                if case .installed(let url, _) = items[index].status, missing.contains(url) {
+                if let app = self.installedDestination(for: items[index]), missing.contains(app) {
                     items[index].status = .ready
                 }
             }
@@ -1030,9 +1052,9 @@ final class InstallStore: ObservableObject {
     private func apply(_ inventory: InstallerInventory?) {
         // Repeated folder changes must not starve an in-flight validation
         // pass when the visible cleanup destinations haven't changed.
-        let previous = installedApplicationURLs
+        let previous = installedDestinations
         defer {
-            if applicationScan == nil || previous != installedApplicationURLs {
+            if applicationScan == nil || previous != installedDestinations {
                 refreshInstalledApplications()
             }
         }

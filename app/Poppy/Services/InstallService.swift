@@ -49,13 +49,16 @@ nonisolated struct InstallResult: Sendable {
     fileprivate struct InstalledCopy: Equatable, Sendable {
         let identity: InstallerFileSnapshot.Identity
         let executable: InstallerFileSnapshot
+        let bundleIdentifier: String?
 
         init?(at url: URL) {
             guard let app = InstallerFileSnapshot.read(at: url), app.isDirectory,
-                  let binary = AppBundleMetadata.executableURL(in: url),
-                  let executable = InstallerFileSnapshot.read(at: binary), executable.isRegularFile else { return nil }
+                  let metadata = AppBundleMetadata.validatedApplication(in: url),
+                  let executable = InstallerFileSnapshot.read(at: metadata.executable),
+                  executable.isRegularFile else { return nil }
             identity = app.identity
             self.executable = executable
+            bundleIdentifier = metadata.bundleIdentifier
         }
     }
 
@@ -86,6 +89,7 @@ nonisolated struct InstallResult: Sendable {
     var warnings: [String]
     var sourceCleanup: SourceCleanup = .kept
     var sourceKey: String?
+    var bundleIdentifier: String? { installedCopy?.bundleIdentifier }
     fileprivate var installedCopy: InstalledCopy?
     fileprivate var installedContents: AppBundleFingerprint?
     fileprivate var previousVersion: PreviousVersion?
@@ -220,7 +224,12 @@ nonisolated final class InstallService: Sendable {
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
-                return InstallResult(appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind))
+                guard let copy = InstallResult.InstalledCopy(at: sourceURL), copy.identity == source.snapshot.identity else {
+                    throw InstallServiceError.missingFile(sourceURL)
+                }
+                return InstallResult(
+                    appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind), installedCopy: copy
+                )
             }
 
             // Check the nearest existing parent before ensureWritable creates anything
@@ -476,8 +485,8 @@ nonisolated final class InstallService: Sendable {
         guard let incoming = AppBundleMetadata.applicationInfo(in: stagedApp) else {
             throw InstallServiceError.noAppFound
         }
-        if let oldID = bundleIdentifier(in: existing),
-           let newID = bundleIdentifier(in: incoming),
+        if let oldID = AppBundleMetadata.bundleIdentifier(in: existing),
+           let newID = AppBundleMetadata.bundleIdentifier(in: incoming),
            oldID.caseInsensitiveCompare(newID) != .orderedSame {
             throw InstallServiceError.replaceFailed(
                 appName: appName,
@@ -599,12 +608,6 @@ nonisolated final class InstallService: Sendable {
 
     private func isApplicationBundle(_ url: URL) -> Bool {
         AppBundleMetadata.executableURL(in: url) != nil
-    }
-
-    private func bundleIdentifier(in info: [String: Any]) -> String? {
-        guard let value = info["CFBundleIdentifier"] as? String else { return nil }
-        let identifier = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return identifier.isEmpty ? nil : identifier
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {

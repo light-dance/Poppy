@@ -54,9 +54,15 @@ nonisolated struct InstallableItem: Identifiable, Equatable, Sendable {
     var snapshot: InstallerFileSnapshot
     let bundleFingerprint: AppBundleFingerprint?
     let kind: InstallableKind
-    var status: Status
+    var status: Status {
+        didSet {
+            if case .installed = status { return }
+            installedBundleIdentifier = nil
+        }
+    }
     let metadataDate: Date?
     let sizeBytes: Int64?
+    var installedBundleIdentifier: String? = nil
 
     var displayName: String {
         url.deletingPathExtension().lastPathComponent

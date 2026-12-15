@@ -20,6 +20,7 @@ struct InstallJob: Identifiable, Equatable {
     let sourceIdentity: InstallerFileSnapshot.Identity?
     let kind: InstallableKind
     var appName: String?
+    var installedBundleIdentifier: String?
     var state: State
     var approvalBehavior: ApprovalBehavior
     var startedAt: Date?

@@ -6,62 +6,118 @@ nonisolated struct InstallerInventory: Sendable {
         let id: UUID
         let name: String
         let key: String?
+        let bundleIdentifier: String?
         let date: Date
         let path: String
     }
 
+    struct Destination: Hashable, Sendable {
+        let path: String
+        let bundleIdentifier: String?
+    }
+
     struct Applications: Sendable {
-        var identities = [String: InstallerFileSnapshot.Identity]()
+        var identities = [Destination: InstallerFileSnapshot.Identity]()
         var recordIDs = Set<UUID>()
+    }
+
+    private struct Application {
+        let identity: InstallerFileSnapshot.Identity
+        let bundleIdentifier: String?
+
+        func matches(_ expected: String?) -> Bool {
+            guard let expected else { return true }
+            return bundleIdentifier?.caseInsensitiveCompare(expected) == .orderedSame
+        }
     }
 
     /// The final path component must itself be a bundle directory, even if
     /// its parent is an alias of another install folder.
-    static func validApplication(at url: URL) -> InstallerFileSnapshot.Identity? {
+    private static func application(at url: URL) -> Application? {
         guard url.isFileURL, url.baseURL == nil, (url.host ?? "").isEmpty, url.path.hasPrefix("/"),
               url.pathExtension.lowercased() == "app",
               let bundle = InstallerFileSnapshot.read(at: url), bundle.isDirectory,
-              AppBundleMetadata.executableURL(in: url) != nil,
+              let metadata = AppBundleMetadata.validatedApplication(in: url),
               InstallerFileSnapshot.read(at: url)?.identity == bundle.identity else { return nil }
-        return bundle.identity
+        return Application(identity: bundle.identity, bundleIdentifier: metadata.bundleIdentifier)
+    }
+
+    static func validApplication(
+        at url: URL, expectedBundleIdentifier: String? = nil
+    ) -> InstallerFileSnapshot.Identity? {
+        guard let app = application(at: url), app.matches(expectedBundleIdentifier) else { return nil }
+        return app.identity
     }
 
     @concurrent
     static func openableApplication(
-        at url: URL, matching expected: InstallerFileSnapshot.Identity?
+        at url: URL, matching expected: InstallerFileSnapshot.Identity?, expectedBundleIdentifier: String?
     ) async -> URL? {
-        guard !Task.isCancelled, let identity = validApplication(at: url),
-              expected == nil || identity == expected else { return nil }
+        // Updating an app can replace its entire directory. A verified bundle
+        // identifier survives that update. Untagged destinations still use the inode.
+        guard !Task.isCancelled,
+              let identity = validApplication(at: url, expectedBundleIdentifier: expectedBundleIdentifier),
+              expectedBundleIdentifier != nil || expected == nil || identity == expected else { return nil }
         let resolved = url.resolvingSymlinksInPath()
         guard InstallerFileSnapshot.read(at: resolved)?.identity == identity else { return nil }
         return resolved
+    }
+
+    /// An older untagged record must not bypass a newer known identity,
+    /// including when the installation folder was accessed through an alias.
+    private struct Destinations {
+        let latest: [String: Installation]
+        let taggedByName: [String: [Installation]]
+
+        init(_ history: [Installation]) {
+            latest = Dictionary(history.map { ($0.path, $0) }, uniquingKeysWith: { $0.date >= $1.date ? $0 : $1 })
+            let tagged = latest.values.filter { $0.bundleIdentifier != nil && $0.path.hasPrefix("/") }
+            taggedByName = Dictionary(grouping: tagged) { ($0.path as NSString).lastPathComponent.lowercased() }
+        }
+
+        func identifier(at path: String, for app: Application) -> String? {
+            let record = latest[path]
+            if let identifier = record?.bundleIdentifier { return identifier }
+            let name = (path as NSString).lastPathComponent.lowercased()
+            return taggedByName[name]?.filter { candidate in
+                guard candidate.date > (record?.date ?? .distantPast) else { return false }
+                let url = URL(fileURLWithPath: candidate.path, isDirectory: true)
+                return InstallerFileSnapshot.read(at: url)?.identity == app.identity
+            }.max(by: { $0.date < $1.date })?.bundleIdentifier
+        }
     }
 
     /// Keep all visible cleanup actions. History contributes at most one more
     /// row per actual app, regardless of installer name or install-folder alias.
     @concurrent
     static func applications(
-        installations: [Installation], watched: [URL]
+        installations: [Installation], watched: [Destination]
     ) async -> Applications {
+        let destinations = Destinations(installations)
         var result = Applications()
         var checked = Set<String>()
+        var apps = [String: Application]()
         var represented = Set<InstallerFileSnapshot.Identity>()
-        func identity(at path: String) -> InstallerFileSnapshot.Identity? {
+        func identity(at destination: Destination) -> InstallerFileSnapshot.Identity? {
+            let path = destination.path
             guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
-            let url = URL(fileURLWithPath: path, isDirectory: true)
-            if checked.insert(url.path).inserted {
-                result.identities[url.path] = validApplication(at: url)
+            if checked.insert(path).inserted {
+                apps[path] = application(at: URL(fileURLWithPath: path, isDirectory: true))
             }
-            return result.identities[url.path]
+            guard let app = apps[path],
+                  app.matches(destination.bundleIdentifier ?? destinations.identifier(at: path, for: app)) else { return nil }
+            result.identities[destination] = app.identity
+            return app.identity
         }
 
-        for url in watched {
+        for destination in watched {
             guard !Task.isCancelled else { return result }
-            if let id = identity(at: url.path) { represented.insert(id) }
+            if let id = identity(at: destination) { represented.insert(id) }
         }
         for record in installations.sorted(by: { $0.date > $1.date }) {
             guard !Task.isCancelled else { return result }
-            if let id = identity(at: record.path), represented.insert(id).inserted {
+            let destination = Destination(path: record.path, bundleIdentifier: record.bundleIdentifier)
+            if let id = identity(at: destination), represented.insert(id).inserted {
                 result.recordIDs.insert(record.id)
             }
         }
@@ -89,6 +145,7 @@ nonisolated struct InstallerInventory: Sendable {
 
         let includeApps = !sameDirectory(folder, destination)
         let history = Dictionary(grouping: installations, by: \.name)
+        let destinations = Destinations(installations)
         var items = [InstallableItem]()
         var paths = Set<String>()
         for url in urls {
@@ -109,13 +166,14 @@ nonisolated struct InstallerInventory: Sendable {
             }
             let date = (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate
                 ?? snapshot.identity.creationDate
-            let status = installedStatus(
+            let (status, identifier) = installedStatus(
                 for: url, snapshot: snapshot, kind: kind, installerDate: date,
-                history: history[url.lastPathComponent] ?? [], destination: destination
+                history: history[url.lastPathComponent] ?? [], destinations: destinations, destination: destination
             )
             items.append(InstallableItem(
                 url: url, snapshot: snapshot, bundleFingerprint: bundle, kind: kind,
-                status: status, metadataDate: date, sizeBytes: bundle?.sizeBytes ?? snapshot.size
+                status: status, metadataDate: date, sizeBytes: bundle?.sizeBytes ?? snapshot.size,
+                installedBundleIdentifier: identifier
             ))
         }
         items.sort {
@@ -127,19 +185,21 @@ nonisolated struct InstallerInventory: Sendable {
 
     private static func installedStatus(
         for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind,
-        installerDate: Date, history: [Installation], destination: URL
-    ) -> InstallableItem.Status {
+        installerDate: Date, history: [Installation], destinations: Destinations, destination: URL
+    ) -> (InstallableItem.Status, String?) {
         if !history.isEmpty {
             // Older rows have no key. Preserve them in history without marking
             // a new download with the same name as safe for cleanup.
             let key = snapshot.historyKey(for: kind)
             for record in history where record.key == key && record.path.hasPrefix("/") {
                 let app = URL(fileURLWithPath: record.path, isDirectory: true)
-                if validApplication(at: app) != nil {
-                    return .installed(appURL: app, installedAt: record.date)
+                guard let current = application(at: app) else { continue }
+                let expected = record.bundleIdentifier ?? destinations.identifier(at: record.path, for: current)
+                if current.matches(expected) {
+                    return (.installed(appURL: app, installedAt: record.date), current.bundleIdentifier)
                 }
             }
-            return .ready
+            return (.ready, nil)
         }
         var names = [sourceURL.deletingPathExtension().lastPathComponent]
         if kind != .appBundle, let range = names[0].range(of: #"[-_ ]\d"#, options: .regularExpression) {
@@ -150,9 +210,10 @@ nonisolated struct InstallerInventory: Sendable {
             let app = destination.appendingPathComponent(name + ".app", isDirectory: true)
             guard let added = (try? app.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate,
                   added > max(installerDate, snapshot.modificationDate),
-                  validApplication(at: app) != nil else { continue }
-            return .installed(appURL: app, installedAt: added)
+                  let current = application(at: app),
+                  current.matches(destinations.identifier(at: app.path, for: current)) else { continue }
+            return (.installed(appURL: app, installedAt: added), current.bundleIdentifier)
         }
-        return .ready
+        return (.ready, nil)
     }
 }
