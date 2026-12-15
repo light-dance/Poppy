@@ -110,8 +110,11 @@ struct DownloadsWatcherTests {
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         let existing = folder.appendingPathComponent("Déjà vu.DMG")
         let replacement = folder.appendingPathComponent("Replaced.dmg")
+        let reused = folder.appendingPathComponent("Reused.dmg")
         try Data([1]).write(to: existing)
         try Data([2]).write(to: replacement)
+        try Data([3]).write(to: reused)
+        let originalIdentity = InstallerFileSnapshot.read(at: reused)!.identity
 
         let document = root.appendingPathComponent("Document.txt")
         let archive = root.appendingPathComponent("Document.zip")
@@ -133,13 +136,18 @@ struct DownloadsWatcherTests {
         // Do not yield after start: these files precede the first dispatch source callback.
         try Data([3]).write(to: replacement, options: .atomic)
         try Data([4]).write(to: folder.appendingPathComponent("Immediate.dmg"))
+        // Simulate a reused inode deterministically by changing only the birth time.
+        try files.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: reused.path)
+        let newIdentity = InstallerFileSnapshot.read(at: reused)!.identity
+        precondition(newIdentity.inode == originalIdentity.inode && newIdentity != originalIdentity)
         for index in 0..<12 {
             try files.copyItem(at: archive, to: folder.appendingPathComponent("Document-\(index).zip"))
         }
         try await eventually("Missed files added immediately at startup or detected a preexisting item") {
-            detected.sorted() == ["Immediate.dmg", "Replaced.dmg"] && ignored == 12
+            detected.sorted() == ["Immediate.dmg", "Replaced.dmg", "Reused.dmg"] && ignored == 12
         }
-        precondition(changes > 0 && changes < 12, "Every non-app archive requested a separate list refresh")
+        // Allow a registration scan plus one coalesced event batch. Each ignored ZIP must stay quiet.
+        precondition((1...2).contains(changes), "The startup batch caused excessive list refreshes")
     }
 
     private static func checkReadiness(in root: URL) async throws {
