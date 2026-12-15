@@ -22,7 +22,9 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
+        checkStalledSchedule()
         try await checkStartupAndBatch(in: root)
+        try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
 
@@ -85,6 +87,24 @@ struct DownloadsWatcherTests {
         try await Task.sleep(for: .milliseconds(1_200))
         precondition(log.count == stoppedCount, "A stopped watcher retried a stale ZIP")
         precondition(detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"])
+    }
+
+    private static func checkStalledSchedule() {
+        var files = DownloadsWatcher.StalledSchedule()
+        var mixed = DownloadsWatcher.StalledSchedule()
+        // Pending apps should not force expensive checks on unrelated, idle archives.
+        for _ in 0..<8 {
+            var elapsed = 0
+            while true {
+                precondition((1...2).contains(mixed.delay), "A delayed executable inherited the file backoff")
+                elapsed += mixed.delay
+                let checksFiles = mixed.checksAllFiles
+                mixed.advance(needsScan: false, pendingApps: true)
+                if checksFiles { break }
+            }
+            precondition(elapsed == files.delay, "A pending app changed the archive retry interval")
+            files.advance(needsScan: false, pendingApps: false)
+        }
     }
 
     private static func checkFileSnapshots(in root: URL) throws {
@@ -166,6 +186,44 @@ struct DownloadsWatcherTests {
         precondition((1...2).contains(changes), "The startup batch caused excessive list refreshes")
     }
 
+    private static func checkLinkedExecutable(in root: URL) async throws {
+        let files = FileManager.default
+        let app = root.appendingPathComponent("Linked.app", isDirectory: true)
+        let binaries = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Link", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let link = binaries.appendingPathComponent("Link")
+        let target = binaries.appendingPathComponent("Actual")
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: target.lastPathComponent)
+        let dangling = await DownloadsWatcher.PendingComponent.observe(in: app)
+        try Data().write(to: target)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        precondition(dangling.contains { $0.changed(in: app) })
+
+        let pending = await DownloadsWatcher.PendingComponent.observe(in: app)
+        let originalLink = InstallerFileSnapshot.read(at: link)
+        precondition(!pending.contains { $0.changed(in: app) } && AppBundleMetadata.executableURL(in: app) == nil)
+        let writer = try FileHandle(forWritingTo: target)
+        try writer.write(contentsOf: Data([1]))
+        try writer.close()
+        precondition(InstallerFileSnapshot.read(at: link) == originalLink)
+        precondition(pending.contains { $0.changed(in: app) }, "A write through an executable link was missed")
+        precondition(AppBundleMetadata.executableURL(in: app) == target.resolvingSymlinksInPath())
+
+        // An external target must neither resume the download nor make the bundle installable.
+        let external = root.appendingPathComponent("External")
+        let complete = await DownloadsWatcher.PendingComponent.observe(in: app)
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: external)
+        precondition(complete.contains { $0.changed(in: app) })
+        let outside = await DownloadsWatcher.PendingComponent.observe(in: app)
+        try files.copyItem(at: target, to: external)
+        try Data([2, 3]).write(to: external)
+        precondition(!outside.contains { $0.changed(in: app) } && AppBundleMetadata.executableURL(in: app) == nil)
+    }
+
     private static func checkReadiness(in root: URL) async throws {
         let files = FileManager.default
         let folder = root.appendingPathComponent("Readiness", isDirectory: true)
@@ -185,7 +243,17 @@ struct DownloadsWatcherTests {
         let app = folder.appendingPathComponent("Growing.app", isDirectory: true)
         try Data().write(to: disk)
         try Data([1]).write(to: archive)
-        try files.createDirectory(at: app, withIntermediateDirectories: false)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
+        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = binaries.appendingPathComponent("Fixture")
+        try Data().write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let originalApp = InstallerFileSnapshot.read(at: app)
+        let originalBinaries = InstallerFileSnapshot.read(at: binaries)
         try await eventually("No failed read of incomplete ZIP") { failedReads > 0 }
         precondition(detected.isEmpty, "Empty, incomplete or unreadable files should not trigger prompts")
 
@@ -206,15 +274,13 @@ struct DownloadsWatcherTests {
             detected == ["Growing.dmg", "Growing.dmg"]
         }
 
-        let contents = app.appendingPathComponent("Contents", isDirectory: true)
-        let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
-        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
-        let info = ["CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
-        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-            .write(to: contents.appendingPathComponent("Info.plist"))
-        let executable = binaries.appendingPathComponent("Fixture")
-        try Data([1]).write(to: executable)
-        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        // The executable can stay empty until long after the parent directories are copied.
+        // Resuming it in place triggers no directory event and must still produce one prompt.
+        let executableWriter = try FileHandle(forWritingTo: executable)
+        try executableWriter.write(contentsOf: Data([1]))
+        try executableWriter.close()
+        precondition(InstallerFileSnapshot.read(at: app) == originalApp)
+        precondition(InstallerFileSnapshot.read(at: binaries) == originalBinaries)
         let fixture = root.appendingPathComponent("Fixture.zip")
         let result = try await Shell.run(
             "/usr/bin/ditto",

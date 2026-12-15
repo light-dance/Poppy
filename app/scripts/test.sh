@@ -16,6 +16,7 @@ for suite in "$@"; do
         -parse-as-library -swift-version 6 -default-isolation MainActor \
         Poppy/Support/LoginItemController.swift \
         Poppy/Models/*.swift Poppy/Services/*.swift Poppy/Stores/*.swift \
+        Poppy/Support/InstallTerminationController.swift \
         Poppy/Support/AppLifecycleController.swift \
         "$suite" -o "$build/tests"
     "$build/tests"

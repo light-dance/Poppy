@@ -18,6 +18,7 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
 
     var isDirectory: Bool { type == S_IFDIR }
     var isRegularFile: Bool { type == S_IFREG }
+    var isSymbolicLink: Bool { type == S_IFLNK }
 
     // Persist the file's identity and version, never a process-randomized hash.
     // Favor showing a tagged download as Ready over offering to
