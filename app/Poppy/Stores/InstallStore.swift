@@ -118,6 +118,9 @@ final class InstallStore: ObservableObject {
 
     func start() {
         guard !isTerminating, watcher == nil else { return }
+        // Files changed while paused belong to the new baseline. Discard stale
+        // decisions before a watcher can request another prompt for them.
+        removeJobsForMissingInstallers()
         scanWatchedFolder()
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
@@ -133,7 +136,15 @@ final class InstallStore: ObservableObject {
             }
         )
         watcher?.start()
+        // A pending download otherwise looks like an ordinary startup file.
+        if let currentJob { monitorPendingApproval(currentJob) }
+        for job in queuedJobs { monitorPendingApproval(job) }
         isWatching = true
+    }
+
+    private func monitorPendingApproval(_ job: InstallJob) {
+        guard job.monitorsSourceChanges, job.state == .awaitingApproval, let version = job.sourceVersion else { return }
+        watcher?.monitorPendingApproval(at: job.sourceURL, file: version.file)
     }
 
     func reconcileWatcherAfterWake() {
@@ -832,10 +843,11 @@ final class InstallStore: ObservableObject {
             sourceVersion: version,
             appName: nil,
             state: .awaitingApproval,
-            approvalBehavior: approvalBehavior
+            approvalBehavior: approvalBehavior,
+            monitorsSourceChanges: monitorChanges
         )
         if monitorChanges {
-            watcher?.monitorPendingApproval(at: sourceURL, file: snapshot)
+            monitorPendingApproval(job)
         } else {
             watcher?.stopMonitoringApproval(at: sourceURL)
         }
