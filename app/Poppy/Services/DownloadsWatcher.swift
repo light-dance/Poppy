@@ -239,13 +239,32 @@ final class DownloadsWatcher {
         private(set) var delay = 2
         private var fileInterval = 2
         private var remaining = 2
-        var checksAllFiles: Bool { delay >= remaining }
+        private enum Phase { case sleeping, checking, joinedDuringCheck }
+        private var phase = Phase.sleeping
+
+        /// Replace a long sleep. A short one can serve new arrivals, even on an app-only tick.
+        /// If the background check has already taken its snapshot, keep its results and retry soon.
+        mutating func shouldRestartForArrival() -> Bool {
+            guard phase == .sleeping else {
+                phase = .joinedDuringCheck
+                return false
+            }
+            let restart = delay > 2
+            self = Self()
+            return restart
+        }
+
+        mutating func beginCheck() -> Bool {
+            phase = .checking
+            return delay >= remaining
+        }
 
         mutating func advance(needsScan: Bool, pendingApps: Bool) {
-            if needsScan {
+            if needsScan || phase == .joinedDuringCheck {
                 self = Self()
                 return
             }
+            phase = .sleeping
             remaining -= delay
             if remaining <= 0 {
                 fileInterval = min(fileInterval * 2, 15)
@@ -265,16 +284,15 @@ final class DownloadsWatcher {
         _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?
     ) {
         stalledDownloads[url] = StalledDownload(file: file, components: components, archiveFooter: archiveFooter)
-        // A new arrival must not inherit a long backoff from unrelated stalled downloads.
-        // Once a fast check is pending, more arrivals share it instead of postponing it.
-        guard stalledCheck == nil || stalledSchedule.delay > 2 else { return }
+        guard stalledCheck == nil || stalledSchedule.shouldRestartForArrival() else { return }
         stalledCheck?.cancel()
         stalledSchedule = StalledSchedule()
         stalledCheck = Task { [weak self] in
-            while !Task.isCancelled, let schedule = self?.stalledSchedule {
-                try? await Task.sleep(for: .seconds(schedule.delay), tolerance: .milliseconds(250))
-                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
-                let updates = await Self.stalledFileUpdates(files, checkAll: schedule.checksAllFiles)
+            while !Task.isCancelled, let delay = self?.stalledSchedule.delay {
+                try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(250))
+                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty,
+                      let checkAll = self?.stalledSchedule.beginCheck() else { return }
+                let updates = await Self.stalledFileUpdates(files, checkAll: checkAll)
                 guard !Task.isCancelled, let self else { return }
                 if updates.needsScan {
                     self.scheduleScan()
