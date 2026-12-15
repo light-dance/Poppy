@@ -125,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             // Command-Shift-period belongs to the folder picker while it is open.
             let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option, .function])
             guard let self, modifiers == [.command, .shift],
-                  event.keyCode == 47 || event.characters(byApplyingModifiers: []) == ".",
+                  event.characters(byApplyingModifiers: []) == ".",
                   NSApp.modalWindow == nil, !(event.window is NSSavePanel), !(NSApp.keyWindow is NSSavePanel)
             else { return event }
 
