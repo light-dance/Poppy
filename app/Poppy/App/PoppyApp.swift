@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     let lifecycle = AppLifecycleController()
     let store = InstallStore()
-    private let loginItemController = LoginItemController()
+    private let loginItemSettings = LoginItemSettings()
     private let panelController = FloatingInstallPanelController()
     private let termination = InstallTerminationController {
         NSApp.reply(toApplicationShouldTerminate: true)
@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
 
+    @Published private(set) var launchAtLogin = false
     @Published private(set) var canCheckForUpdates = false
     @Published private(set) var automaticallyChecksForUpdates = false
 
@@ -44,9 +45,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         // The main window may be restored late or recreated while watching is paused.
         let defaults = UserDefaults.standard
         let loginKey = LoginItemController.launchAtLoginKey
-        configureLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
+        updateLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
         panelController.bind(to: store)
         store.start()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The user can revoke or approve launch access in System Settings.
+        updateLaunchAtLogin()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -55,17 +61,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    @discardableResult
-    func configureLaunchAtLogin(_ isEnabled: Bool, showsAlert: Bool = false) -> Bool {
-        do {
-            try loginItemController.configureLaunchAtLogin(isEnabled)
-            return true
-        } catch {
-            NSLog("Failed to update launch at login: \(error.localizedDescription)")
-            if showsAlert {
-                showLaunchAtLoginError(error)
+    func updateLaunchAtLogin(_ requested: Bool? = nil, fromSettings: Bool = false) {
+        loginItemSettings.update(requested, fromSettings: fromSettings) { [weak self] enabled, error in
+            guard let self else { return }
+            if fromSettings || launchAtLogin != enabled {
+                launchAtLogin = enabled
             }
-            return false
+            if let error {
+                NSLog("Failed to update launch at login: \(error.localizedDescription)")
+                if fromSettings {
+                    showLaunchAtLoginError(error)
+                }
+            }
         }
     }
 
@@ -121,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         window.isReleasedWhenClosed = false
         window.center()
 
+        lifecycle.observeSecondaryWindow(window)
         let controller = NSWindowController(window: window)
         aboutWindowController = controller
         controller.showWindow(nil)
@@ -129,17 +137,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func installDebugMenuShortcutMonitor() {
         debugMenuShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 47 else {
-                return event
-            }
+            // Command-Shift-period belongs to the folder picker while it is open.
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option, .function])
+            guard let self, modifiers == [.command, .shift],
+                  event.characters(byApplyingModifiers: []) == ".",
+                  NSApp.modalWindow == nil, !(event.window is NSSavePanel), !(NSApp.keyWindow is NSSavePanel)
+            else { return event }
 
-            let requiredModifiers: NSEvent.ModifierFlags = [.command, .shift]
-            let activeModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard activeModifiers.isSuperset(of: requiredModifiers) else {
-                return event
+            if !event.isARepeat {
+                self.toggleDebugMenu()
             }
-
-            self?.toggleDebugMenu()
             return nil
         }
     }
@@ -175,7 +182,6 @@ private struct PoppyScenes: Scene {
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppLifecycleController.hideInDockKey) private var hideInDock = true
     @AppStorage(AppLifecycleController.hideInMenuBarKey) private var hideInMenuBar = false
-    @AppStorage(LoginItemController.launchAtLoginKey) private var launchAtLogin = true
     @AppStorage(DeleteAfterInstall.storageKey) private var deleteAfterInstall = true
     @AppStorage(AutoInstallDetectedApplications.storageKey) private var automaticallyInstallDetectedApplications = false
     @AppStorage(NotificationPosition.storageKey) private var notificationPositionValue = NotificationPosition.topRight.rawValue
@@ -223,13 +229,6 @@ private struct PoppyScenes: Scene {
                     appDelegate.checkForUpdates()
                 }
                 .disabled(!appDelegate.canCheckForUpdates)
-            }
-            CommandGroup(after: .appInfo) {
-                Button("Toggle Debug Menu") {
-                    showsDebugMenu.toggle()
-                }
-                .keyboardShortcut(".", modifiers: [.command, .shift])
-                .hidden()
             }
             CommandGroup(replacing: .newItem) {
                 Button(store.isWatching ? "Pause Watching" : "Start Watching") {
@@ -328,8 +327,11 @@ private struct PoppyScenes: Scene {
             )
         ) {
             Button {
-                appDelegate.lifecycle.showMainWindow { [openWindow] in
-                    openWindow(id: "main")
+                // Let the status menu finish tracking before activating a window.
+                DispatchQueue.main.async { [appDelegate, openWindow] in
+                    appDelegate.lifecycle.showMainWindow {
+                        openWindow(id: "main")
+                    }
                 }
             } label: {
                 Label("Open Poppy", systemImage: "sidebar.left")
@@ -378,8 +380,10 @@ private struct PoppyScenes: Scene {
             Divider()
 
             Button {
-                appDelegate.lifecycle.showSettings {
-                    openSettings()
+                DispatchQueue.main.async { [appDelegate, openSettings] in
+                    appDelegate.lifecycle.showSettings {
+                        openSettings()
+                    }
                 }
             } label: {
                 Label("Settings", systemImage: "gearshape")
@@ -416,14 +420,8 @@ private struct PoppyScenes: Scene {
                     }
                 ),
                 launchAtLogin: Binding(
-                    get: { launchAtLogin },
-                    set: { newValue in
-                        let previousValue = launchAtLogin
-                        launchAtLogin = newValue
-                        if !appDelegate.configureLaunchAtLogin(newValue, showsAlert: true) {
-                            launchAtLogin = previousValue
-                        }
-                    }
+                    get: { appDelegate.launchAtLogin },
+                    set: { appDelegate.updateLaunchAtLogin($0, fromSettings: true) }
                 ),
                 deleteAfterInstall: $deleteAfterInstall,
                 automaticallyInstallDetectedApplications: $automaticallyInstallDetectedApplications,
@@ -453,6 +451,12 @@ private struct PoppyScenes: Scene {
 
         Window("Poppy Logs", id: "logs") {
             DiagnosticLogView(store: store)
+                .background {
+                    WindowLifecycleReporter { window in
+                        appDelegate.lifecycle.observeSecondaryWindow(window)
+                    }
+                    .frame(width: 0, height: 0)
+                }
         }
         .defaultSize(width: 760, height: 480)
     }

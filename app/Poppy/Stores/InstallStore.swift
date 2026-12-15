@@ -99,8 +99,8 @@ final class InstallStore: ObservableObject {
         scanWatchedFolder()
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
-            onDetected: { [weak self] sourceURL in
-                self?.didDetectInstaller(sourceURL)
+            onDetected: { [weak self] sourceURL, snapshot in
+                self?.didDetectInstaller(sourceURL, inspected: snapshot)
             },
             onChanged: { [weak self] in
                 self?.removeJobsForMissingInstallers()
@@ -583,28 +583,36 @@ final class InstallStore: ObservableObject {
         advanceToNextJob()
     }
 
-    func didDetectInstaller(_ sourceURL: URL) {
+    func didDetectInstaller(_ sourceURL: URL, inspected: InstallerFileSnapshot? = nil) {
         guard watcher != nil else { return }
         // A quick manual install can finish and be dismissed before the watcher
         // confirms readiness. Consume only the event for that exact download.
-        if let selected = manualSelections.removeValue(forKey: sourceURL),
-           InstallerFileSnapshot.read(at: sourceURL)?.identity == selected { return }
-        handleDetectedInstallable(sourceURL, approvalBehavior: detectedInstallApprovalBehavior)
+        if let selected = manualSelections[sourceURL] {
+            let current = InstallerFileSnapshot.read(at: sourceURL)
+            guard inspected == nil || current == inspected else { return }
+            manualSelections.removeValue(forKey: sourceURL)
+            if current?.identity == selected { return }
+        }
+        handleDetectedInstallable(sourceURL, inspected: inspected, approvalBehavior: detectedInstallApprovalBehavior)
     }
 
-    private func handleDetectedInstallable(
+    func handleDetectedInstallable(
         _ sourceURL: URL,
+        inspected: InstallerFileSnapshot? = nil,
         approvalBehavior: InstallJob.ApprovalBehavior = .manual
     ) {
         guard !isHiddenInstallable(sourceURL),
               let kind = InstallableKind(url: sourceURL),
               kind != .appBundle || !watchesInstallFolder,
-              let snapshot = InstallerFileSnapshot.read(at: sourceURL), kind.accepts(snapshot) else { return }
-        if kind == .zipArchive {
+              let snapshot = InstallerFileSnapshot.read(at: sourceURL), kind.accepts(snapshot),
+              inspected == nil || inspected == snapshot else { return }
+        if kind == .zipArchive, let inspected {
             // The watcher has already inspected the current archive. Its successful
             // detection also supersedes a negative list result from an incomplete download.
             zipInspections.removeValue(forKey: sourceURL)?.task.cancel()
-            zipInstallableCache[sourceURL] = ZipInstallableCacheEntry(fingerprint: snapshot, containsApp: true)
+            zipInstallableCache[sourceURL] = ZipInstallableCacheEntry(fingerprint: inspected, containsApp: true)
+        } else if kind == .zipArchive {
+            guard let cached = zipInstallableCache[sourceURL], cached.fingerprint == snapshot, cached.containsApp else { return }
         }
         queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
         if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
