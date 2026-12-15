@@ -1,0 +1,58 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "e34d3b60e53d",
+  "strategy": "manual-commit",
+  "branch": "feat/resume-stalled-app-copies",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/App/PoppyApp.swift",
+    "app/Poppy/Models/InstallJob.swift",
+    "app/Poppy/Models/InstallableItem.swift",
+    "app/Poppy/Services/DiskImageService.swift",
+    "app/Poppy/Services/DownloadsWatcher.swift",
+    "app/Poppy/Services/InstallService.swift",
+    "app/Poppy/Services/Shell.swift",
+    "app/Poppy/Services/ZipArchiveInspector.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/Poppy/Support/AppLifecycleController.swift",
+    "app/Poppy/Support/FloatingInstallPanelController.swift",
+    "app/Poppy/Support/LoginItemController.swift",
+    "app/Poppy/Support/NotificationCountdown.swift",
+    "app/Poppy/Views/FloatingInstallPanelView.swift",
+    "app/Poppy/Views/MainWindowView.swift",
+    "app/Poppy/Views/SettingsView.swift",
+    "app/scripts/test.sh",
+    "app/tests/AppLifecycleControllerTests.swift",
+    "app/tests/DiskImageTests.swift",
+    "app/tests/DownloadsWatcherTests.swift",
+    "app/tests/InstallServiceTests.swift",
+    "app/tests/InstallStoreTests.swift",
+    "app/tests/LoginItemControllerTests.swift",
+    "app/tests/NotificationCountdownTests.swift",
+    "app/tests/ShellTests.swift",
+    "app/tests/ZipArchiveInspectorTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/e3/4d3b60e53d/0/metadata.json",
+      "transcript": "/e3/4d3b60e53d/0/full.jsonl",
+      "compact_transcript": "/e3/4d3b60e53d/0/transcript.jsonl",
+      "content_hash": "/e3/4d3b60e53d/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "redaction": {
+    "replacements": 752,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 752,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
