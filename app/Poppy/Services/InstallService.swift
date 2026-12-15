@@ -136,12 +136,11 @@ nonisolated final class InstallService: Sendable {
                 return
             }
             defer { close(owned) }
-            guard InstallerFileSnapshot.read(".", relativeTo: owned)?.identity == identity else {
-                warnings.append("Could not verify the temporary folder at \(url.path). Check this location for remaining files.")
-                return
-            }
-
             do {
+                guard try InstallerFileSnapshot.readIfPresent(".", relativeTo: owned)?.identity == identity else {
+                    warnings.append("Could not verify the temporary folder at \(url.path). Check this location for remaining files.")
+                    return
+                }
                 try clear(owned)
                 // Recheck before removing the empty root. rmdir cannot remove
                 // a replacement file, symlink or nonempty folder.
@@ -170,7 +169,7 @@ nonisolated final class InstallService: Sendable {
     /// pathname midway through traversal. Resolve every entry from its open
     /// parent instead. Never follow links or descend into another mount.
     static func removeTemporaryContents(_ directory: Int32, beforeUnlink: (() throws -> Void)? = nil) throws {
-        guard directory >= 0, let root = InstallerFileSnapshot.read(".", relativeTo: directory) else {
+        guard directory >= 0, let root = try InstallerFileSnapshot.readIfPresent(".", relativeTo: directory) else {
             throw POSIXError(.EBADF)
         }
 
@@ -184,7 +183,7 @@ nonisolated final class InstallService: Sendable {
             }
             defer { closedir(entries) }
             let folder = dirfd(entries)
-            guard InstallerFileSnapshot.read(".", relativeTo: folder)?.identity == expected else {
+            guard try InstallerFileSnapshot.readIfPresent(".", relativeTo: folder)?.identity == expected else {
                 throw POSIXError(.ESTALE)
             }
             while true {
@@ -198,13 +197,15 @@ nonisolated final class InstallService: Sendable {
                 }
                 guard let child else { throw POSIXError(.EILSEQ) }
                 if child == "." || child == ".." { continue }
-                guard let file = InstallerFileSnapshot.read(child, relativeTo: folder) else { throw POSIXError(.ESTALE) }
+                guard let file = try InstallerFileSnapshot.readIfPresent(child, relativeTo: folder) else {
+                    throw POSIXError(.ESTALE)
+                }
                 guard file.identity.device == root.identity.device else { throw POSIXError(.EXDEV) }
                 if file.isDirectory {
                     try clear(child, in: folder, expected: file.identity)
                 }
                 try beforeUnlink?()
-                guard InstallerFileSnapshot.read(child, relativeTo: folder)?.identity == file.identity else {
+                guard try InstallerFileSnapshot.readIfPresent(child, relativeTo: folder)?.identity == file.identity else {
                     throw POSIXError(.ESTALE)
                 }
                 guard unlinkat(folder, child, file.isDirectory ? AT_REMOVEDIR : 0) == 0 else {
