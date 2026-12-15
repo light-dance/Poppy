@@ -1,0 +1,41 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "ad9ed003c77d",
+  "strategy": "manual-commit",
+  "branch": "feat/refresh-pending-bundle",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/ChangingPromptTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/ad/9ed003c77d/0/metadata.json",
+      "transcript": "/ad/9ed003c77d/0/full.jsonl",
+      "compact_transcript": "/ad/9ed003c77d/0/transcript.jsonl",
+      "content_hash": "/ad/9ed003c77d/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 1458,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 448542,
+    "output_tokens": 436,
+    "api_call_count": 3
+  },
+  "redaction": {
+    "replacements": 4975,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 4975,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
