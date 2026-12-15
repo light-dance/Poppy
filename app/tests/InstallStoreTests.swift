@@ -42,6 +42,7 @@ struct InstallStoreTests {
         try await testDelayedDetection(in: root, defaults: defaults)
         try await testDetectionBurst(in: root, defaults: defaults)
         try await testFolderInventory(in: root, defaults: defaults)
+        try await testBundleCleanup(in: root, defaults: defaults)
         try await testZipRefresh(in: root, defaults: defaults)
     }
 
@@ -261,6 +262,35 @@ struct InstallStoreTests {
         store.setWatchedFolder(folder)
         await store.folderScan?.value
         try expect(store.readyItems.first?.sizeBytes == size - 65_536, "Nested bundle size was stale")
+    }
+
+    private static func testBundleCleanup(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Bundle Cleanup", isDirectory: true)
+        let app = try makeApp(in: folder)
+        let resource = app.appendingPathComponent("Contents/Resource")
+        try Data([1]).write(to: resource)
+        var trashed = [URL]()
+        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        guard let original = store.readyItems.first else { throw Failure(description: "Missing bundle fixture") }
+        try Data([2]).write(to: resource)
+        try expect(InstallerFileSnapshot.read(at: app) == original.snapshot, "Fixture changed its outer directory")
+        await store.cleanup(original)?.value
+        try expect(trashed.isEmpty, "A stale menu removed a bundle with an edited resource")
+        await store.folderScan?.value
+        guard let fresh = store.readyItems.first else { throw Failure(description: "Edited app did not refresh") }
+        let cancelled = store.cleanup(fresh)
+        store.setWatchedFolder(root)
+        await cancelled?.value
+        try expect(trashed.isEmpty, "Cleanup continued after a folder change")
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        let pending = store.cleanup(fresh)
+        let duplicate = store.cleanup(fresh)
+        await pending?.value
+        await duplicate?.value
+        try expect(trashed == [fresh.url], "Repeated cleanup should remove an unchanged app exactly once")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {

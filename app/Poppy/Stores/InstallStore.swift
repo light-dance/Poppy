@@ -35,6 +35,8 @@ final class InstallStore: ObservableObject {
     private var metadataRefreshTask: Task<Void, Never>?
     private(set) var folderScan: Task<Void, Never>?
     private var needsFolderScan = false
+    private let cleanupVerifier = CleanupVerifier()
+    private var cleanupChecks = [URL: Task<Void, Never>]()
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
@@ -150,6 +152,7 @@ final class InstallStore: ObservableObject {
         let wasWatching = isWatching
         stop()
         cancelFolderScan()
+        cancelCleanupChecks()
         discardMissingZipInspections(keeping: [])
         installableItems = []
         hiddenInstallableItems = []
@@ -189,6 +192,7 @@ final class InstallStore: ObservableObject {
 
     func setInstallFolder(_ folderURL: URL) {
         cancelFolderScan()
+        cancelCleanupChecks()
         installFolderURL = folderURL
         defaults.set(folderURL.path, forKey: Self.installFolderPathKey)
         if watchesInstallFolder {
@@ -268,6 +272,7 @@ final class InstallStore: ObservableObject {
         removeJobsForMissingInstallers()
         guard !(isInstalling(sourceURL) && currentJob?.sourceIdentity == item.snapshot.identity),
               !isQueuedToInstall(sourceURL) else { return }
+        cleanupChecks.removeValue(forKey: item.url)?.cancel()
         if watcher != nil { manualSelections[sourceURL] = item.snapshot.identity }
         removeHiddenInstallable(sourceURL)
         queuedJobs.removeAll { $0.sourceURL == sourceURL }
@@ -295,7 +300,37 @@ final class InstallStore: ObservableObject {
         install(job: job)
     }
 
-    func cleanup(_ item: InstallableItem) {
+    @discardableResult
+    func cleanup(_ item: InstallableItem) -> Task<Void, Never>? {
+        guard let fingerprint = item.bundleFingerprint else {
+            guard item.kind != .appBundle else { return nil }
+            finishCleanup(item)
+            return nil
+        }
+        guard isCurrentItem(item), !isInstalling(item.url) else { return nil }
+        if let check = cleanupChecks[item.url] { return check }
+        // In-place writes to nested files don't update the top-level directory.
+        let check = Task { [weak self, cleanupVerifier] in
+            let unchanged = await cleanupVerifier.matches(fingerprint, at: item.url)
+            guard let self, !Task.isCancelled else { return }
+            self.cleanupChecks.removeValue(forKey: item.url)
+            guard unchanged else {
+                self.addDiagnosticLog("Skipped cleanup of a changed app: \(item.url.lastPathComponent)")
+                self.scanWatchedFolder()
+                return
+            }
+            self.finishCleanup(item)
+        }
+        cleanupChecks[item.url] = check
+        return check
+    }
+
+    private func cancelCleanupChecks() {
+        for check in cleanupChecks.values { check.cancel() }
+        cleanupChecks.removeAll()
+    }
+
+    private func finishCleanup(_ item: InstallableItem) {
         guard isCurrentItem(item), !isInstalling(item.url),
               !queuedJobs.contains(where: {
                   $0.sourceURL == item.url && $0.sourceIdentity == item.snapshot.identity
@@ -319,7 +354,8 @@ final class InstallStore: ObservableObject {
                 result: .success,
                 detail: "Moved installer to Trash"
             )
-            scheduleMetadataRefresh()
+            // Mark an in-flight read stale before it can republish the removed row.
+            scanWatchedFolder()
         } catch {
             addRecord(
                 appName: item.displayName,
@@ -332,6 +368,7 @@ final class InstallStore: ObservableObject {
 
     func hide(_ item: InstallableItem) {
         guard isCurrentItem(item), !isInstalling(item.url), !isQueuedToInstall(item.url) else { return }
+        cleanupChecks.removeValue(forKey: item.url)?.cancel()
         insertHiddenInstallable(item.url)
         removePendingJobs(for: item.url)
         scanWatchedFolder()
@@ -401,6 +438,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func install(job: InstallJob) {
+        cleanupChecks.removeValue(forKey: job.sourceURL)?.cancel()
         var installingJob = job
         installingJob.state = .installing("Preparing")
         installingJob.startedAt = Date()
@@ -1036,6 +1074,13 @@ final class InstallStore: ObservableObject {
 private struct ZipInspection {
     let fingerprint: InstallerFileSnapshot
     let task: Task<Void, Never>
+}
+
+// Bulk cleanup must not run an unbounded number of filesystem walks in parallel.
+private actor CleanupVerifier {
+    func matches(_ fingerprint: AppBundleFingerprint, at url: URL) -> Bool {
+        (try? AppBundleFingerprint.read(at: url)) == fingerprint
+    }
 }
 
 private struct ZipInstallableCacheEntry {
