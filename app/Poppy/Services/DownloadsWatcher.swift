@@ -4,7 +4,7 @@ import Foundation
 @MainActor
 final class DownloadsWatcher {
     private let downloadsURL: URL
-    private let onDetected: @MainActor (URL) -> Void
+    private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
     private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
@@ -21,7 +21,7 @@ final class DownloadsWatcher {
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
-        onDetected: @escaping @MainActor (URL) -> Void,
+        onDetected: @escaping @MainActor (URL, InstallerFileSnapshot) -> Void,
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
@@ -233,6 +233,38 @@ final class DownloadsWatcher {
         }
     }
 
+    /// Only inspect the manifest and expected executable between full checks. Keep both the
+    /// link and its in-bundle target so retargeting and writes through the link are visible.
+    nonisolated struct PendingComponent: Equatable, Sendable {
+        private let url: URL
+        private let file: InstallerFileSnapshot?
+        private let linkedFile: InstallerFileSnapshot?
+
+        private init(_ url: URL, in app: URL) {
+            self.url = url
+            file = InstallerFileSnapshot.read(at: url)
+            if file?.isSymbolicLink == true,
+               let target = AppBundleMetadata.resolvedFileURL(url, in: app),
+               let snapshot = InstallerFileSnapshot.read(at: target), snapshot.isRegularFile {
+                linkedFile = snapshot
+            } else {
+                linkedFile = nil
+            }
+        }
+
+        func changed(in app: URL) -> Bool { self != Self(url, in: app) }
+
+        @concurrent
+        static func observe(in app: URL) async -> [Self] {
+            let paths = ["Contents/Info.plist", "Info.plist", "Resources/Info.plist", "Support Files/Info.plist"]
+            var urls = paths.map { app.appendingPathComponent($0, isDirectory: false) }
+            if let executable = AppBundleMetadata.expectedExecutableURL(in: app) {
+                urls.append(executable)
+            }
+            return urls.map { Self($0, in: app) }
+        }
+    }
+
     /// One timer checks pending apps every two seconds. Keep the regular-file checks and
     /// complete bundle validation on their slower schedule even when many apps are pending.
     struct StalledSchedule {
@@ -306,7 +338,7 @@ final class DownloadsWatcher {
             if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
             } else if stalled.file.isDirectory,
-                      stalled.components.contains(where: { $0.changed }) ||
+                      stalled.components.contains(where: { $0.changed(in: url) }) ||
                       (checkAll && AppBundleMetadata.executableURL(in: url) != nil) {
                 resumed.append(url)
             } else if let old = stalled.archiveFooter,
@@ -406,7 +438,7 @@ final class DownloadsWatcher {
                 }
                 if shouldDetect {
                     self.onLog("Detected installer: \(url.lastPathComponent)")
-                    self.onDetected(url)
+                    self.onDetected(url, sample.file)
                 } else {
                     self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
                 }
@@ -432,25 +464,6 @@ final class DownloadsWatcher {
             result[url] = file
         }
         return result
-    }
-}
-
-/// Observe only the manifest and expected executable between full checks. A changed probe
-/// merely restarts readiness validation, including containment and complete bundle scans.
-private nonisolated struct PendingComponent: Equatable, Sendable {
-    let url: URL
-    let file: InstallerFileSnapshot?
-
-    var changed: Bool { InstallerFileSnapshot.read(at: url) != file }
-
-    @concurrent
-    static func observe(in app: URL) async -> [Self] {
-        let paths = ["Contents/Info.plist", "Info.plist", "Resources/Info.plist", "Support Files/Info.plist"]
-        var urls = paths.map { app.appendingPathComponent($0, isDirectory: false) }
-        if let executable = AppBundleMetadata.expectedExecutableURL(in: app) {
-            urls.append(executable)
-        }
-        return urls.map { Self(url: $0, file: InstallerFileSnapshot.read(at: $0)) }
     }
 }
 
