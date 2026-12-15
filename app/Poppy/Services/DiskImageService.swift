@@ -32,21 +32,18 @@ nonisolated struct DiskImageService: Sendable {
         }
     }
 
+    // Two recovery checks, two detach attempts, retry delays and termination
+    // grace periods need to fit within 30 seconds at shutdown.
+    private static let recoveryTimeout: Duration = .seconds(4)
+    private static let detachTimeout: Duration = .seconds(7)
+
     private let temporaryDirectory: URL
-    private let run: @Sendable ([String]) async throws -> ShellResult
+    private let run: @Sendable ([String], Duration) async throws -> ShellResult
 
     init(
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-        run: @Sendable @escaping ([String]) async throws -> ShellResult = { arguments in
-            // Two inventory checks, two detach attempts, retry delays and command
-            // termination grace periods need to fit within 30 seconds at shutdown.
-            let timeout: Duration
-            switch arguments.first {
-            case "attach": timeout = .seconds(5 * 60)
-            case "detach": timeout = .seconds(7)
-            default: timeout = .seconds(4)
-            }
-            return try await Shell.run("/usr/bin/hdiutil", arguments: arguments, timeout: timeout, queue: .diskImage)
+        run: @Sendable @escaping ([String], Duration) async throws -> ShellResult = { arguments, timeout in
+            try await Shell.run("/usr/bin/hdiutil", arguments: arguments, timeout: timeout, queue: .diskImage)
         }
     ) {
         self.temporaryDirectory = temporaryDirectory
@@ -57,7 +54,7 @@ nonisolated struct DiskImageService: Sendable {
         try Task.checkCancellation()
         // Reattaching an image can either reuse the user's mount or fail with
         // "Resource busy". Neither case gives Poppy permission to eject it.
-        if let existing = try await attachedImage(at: imageURL) {
+        if let existing = try await attachedImage(at: imageURL, timeout: .seconds(15)) {
             guard !existing.mountPoints.isEmpty else { throw InstallServiceError.noMountPoint }
             return Attachment(mountPoints: existing.mountPoints, privateRoot: nil)
         }
@@ -76,7 +73,7 @@ nonisolated struct DiskImageService: Sendable {
             try await run([
                 "attach", "-plist", "-nobrowse", "-noautoopen", "-readonly",
                 "-mountrandom", root.path, imageURL.path
-            ])
+            ], .seconds(5 * 60))
         }
         let outcome = await withTaskCancellationHandler {
             await command.result
@@ -127,12 +124,12 @@ nonisolated struct DiskImageService: Sendable {
 
     private func recoverImage(at url: URL, interrupted: Bool) async -> Image? {
         await Task {
-            let initial = try? await attachedImage(at: url)
+            let initial = try? await attachedImage(at: url, timeout: Self.recoveryTimeout)
             guard interrupted, initial?.mountPoints.isEmpty ?? true else { return initial }
             // Disk Arbitration may finish mounting just after hdiutil exits.
             // A failed first inventory check also needs this second chance.
             try? await Task.sleep(for: .milliseconds(500))
-            return (try? await attachedImage(at: url)) ?? initial
+            return (try? await attachedImage(at: url, timeout: Self.recoveryTimeout)) ?? initial
         }.value
     }
 
@@ -148,7 +145,7 @@ nonisolated struct DiskImageService: Sendable {
             for attempt in 0..<attempts {
                 if attempt > 0 { try? await Task.sleep(for: .seconds(1)) }
                 do {
-                    let result = try await run(["detach", target])
+                    let result = try await run(["detach", target], Self.detachTimeout)
                     if result.status == 0 {
                         return Self.removeEmptyFolders(at: root)
                     }
@@ -171,8 +168,8 @@ nonisolated struct DiskImageService: Sendable {
         return "Could not confirm that the disk image at \(root.path) was unmounted."
     }
 
-    private func attachedImage(at url: URL) async throws -> Image? {
-        let result = try await run(["info", "-plist"])
+    private func attachedImage(at url: URL, timeout: Duration) async throws -> Image? {
+        let result = try await run(["info", "-plist"], timeout)
         guard result.status == 0, let info = Self.plist(result.output) else {
             throw InstallServiceError.attachFailed("Could not check whether the image is already mounted.")
         }
