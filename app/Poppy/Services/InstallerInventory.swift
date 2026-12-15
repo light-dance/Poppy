@@ -166,14 +166,14 @@ nonisolated struct InstallerInventory: Sendable {
             }
             let date = (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate
                 ?? snapshot.identity.creationDate
-            let (status, identifier) = installedStatus(
+            let (status, installed) = installedStatus(
                 for: url, snapshot: snapshot, kind: kind, bundle: bundle, installerDate: date,
                 history: history[url.lastPathComponent] ?? [], destinations: destinations, destination: destination
             )
             items.append(InstallableItem(
                 url: url, snapshot: snapshot, bundleFingerprint: bundle, kind: kind,
                 status: status, metadataDate: date, sizeBytes: bundle?.sizeBytes ?? snapshot.size,
-                installedBundleIdentifier: identifier
+                installedBundleIdentifier: installed?.bundleIdentifier, installedIdentity: installed?.identity
             ))
         }
         items.sort {
@@ -187,7 +187,7 @@ nonisolated struct InstallerInventory: Sendable {
         for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind,
         bundle: AppBundleFingerprint?, installerDate: Date, history: [Installation],
         destinations: Destinations, destination: URL
-    ) -> (InstallableItem.Status, String?) {
+    ) -> (InstallableItem.Status, Application?) {
         if !history.isEmpty {
             // Older rows have no key. Preserve them in history without marking
             // a new download with the same name as safe for cleanup.
@@ -206,7 +206,7 @@ nonisolated struct InstallerInventory: Sendable {
                           FileManager.default.contentsEqual(atPath: sourceURL.path, andPath: app.path),
                           (try? AppBundleFingerprint.read(at: sourceURL)) == bundle else { continue }
                 }
-                return (.installed(appURL: app, installedAt: record.date), current.bundleIdentifier)
+                return (.installed(appURL: app, installedAt: record.date), current)
             }
             return (.ready, nil)
         }
@@ -221,7 +221,7 @@ nonisolated struct InstallerInventory: Sendable {
                   added > max(installerDate, snapshot.modificationDate),
                   let current = application(at: app),
                   current.matches(destinations.identifier(at: app.path, for: current)) else { continue }
-            return (.installed(appURL: app, installedAt: added), current.bundleIdentifier)
+            return (.installed(appURL: app, installedAt: added), current)
         }
         return (.ready, nil)
     }

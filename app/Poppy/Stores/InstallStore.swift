@@ -365,21 +365,17 @@ final class InstallStore: ObservableObject {
             return nil
         }
         guard item.kind != .appBundle || item.bundleFingerprint != nil else { return nil }
-        let installedIdentity: InstallerFileSnapshot.Identity?
         if case .installed(let appURL, _) = item.status {
-            let destination = InstallerInventory.Destination(path: appURL.path, bundleIdentifier: item.installedBundleIdentifier)
+            // Open can follow updates with the same bundle ID. Cleanup must
+            // still match the exact directory verified for the selected row.
             guard let current = InstallerFileSnapshot.read(at: appURL), current.isDirectory,
-                  current.identity != item.snapshot.identity,
-                  applicationIdentities[destination].map({ $0 == current.identity }) ?? true else {
+                  current.identity != item.snapshot.identity, current.identity == item.installedIdentity else {
                 scanWatchedFolder()
                 return nil
             }
-            installedIdentity = current.identity
         } else if item.kind != .appBundle {
             finishCleanup(item, result: Result { try trashInstaller(item.url) })
             return nil
-        } else {
-            installedIdentity = nil
         }
 
         if let check = cleanupChecks[item.url] {
@@ -389,7 +385,7 @@ final class InstallStore: ObservableObject {
         // Compare and move within one coordinated write, without a trip
         // back through the main actor between those two operations.
         let check = Task { [weak self, cleanupVerifier, trashInstaller] in
-            let result = await cleanupVerifier.remove(item, installedIdentity: installedIdentity, using: trashInstaller)
+            let result = await cleanupVerifier.remove(item, using: trashInstaller)
             guard let self else { return }
             // A cancellation may race a completed move. Record the actual
             // outcome without clearing a newer check for the same path.
@@ -955,6 +951,7 @@ final class InstallStore: ObservableObject {
             item.snapshot = current
             item.status = .installed(appURL: result.appURL, installedAt: Date())
             item.installedBundleIdentifier = result.bundleIdentifier
+            item.installedIdentity = result.installedIdentity
         } else {
             item.status = .ready
         }
@@ -1420,8 +1417,7 @@ private actor CleanupVerifier {
     }
 
     func remove(
-        _ item: InstallableItem, installedIdentity: InstallerFileSnapshot.Identity?,
-        using trash: @Sendable (URL) throws -> Void
+        _ item: InstallableItem, using trash: @Sendable (URL) throws -> Void
     ) async -> Result<Void, Error>? {
         guard !Task.isCancelled else { return nil }
         let write = Write()
@@ -1438,7 +1434,7 @@ private actor CleanupVerifier {
                     guard (try? AppBundleFingerprint.read(at: url)) == fingerprint else { return nil }
                 }
                 if case .installed(let app, _) = item.status {
-                    guard let installedIdentity,
+                    guard let installedIdentity = item.installedIdentity,
                           InstallerInventory.validApplication(
                               at: app, expectedBundleIdentifier: item.installedBundleIdentifier
                           ) == installedIdentity else { return nil }
