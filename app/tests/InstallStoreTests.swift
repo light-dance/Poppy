@@ -33,6 +33,56 @@ struct InstallStoreTests {
         try await testSwitchDuringInstall(in: root, defaults: defaults)
         try testRefreshDisconnectedFolder(in: root, defaults: defaults)
         try testSampleNotifications(in: root, defaults: defaults)
+        try await testReplacedInstallers(in: root, defaults: defaults)
+    }
+
+    private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Replaced", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("Same.dmg")
+        try Data([1]).write(to: file)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let first = store.currentJob, let oldItem = store.readyItems.first else {
+            throw Failure(description: "Missing initial prompt")
+        }
+
+        try Data([2]).write(to: file, options: .atomic)
+        store.approveCurrentInstall()
+        try expect(store.currentJob == nil && store.records.isEmpty, "A replacement inherited approval")
+        store.installNow(oldItem)
+        try expect(store.currentJob == nil, "A stale menu action started a replacement")
+        try expect(store.readyItems.first?.id != oldItem.id, "A stale row matched the new file")
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let second = store.currentJob else { throw Failure(description: "Missing replacement prompt") }
+        try expect(second.id != first.id && second.hasCurrentSource, "Replacement did not get a new prompt")
+
+        try Data([3]).write(to: file, options: .atomic)
+        store.promptForLatestInstallableInWatchedFolder()
+        try expect(store.currentJob?.id != second.id && store.currentJob?.hasCurrentSource == true,
+                   "Detection kept the previous prompt alive")
+        store.cancelCurrentInstall()
+
+        // Simulate an explicit second install waiting for the first to cancel.
+        let other = folder.appendingPathComponent("Other.dmg")
+        try Data([4]).write(to: other)
+        store.setWatchedFolder(folder)
+        guard let running = store.readyItems.first(where: { $0.url.lastPathComponent == "Other.dmg" }),
+              let queued = store.readyItems.first(where: { $0.url.lastPathComponent == "Same.dmg" }) else {
+            throw Failure(description: "Missing queue fixtures")
+        }
+        store.installNow(running)
+        store.installNow(queued)
+        try expect(store.installingItems.count == 2, "Second install was not queued")
+        try Data([5]).write(to: file, options: .atomic)
+        store.cancelCurrentInstall()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.currentJob != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try expect(store.currentJob == nil && store.readyItems.count == 2,
+                   "An explicit queued install was transferred to a replacement")
     }
 
     private static func testSampleNotifications(in root: URL, defaults: UserDefaults) throws {
