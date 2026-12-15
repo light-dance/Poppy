@@ -82,8 +82,10 @@ struct AppItem: Identifiable, Equatable {
             }
         }
 
+        // Available and Hidden share a lazy stack. Reusing the row across
+        // their two ForEach blocks also reuses the previous menu and buttons.
         self.init(
-            id: item.id,
+            id: isHidden ? "hidden-\(item.id)" : item.id,
             name: item.displayName,
             fileName: item.url.lastPathComponent,
             fileURL: item.url,
