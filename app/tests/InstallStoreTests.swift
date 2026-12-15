@@ -139,8 +139,8 @@ struct InstallStoreTests {
         }
         store.cleanup(item)
         store.cancelCurrentInstall()
-        try expect(trashed.isEmpty && store.currentJob?.sourceURL == item.url,
-                   "Cleanup removed a download waiting for its approval")
+        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
+        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
     }
 
     private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {
