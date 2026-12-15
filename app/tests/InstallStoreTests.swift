@@ -36,28 +36,37 @@ struct InstallStoreTests {
         try await testReplacedInstallers(in: root, defaults: defaults)
         try await testCleanup(in: root, defaults: defaults)
         try testPendingCleanup(in: root, defaults: defaults)
+        try await testKeptInstaller(in: root, defaults: defaults)
     }
 
-    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) throws {
-        let folder = root.appendingPathComponent("Awaiting", isDirectory: true)
-        try files.createDirectory(at: folder, withIntermediateDirectories: false)
-        let first = folder.appendingPathComponent("First.dmg")
-        try Data([1]).write(to: first)
-        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+    private static func testKeptInstaller(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Source", isDirectory: true)
+        let source = folder.appendingPathComponent("Sample.app", isDirectory: true)
+        let contents = source.appendingPathComponent("Contents", isDirectory: true)
+        let executable = contents.appendingPathComponent("MacOS/Sample")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": "Sample"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        try Data("inert".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setInstallFolder(destination)
         store.setWatchedFolder(folder)
-        store.promptForLatestInstallableInWatchedFolder()
-        let second = folder.appendingPathComponent("Second.dmg")
-        try Data([2]).write(to: second)
-        store.promptForLatestInstallableInWatchedFolder()
-        guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == second.lastPathComponent }) else {
-            throw Failure(description: "Missing queued approval")
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
+        try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        store.installNow(item)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.records.isEmpty && .now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
-        store.cleanup(item)
-        store.cancelCurrentInstall()
-        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
-        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
+        guard case .installed(let url, .kept) = store.currentJob?.state else {
+            throw Failure(description: "The success notification did not report the retained installer")
+        }
+        try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
+                   "Expected both the download and installed copy")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
@@ -110,6 +119,28 @@ struct InstallStoreTests {
         store.setWatchedFolder(folder)
         store.cleanup(pending[0])
         try expect(trashed == [pending[0].url], "Blocked explicit deletion of a current, idle download")
+    }
+
+    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Awaiting", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = folder.appendingPathComponent("First.dmg")
+        try Data([1]).write(to: first)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
+        var trashed = [URL]()
+        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        store.setWatchedFolder(folder)
+        store.promptForLatestInstallableInWatchedFolder()
+        let second = folder.appendingPathComponent("Second.dmg")
+        try Data([2]).write(to: second)
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == second.lastPathComponent }) else {
+            throw Failure(description: "Missing queued approval")
+        }
+        store.cleanup(item)
+        store.cancelCurrentInstall()
+        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
+        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
     }
 
     private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {
