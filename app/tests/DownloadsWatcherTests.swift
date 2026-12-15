@@ -27,6 +27,7 @@ struct DownloadsWatcherTests {
         async let wake: Void = checkWakeReconciliation(in: root)
         async let inaccessible: Void = checkUnreadableReconnect(in: root)
         async let restrictedSeed: Void = checkInaccessibleSeed(in: root)
+        async let partial: Void = checkPartialRead(in: root)
         async let linked: Void = checkLinkedWatchFolder(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
@@ -36,6 +37,7 @@ struct DownloadsWatcherTests {
         try await wake
         try await inaccessible
         try await restrictedSeed
+        try await partial
         try await linked
 
         // A disconnected drive can be missing when Poppy starts.
@@ -327,6 +329,62 @@ struct DownloadsWatcherTests {
         let replacement = InstallerFileSnapshot.read(at: old)
         try await eventually("A later replacement was not detected") { snapshots.last == replacement }
         precondition(detected == ["Immediate.dmg", "Preexisting.dmg"])
+    }
+
+    private static func checkPartialRead(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Partial", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let denied = root.appendingPathComponent("Access blocked")
+        let existing = folder.appendingPathComponent("Existing.dmg")
+        let delayed = folder.appendingPathComponent("Delayed.dmg")
+        let available = folder.appendingPathComponent("Readable.dmg")
+        let restricted = [existing.lastPathComponent, delayed.lastPathComponent]
+        try Data([1]).write(to: existing)
+        try Data().write(to: denied)
+        var detected: [String] = []
+        var changes = 0
+        var reconnects = 0
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            readEntry: { url in
+                if restricted.contains(url.lastPathComponent), FileManager.default.fileExists(atPath: denied.path) {
+                    throw POSIXError(.EACCES)
+                }
+                return try InstallerFileSnapshot.readIfPresent(at: url)
+            },
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onChanged: { changes += 1 },
+            onLog: { if $0.contains("Reconnected") || $0.contains("Waiting for watcher") { reconnects += 1 } }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+        try Data([2]).write(to: delayed)
+        try Data([3]).write(to: available)
+        try await eventually("One unreadable entry blocked unrelated downloads") { detected == ["Readable.dmg"] }
+        precondition(changes > 0 && reconnects == 0)
+        let previousChanges = changes
+
+        // The marker is outside the watched directory. Only the targeted retry can observe
+        // restored access. The startup identity must stay suppressed while the new file resumes.
+        try files.removeItem(at: denied)
+        try await eventually("Restoring access did not deliver the new item or repeated an old prompt") {
+            detected == ["Readable.dmg", "Delayed.dmg"] && changes > previousChanges
+        }
+        // Once handled, both entries can lose access again without prompting twice.
+        try Data().write(to: denied)
+        try Data([4]).write(to: folder.appendingPathComponent("Other.dmg"))
+        try await eventually("A later metadata failure blocked a live folder") {
+            detected == ["Readable.dmg", "Delayed.dmg", "Other.dmg"]
+        }
+        let partialChanges = changes
+        try files.removeItem(at: denied)
+        try await eventually("Recovered files did not refresh the list") { changes > partialChanges }
+        try Data([5]).write(to: existing, options: .atomic)
+        try await eventually("A recovered file prompted twice or missed its replacement") {
+            detected == ["Readable.dmg", "Delayed.dmg", "Other.dmg", "Existing.dmg"]
+        }
+        precondition(reconnects == 0)
     }
 
     private static func checkLinkedWatchFolder(in root: URL) async throws {

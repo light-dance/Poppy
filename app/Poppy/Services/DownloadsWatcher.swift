@@ -3,7 +3,10 @@ import Foundation
 
 @MainActor
 final class DownloadsWatcher {
+    typealias EntryReader = @Sendable (URL) throws -> InstallerFileSnapshot?
+
     private let downloadsURL: URL
+    private let readEntry: EntryReader
     private let stalledSleep: @MainActor (ContinuousClock.Instant) async throws -> Void
     private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
     private let onChanged: @MainActor () -> Void
@@ -14,7 +17,14 @@ final class DownloadsWatcher {
         case unreadable
     }
 
+    private nonisolated struct DirectoryScan: Sendable {
+        var files = [URL: InstallerFileSnapshot]()
+        var unreadable = Set<URL>()
+    }
+
     private var initialIdentities: [String: InitialIdentity]?
+    private var unreadableFiles = Set<URL>()
+    private var readRetry: Task<Void, Never>?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var stalledDownloads = [URL: StalledDownload]()
@@ -33,6 +43,7 @@ final class DownloadsWatcher {
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
+        readEntry: @escaping EntryReader = InstallerFileSnapshot.readIfPresent(at:),
         stalledSleep: @escaping @MainActor (ContinuousClock.Instant) async throws -> Void = {
             try await Task.sleep(until: $0, tolerance: .milliseconds(250))
         },
@@ -41,6 +52,7 @@ final class DownloadsWatcher {
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.downloadsURL = downloadsURL
+        self.readEntry = readEntry
         self.stalledSleep = stalledSleep
         self.onDetected = onDetected
         self.onChanged = onChanged
@@ -133,6 +145,9 @@ final class DownloadsWatcher {
         scanTask?.cancel()
         scanTask = nil
         needsRescan = false
+        readRetry?.cancel()
+        readRetry = nil
+        unreadableFiles.removeAll()
         for task in readinessTasks.values {
             task.cancel()
         }
@@ -282,13 +297,13 @@ final class DownloadsWatcher {
         // A single operation such as renaming a browser download can emit several directory events.
         needsRescan = true
         guard scanTask == nil else { return }
-        scanTask = Task { [weak self, downloadsURL] in
+        scanTask = Task { [weak self, downloadsURL, readEntry] in
             while self?.needsRescan == true {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
                 self?.needsRescan = false
                 let current = await Task.detached(priority: .utility) {
-                    Self.currentInstallables(in: downloadsURL)
+                    Self.currentInstallables(in: downloadsURL, using: readEntry)
                 }.value
                 guard let self, !Task.isCancelled else { return }
                 guard let current else {
@@ -303,25 +318,83 @@ final class DownloadsWatcher {
         }
     }
 
-    private func scanForReadyInstallables(_ current: [URL: InstallerFileSnapshot]) {
+    /// A failed entry lookup must not reconnect a healthy folder or keep other files out
+    /// of the list. Poll only those names until a lookup succeeds or confirms deletion.
+    private func retryUnreadable(_ urls: Set<URL>) {
+        guard urls != unreadableFiles || (!urls.isEmpty && readRetry == nil) else { return }
+        unreadableFiles = urls
+        readRetry?.cancel()
+        readRetry = nil
+        guard !urls.isEmpty else { return }
+        readRetry = Task { [weak self, readEntry] in
+            var delay = 1
+            while self != nil, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(delay))
+                guard self != nil, !Task.isCancelled else { return }
+                let changed = await Self.readAccessChanged(urls, using: readEntry)
+                guard !Task.isCancelled else { return }
+                if changed {
+                    self?.readRetry = nil
+                    self?.scheduleScan()
+                    return
+                }
+                delay = min(delay * 2, 30)
+            }
+        }
+    }
+
+    @concurrent
+    private nonisolated static func readAccessChanged(_ urls: Set<URL>, using read: EntryReader) async -> Bool {
+        for url in urls {
+            guard !Task.isCancelled else { break }
+            do {
+                _ = try read(url)
+                return true
+            } catch { continue }
+        }
+        return false
+    }
+
+    private func scanForReadyInstallables(_ scan: DirectoryScan) {
         // Opening an event descriptor does not prove the directory is readable.
         // Reset the retry delay only after a successful listing.
         nextRetryDelay = 1
         let reconnected = refreshAfterReconnect
         refreshAfterReconnect = false
         if reconnected { onLog("Reconnected watcher for \(downloadsURL.path)") }
+        let current = scan.files
         var previous = knownInstallables
         knownInstallables = current
-        if let initialIdentities {
-            self.initialIdentities = nil
-            previous = current.filter { url, file in
-                guard let original = initialIdentities[url.lastPathComponent] else { return false }
-                return original == .unreadable || original == .known(file.identity)
+
+        // Carry old identities only for unreadable entries. New and unfinished items must
+        // still enter readiness when they become accessible, without a directory event.
+        let accessChanged = unreadableFiles != scan.unreadable
+        retryUnreadable(scan.unreadable)
+        let baseline = initialIdentities ?? [:]
+        var retained = [String: InitialIdentity]()
+        for url in scan.unreadable {
+            let name = url.lastPathComponent
+            if let original = baseline[name] {
+                retained[name] = original
+            } else if let known = previous[url], readinessTasks[url] == nil, stalledDownloads[url] == nil {
+                retained[name] = .known(known.identity)
             }
-            guard reconnected || previous.count != current.count || previous.count != initialIdentities.count else { return }
-        } else if current == previous {
-            return
         }
+        initialIdentities = retained.isEmpty ? nil : retained
+
+        let firstComparison = previous.isEmpty
+        var matched = 0
+        if !baseline.isEmpty {
+            for (url, file) in current {
+                guard let original = baseline[url.lastPathComponent] else { continue }
+                if original == .unreadable || original == .known(file.identity) {
+                    previous[url] = file
+                    matched += 1
+                }
+            }
+        }
+        let changed = firstComparison ? matched != current.count : current != previous
+        guard reconnected || accessChanged || changed || matched + retained.count != baseline.count else { return }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
         for (url, stalled) in stalledDownloads where current[url] != stalled.file {
@@ -527,6 +600,10 @@ final class DownloadsWatcher {
                 let latest = await InstallerSample.read(at: url, kind: kind)
                 guard !Task.isCancelled else { return }
                 guard let sample = latest, sample.file.identity == identity else {
+                    // An unfinished read cannot become a handled baseline on the next scan.
+                    if self?.knownInstallables[url]?.identity == identity {
+                        self?.knownInstallables.removeValue(forKey: url)
+                    }
                     self?.scheduleScan()
                     return
                 }
@@ -593,22 +670,22 @@ final class DownloadsWatcher {
         }
     }
 
-    private nonisolated static func currentInstallables(in downloadsURL: URL) -> [URL: InstallerFileSnapshot]? {
+    private nonisolated static func currentInstallables(
+        in downloadsURL: URL, using read: EntryReader
+    ) -> DirectoryScan? {
         guard let urls = try? InstallerFileSnapshot.contentsOfDirectory(at: downloadsURL) else { return nil }
 
-        var result = [URL: InstallerFileSnapshot]()
-        do {
-            for url in urls {
-                guard let kind = InstallableKind(url: url),
-                      let file = try InstallerFileSnapshot.readIfPresent(at: url),
-                      kind.accepts(file) else { continue }
-                result[url] = file
+        var result = DirectoryScan()
+        for url in urls {
+            guard let kind = InstallableKind(url: url) else { continue }
+            do {
+                guard let file = try read(url), kind.accepts(file) else { continue }
+                result.files[url] = file
+            } catch {
+                result.unreadable.insert(url)
             }
-            return result
-        } catch {
-            // A partial listing cannot prove that previously handled files disappeared.
-            return nil
         }
+        return result
     }
 }
 
