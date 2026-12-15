@@ -490,6 +490,22 @@ struct InstallServiceTests {
         } catch is CancellationError {
             // Expected.
         }
+
+        // Cancel inside a running walk so a check only at the start or end
+        // cannot pass this test. The fixture has several more entries.
+        let interrupted = Task.detached {
+            var visited = 0
+            do {
+                _ = try AppBundleFingerprint.read(at: source) { count in
+                    visited = count
+                    if count == 3 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+                return 0
+            } catch is CancellationError {
+                return visited
+            }
+        }
+        try expect(try await interrupted.value == 3, "Continued traversing a cancelled bundle")
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.
