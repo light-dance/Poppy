@@ -6,10 +6,11 @@ import SwiftUI
 final class FloatingInstallPanelController {
     private static let minimumPanelSize = NSSize(width: 300, height: 62)
     private static let maximumPanelSize = NSSize(width: 500, height: 62)
-    private static let screenPadding: CGFloat = 24
     private var panel: NSPanel?
     private var presentationID: UUID?
     private var cancellable: AnyCancellable?
+    private var displayChanges: AnyCancellable?
+    private var needsPlacement = false
     private var notificationPosition: NotificationPosition
 
     init(
@@ -36,6 +37,7 @@ final class FloatingInstallPanelController {
 
     func setNotificationPosition(_ position: NotificationPosition) {
         notificationPosition = position
+        needsPlacement = true
         positionPanel()
     }
 
@@ -47,8 +49,8 @@ final class FloatingInstallPanelController {
         let hostingController = NSHostingController(rootView: makeContent(for: job, store: store))
         panel?.contentViewController = hostingController
         updatePanelSize(for: hostingController)
-        positionPanel()
-        panel?.orderFrontRegardless()
+        needsPlacement = true
+        if positionPanel() { panel?.orderFrontRegardless() }
     }
 
     private func makeContent(for job: InstallJob, store: InstallStore) -> FloatingInstallPanelView {
@@ -85,43 +87,38 @@ final class FloatingInstallPanelController {
         // hidden or a folder picker or Settings alert is running modally.
         panel.canHide = false
         panel.worksWhenModal = true
+
+        // Borderless panels have no title bar for AppKit to keep on screen.
+        // Reposition the existing presentation without restarting its timer.
+        let workspace = NSWorkspace.shared.notificationCenter
+        displayChanges = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .merge(
+                with: workspace.publisher(for: NSWorkspace.didWakeNotification),
+                workspace.publisher(for: NSWorkspace.screensDidWakeNotification),
+                workspace.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.restorePanel() }
         return panel
     }
 
-    private func positionPanel() {
-        guard let panel else { return }
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let size = panel.frame.size
-        let origin = panelOrigin(in: screen, size: size)
-        panel.setFrame(
-            NSRect(
-                x: origin.x,
-                y: origin.y,
-                width: size.width,
-                height: size.height
-            ),
-            display: true
-        )
+    private func restorePanel() {
+        guard positionPanel(), let panel, !panel.isVisible else { return }
+        panel.orderFrontRegardless()
     }
 
-    private func panelOrigin(in screen: NSRect, size: NSSize) -> NSPoint {
-        switch notificationPosition {
-        case .topLeft:
-            return NSPoint(
-                x: screen.minX + Self.screenPadding,
-                y: screen.maxY - size.height - Self.screenPadding
-            )
-        case .topCenter:
-            return NSPoint(
-                x: screen.midX - (size.width / 2),
-                y: screen.maxY - size.height - Self.screenPadding
-            )
-        case .topRight:
-            return NSPoint(
-                x: screen.maxX - size.width - Self.screenPadding,
-                y: screen.maxY - size.height - Self.screenPadding
-            )
-        }
+    @discardableResult
+    private func positionPanel() -> Bool {
+        guard presentationID != nil, let panel,
+              let frame = notificationPosition.panelFrame(
+                  for: panel.frame,
+                  visibleFrames: NSScreen.screens.map(\.visibleFrame),
+                  mainFrame: NSScreen.main?.visibleFrame,
+                  preservingPosition: !needsPlacement
+              ) else { return false }
+        needsPlacement = false
+        if frame != panel.frame { panel.setFrame(frame, display: true) }
+        return true
     }
 
     private func updatePanelSize(for hostingController: NSHostingController<FloatingInstallPanelView>) {
