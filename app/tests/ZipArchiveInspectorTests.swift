@@ -28,12 +28,21 @@ struct ZipArchiveInspectorTests {
         let escaped = try await archive("Escaped.zip", in: root, entries: ["\(escapedName)/Contents/Info.plist"])
         try await expectEntry(escapedName, in: escaped, root: root)
 
+        // Probe actual lookup behavior independently of the inspector's volume query.
+        let ignoresCase = files.fileExists(atPath: root.appendingPathComponent("test [1].zip").path)
         let layouts = ["Contents/iNfO.PLisT", "Info.plist", "Resources/Info.plist", "Support Files/Info.plist"]
         for (index, location) in layouts.enumerated() {
             let name = index == 0 ? "Mixed 👩‍💻.app" : "Legacy.app"
             let layout = try await archive("Layout-\(index).zip", in: root, entries: ["\(name)/\(location)"])
-            try await expectEntry(name, in: layout, root: root, metadataPath: location)
+            let expected = index == 0 && !ignoresCase ? nil : name
+            try await expectEntry(expected, in: layout, root: root, metadataPath: location)
         }
+
+        // Rejecting a noncanonical path must still allow a later, installable candidate to win.
+        let alternate = try await archive("Case.zip", in: root, entries: [
+            "First.app/contents/Info.plist", "Second.app/Contents/Info.plist"
+        ])
+        try await expectEntry(ignoresCase ? "First.app" : "Second.app", in: alternate, root: root)
 
         let mixed = try await archive("Mixed.zip", in: root, entries: [
             "Uninstall.app/Contents/Info.plist",

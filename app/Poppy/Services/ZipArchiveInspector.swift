@@ -3,7 +3,7 @@ import Foundation
 nonisolated enum ZipArchiveInspector {
     /// Return the path of the outermost app, preferring the actual app to an accompanying uninstaller.
     @concurrent
-    static func findAppEntry(in zipURL: URL) async throws -> String? {
+    static func findAppEntry(in zipURL: URL, extractingTo directory: URL? = nil) async throws -> String? {
         try Task.checkCancellation()
         // zipinfo treats brackets and other characters in an archive path as wildcards.
         // Pass the actual file on stdin and list only bundle metadata, even for very large apps.
@@ -37,10 +37,16 @@ nonisolated enum ZipArchiveInspector {
             try checkStatus(listing)
         }
 
+        // CFBundle resolves Info.plist on the extraction volume, which can differ from the
+        // volume containing the ZIP. Only accept noncanonical casing on a known insensitive volume.
+        let extractionDirectory = directory ?? FileManager.default.temporaryDirectory
+        let volume = try? extractionDirectory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        let ignoresCase = volume?.volumeSupportsCaseSensitiveNames == false
         var best: AppEntry?
         for line in listing.output.split(separator: "\n") {
             try Task.checkCancellation()
-            guard let entry = escaped ? unescapePath(line) : line, let candidate = AppEntry(entry) else { continue }
+            guard let entry = escaped ? unescapePath(line) : line,
+                  let candidate = AppEntry(entry, ignoresCase: ignoresCase) else { continue }
             if let current = best, !candidate.isPreferred(over: current) { continue }
             best = candidate
         }
@@ -89,7 +95,11 @@ nonisolated enum ZipArchiveInspector {
         let depth: Int
         let isUninstaller: Bool
 
-        init?(_ entry: Substring) {
+        private static let metadataPaths = [
+            "Contents/Info.plist", "Info.plist", "Resources/Info.plist", "Support Files/Info.plist"
+        ]
+
+        init?(_ entry: Substring, ignoresCase: Bool) {
             guard !entry.hasPrefix("/") else { return nil }
             let components = entry.split(separator: "/").filter { $0 != "." }
             guard !components.contains(where: { $0 == ".." || $0 == "__MACOSX" || $0.hasPrefix("._") }),
@@ -98,13 +108,10 @@ nonisolated enum ZipArchiveInspector {
 
             // CFBundle recognizes both modern and legacy metadata locations. Never use a
             // deeper helper or a document named Info.plist to identify an outer application.
-            let metadata = components[(index + 1)...].map { $0.lowercased() }
-            switch metadata {
-            case ["contents", "info.plist"], ["info.plist"], ["resources", "info.plist"], ["support files", "info.plist"]:
-                break
-            default:
-                return nil
-            }
+            let metadata = components[(index + 1)...].joined(separator: "/")
+            guard Self.metadataPaths.contains(where: { canonical in
+                metadata == canonical || (ignoresCase && metadata.caseInsensitiveCompare(canonical) == .orderedSame)
+            }) else { return nil }
             path = components[...index].joined(separator: "/")
             depth = index
             isUninstaller = components[index].localizedCaseInsensitiveContains("uninstall")
