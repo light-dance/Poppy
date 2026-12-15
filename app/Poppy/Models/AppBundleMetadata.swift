@@ -5,7 +5,7 @@ import Foundation
 nonisolated enum AppBundleMetadata {
     /// Read the current files without loading code. Bundle(url:) can keep returning the
     /// first metadata it saw for a path, even after an incomplete download finishes.
-    static func executableURL(in appURL: URL) -> URL? {
+    static func applicationInfo(in appURL: URL) -> [String: Any]? {
         let files = FileManager.default
         guard
             appURL.pathExtension.lowercased() == "app",
@@ -14,12 +14,23 @@ nonisolated enum AppBundleMetadata {
             let info = CFBundleCopyInfoDictionaryForURL(appURL as CFURL) as? [String: Any], !info.isEmpty,
             info["CFBundlePackageType"] == nil || info["CFBundlePackageType"] as? String == "APPL"
         else { return nil }
+        return info
+    }
 
+    /// An unverified path for observing an incomplete copy. Never use this to validate an app.
+    static func expectedExecutableURL(in appURL: URL) -> URL? {
+        guard let info = applicationInfo(in: appURL) else { return nil }
+        let files = FileManager.default
         let name = info["CFBundleExecutable"] as? String ?? appURL.deletingPathExtension().lastPathComponent
         guard !name.isEmpty, !name.contains("/"), !name.utf8.contains(0) else { return nil }
         let hasContents = files.fileExists(atPath: appURL.appendingPathComponent("Contents/Info.plist").path)
         let directory = hasContents ? appURL.appendingPathComponent("Contents/MacOS", isDirectory: true) : appURL
-        let executable = directory.appendingPathComponent(name, isDirectory: false).resolvingSymlinksInPath()
+        return directory.appendingPathComponent(name, isDirectory: false)
+    }
+
+    static func executableURL(in appURL: URL) -> URL? {
+        guard let executable = expectedExecutableURL(in: appURL)?.resolvingSymlinksInPath() else { return nil }
+        let files = FileManager.default
 
         // Relative links inside the bundle can work. Links back to a download or
         // mounted image will break as soon as the installer is cleaned up.
