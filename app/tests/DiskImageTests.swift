@@ -261,7 +261,7 @@ struct DiskImageTests {
         } catch InstallServiceError.noAppFound where scenario == .noApp {
         } catch InstallServiceError.cancelled where [.cancelledCheck, .cancelled, .stalled].contains(scenario) {
         } catch Shell.Failure.timedOut where [.interrupted, .lateMount, .interruptedReuse].contains(scenario) {
-        } catch let error as DiskImageService.CleanupFailure where [.cleanupFailure, .incompleteDetach].contains(scenario) {
+        } catch let error as InstallCleanupFailure where [.cleanupFailure, .incompleteDetach].contains(scenario) {
             let expected = scenario == .cleanupFailure
                 ? InstallServiceError.noAppFound.localizedDescription
                 : Shell.Failure.timedOut("hdiutil").localizedDescription

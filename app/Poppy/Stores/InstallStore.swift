@@ -501,11 +501,15 @@ final class InstallStore: ObservableObject {
             } catch where Self.isCancellation(error) {
                 finishProgress(for: job)
                 addDiagnosticLog("Install cancelled for \(job.sourceURL.lastPathComponent)")
+                let warning = (error as? InstallCleanupFailure)?.warning
+                if let warning {
+                    addDiagnosticLog("Install cleanup warning for \(job.sourceURL.lastPathComponent): \(warning)")
+                }
                 addRecord(
                     appName: job.displayName,
                     sourceName: job.sourceURL.lastPathComponent,
                     result: .cancelled,
-                    detail: "Install cancelled"
+                    detail: warning.map { "Install cancelled. \($0)" } ?? "Install cancelled"
                 )
                 shouldAdvance = currentJob?.id == jobID
             } catch {
@@ -543,10 +547,11 @@ final class InstallStore: ObservableObject {
     }
 
     private static func isCancellation(_ error: Error) -> Bool {
-        if error is CancellationError {
+        let cause = (error as? InstallCleanupFailure)?.cause ?? error
+        if cause is CancellationError {
             return true
         }
-        if case .cancelled = error as? InstallServiceError {
+        if case .cancelled = cause as? InstallServiceError {
             return true
         }
         return false
@@ -808,7 +813,8 @@ final class InstallStore: ObservableObject {
     }
 
     private func notificationFailureDescription(for error: Error) -> String {
-        guard let installError = error as? InstallServiceError else {
+        let cause = (error as? InstallCleanupFailure)?.cause ?? error
+        guard let installError = cause as? InstallServiceError else {
             return "Install could not finish."
         }
 
@@ -835,6 +841,8 @@ final class InstallStore: ObservableObject {
     }
 
     private func shouldRetryInstallReadinessError(_ error: Error) -> Bool {
+        // Don't unwrap a cleanup failure here. A retry could leave more
+        // partial extractions or mounts while the first one is still present.
         guard let installError = error as? InstallServiceError else {
             return false
         }

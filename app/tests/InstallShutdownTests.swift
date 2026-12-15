@@ -26,9 +26,9 @@ private nonisolated final class StagingFileManager: FileManager, @unchecked Send
         return staging
     }
 
-    override func removeItem(at url: URL) throws {
-        if url == staging { pause(at: .cleanup) }
-        try super.removeItem(at: url)
+    func clearTemporaryDirectory(_ directory: Int32) throws {
+        pause(at: .cleanup)
+        try InstallService.removeTemporaryContents(directory)
     }
 
     private func pause(at current: Phase) {
@@ -110,7 +110,9 @@ struct InstallShutdownTests {
         for switchFolder in [false, true] {
             defaults.set(downloads.path, forKey: "watchedFolderPath")
             let staging = StagingFileManager(in: root)
-            let installer = InstallService(fileManager: staging, runningAppURLs: { [] })
+            let installer = InstallService(
+                fileManager: staging, runningAppURLs: { [] }, clearTemporaryDirectory: staging.clearTemporaryDirectory
+            )
             let store = InstallStore(defaults: defaults, modelContext: nil, installer: installer) { _ in
                 preconditionFailure("A stale menu must not delete an installer during shutdown")
             }

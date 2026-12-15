@@ -1,7 +1,9 @@
 import Darwin
 import Foundation
+import Synchronization
 
 private nonisolated final class TestFileManager: FileManager, @unchecked Sendable {
+    static let stagingDirectories = Mutex<[URL]>([])
     private let testTrash: URL?
     private let failReplacement: Bool
     private let removeAfterReplacement: URL?
@@ -21,7 +23,11 @@ private nonisolated final class TestFileManager: FileManager, @unchecked Sendabl
         if directory == .itemReplacementDirectory, url.map({ fileExists(atPath: $0.path) }) != true {
             throw CocoaError(.fileNoSuchFile)
         }
-        return try super.url(for: directory, in: domain, appropriateFor: url, create: shouldCreate)
+        let allocated = try super.url(for: directory, in: domain, appropriateFor: url, create: shouldCreate)
+        if directory == .itemReplacementDirectory {
+            Self.stagingDirectories.withLock { $0.append(allocated) }
+        }
+        return allocated
     }
 
     override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
@@ -75,6 +81,8 @@ struct InstallServiceTests {
         try await testDeferredBackupCleanup(in: root)
         try await testDestinationIdentity(in: root)
         try await testNestedChanges(in: root)
+        let leftovers = TestFileManager.stagingDirectories.withLock { $0 }.filter { files.fileExists(atPath: $0.path) }
+        try expect(leftovers.isEmpty, "Staging folders were left behind at \(leftovers.map(\.path))")
     }
 
     private static func testStaging(in root: URL) async throws {
