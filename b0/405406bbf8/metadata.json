@@ -1,0 +1,43 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "b0405406bbf8",
+  "strategy": "manual-commit",
+  "branch": "feat/coordinate-archive-deletion",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/Poppy/Views/FloatingInstallPanelView.swift",
+    "app/tests/ArchiveDeletionTests.swift",
+    "app/tests/InstallStoreTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/b0/405406bbf8/0/metadata.json",
+      "transcript": "/b0/405406bbf8/0/full.jsonl",
+      "compact_transcript": "/b0/405406bbf8/0/transcript.jsonl",
+      "content_hash": "/b0/405406bbf8/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 36509,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 6009136,
+    "output_tokens": 12280,
+    "api_call_count": 33
+  },
+  "redaction": {
+    "replacements": 5340,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 5340,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
