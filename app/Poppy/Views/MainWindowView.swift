@@ -393,7 +393,7 @@ struct MainWindowView: View {
     private func openApp(for item: AppItem) {
         guard item.canOpen else { return }
         if let appURL = item.appURL {
-            store.openApp(at: appURL)
+            store.openApp(at: appURL, expectedBundleIdentifier: item.installedBundleIdentifier)
         } else if let installableItem = installableItem(for: item) {
             store.openApp(installableItem)
         }

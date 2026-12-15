@@ -13,6 +13,7 @@ final class InstallRecord {
     var appName: String
     var sourceName: String
     var sourceKey: String?
+    var bundleIdentifier: String?
     var appURLString: String?
     var date: Date
     var resultRawValue: String
@@ -32,6 +33,7 @@ final class InstallRecord {
         appName: String,
         sourceName: String,
         sourceKey: String? = nil,
+        bundleIdentifier: String? = nil,
         appURL: URL?,
         date: Date,
         result: Result,
@@ -41,6 +43,7 @@ final class InstallRecord {
         self.appName = appName
         self.sourceName = sourceName
         self.sourceKey = sourceKey
+        self.bundleIdentifier = bundleIdentifier
         self.appURLString = appURL?.path
         self.date = date
         self.resultRawValue = result.rawValue

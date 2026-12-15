@@ -106,15 +106,94 @@ struct InstalledApplicationTests {
         await store.applicationScan?.value
         precondition(obsolete?.isCancelled == true)
         precondition(store.readyItems.count == 2 && store.installedItems.isEmpty && !store.isWatching)
+        try await testBundleIdentity(in: root)
         print("Installed application tests passed")
     }
 
-    private static func makeApp(_ name: String, in folder: URL) throws -> URL {
+    private static func testBundleIdentity(in root: URL) async throws {
+        let downloads = root.appendingPathComponent("Tagged downloads", isDirectory: true)
+        let destination = root.appendingPathComponent("Tagged apps", isDirectory: true)
+        let identifier = "com.example.Tagged"
+        _ = try makeApp("Tagged", in: downloads, identifier: identifier)
+        let store = InstallStore(
+            defaults: FixtureDefaults(downloads, destination), modelContext: nil,
+            installer: InstallService(runningAppURLs: { [] })
+        )
+        func refresh() async {
+            store.setWatchedFolder(downloads)
+            await store.folderScan?.value
+            await store.applicationScan?.value
+        }
+        await refresh()
+        guard let installer = store.readyItems.first else { preconditionFailure("Missing tagged test bundle") }
+        store.installNow(installer)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.records.isEmpty && .now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await store.folderScan?.value
+        await store.applicationScan?.value
+        guard let record = store.records.first, record.result == .success, let app = record.appURL,
+              let cleanup = store.installedItems.first else { preconditionFailure("Missing installed fixture") }
+        precondition(record.bundleIdentifier == identifier && record.sourceKey != nil)
+        precondition(store.currentJob?.installedBundleIdentifier == identifier)
+        precondition(AppItem(installableItem: cleanup).installedBundleIdentifier == identifier)
+        precondition(AppItem(installRecord: record).installedBundleIdentifier == identifier)
+
+        // A legacy success must not provide a way around the known identity.
+        let alias = root.appendingPathComponent("Tagged alias", isDirectory: false)
+        try files.createSymbolicLink(at: alias, withDestinationURL: destination)
+        let legacy = InstallRecord(
+            appName: record.appName, sourceName: record.sourceName, sourceKey: record.sourceKey,
+            appURL: alias.appendingPathComponent("Tagged.app", isDirectory: true),
+            date: .distantPast, result: .success, detail: ""
+        )
+        store.records.append(legacy)
+        var launched = [URL]()
+        // Rewrite only the metadata. The app's directory identity has not changed.
+        _ = try makeApp("Tagged", in: destination, identifier: "com.example.Unrelated")
+        precondition(InstallerInventory.validApplication(at: app, expectedBundleIdentifier: identifier) == nil)
+        await store.openInstalledApp { launched.append($0) }?.value
+        await store.applicationScan?.value
+        precondition(launched.isEmpty && store.currentJob == nil)
+        precondition(store.readyItems.count == 1 && store.installedRecordItems.isEmpty)
+        await refresh()
+        precondition(store.readyItems.count == 1 && store.installedRecordItems.isEmpty)
+
+        // A normal updater can replace the entire directory between drawing a
+        // row and clicking Open. Bundle identifiers compare case-insensitively.
+        _ = try makeApp("Tagged", in: destination, identifier: identifier)
+        await refresh()
+        precondition(store.installedItems.count == 1)
+        try files.moveItem(at: app, to: root.appendingPathComponent("Old tagged.app"))
+        _ = try makeApp("Tagged", in: destination, identifier: identifier.lowercased())
+        await store.openApp(at: app, expectedBundleIdentifier: cleanup.installedBundleIdentifier) {
+            launched.append($0)
+        }.value
+        precondition(launched == [app.resolvingSymlinksInPath()])
+        try files.moveItem(at: downloads, to: root.appendingPathComponent("Archived downloads"))
+        await refresh()
+        precondition(store.installedRecordItems == [AppItem(installRecord: record)])
+
+        let padded = " \(identifier) "
+        _ = try makeApp("Tagged", in: destination, identifier: padded)
+        precondition(AppBundleMetadata.validatedApplication(in: app)?.bundleIdentifier == padded)
+        precondition(InstallerInventory.validApplication(at: app, expectedBundleIdentifier: identifier) == nil)
+        _ = try makeApp("Tagged", in: destination, identifier: "  ")
+        precondition(AppBundleMetadata.validatedApplication(in: app)?.bundleIdentifier == nil)
+        await store.openApp(at: app, expectedBundleIdentifier: record.bundleIdentifier) { launched.append($0) }.value
+        await store.applicationScan?.value
+        precondition(launched.count == 1 && store.installedRecordItems.isEmpty)
+        precondition(store.records.count == 2 && legacy.bundleIdentifier == nil)
+    }
+
+    private static func makeApp(_ name: String, in folder: URL, identifier: String? = nil) throws -> URL {
         let app = folder.appendingPathComponent(name + ".app", isDirectory: true)
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         let executable = contents.appendingPathComponent("MacOS/" + name)
         try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": name]
+        var info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": name]
+        info["CFBundleIdentifier"] = identifier
         try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
         try Data("inert".utf8).write(to: executable)
@@ -131,6 +210,11 @@ private nonisolated final class FixtureDefaults: UserDefaults, @unchecked Sendab
         super.init(suiteName: UUID().uuidString)!
     }
 
+    override func object(forKey key: String) -> Any? {
+        if let path = paths[key] { return path }
+        return false
+    }
+    override func bool(forKey key: String) -> Bool { false }
     override func string(forKey key: String) -> String? { paths[key] }
     override func stringArray(forKey key: String) -> [String]? { nil }
     override func set(_ value: Any?, forKey key: String) { preconditionFailure("Unexpected preference write") }

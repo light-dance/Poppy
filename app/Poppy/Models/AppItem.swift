@@ -14,6 +14,7 @@ struct AppItem: Identifiable, Equatable {
     let fileName: String
     let fileURL: URL?
     let appURL: URL?
+    let installedBundleIdentifier: String?
     let kind: InstallableKind
     let state: State
     let createdDate: Date?
@@ -27,6 +28,7 @@ struct AppItem: Identifiable, Equatable {
         fileName: String,
         fileURL: URL?,
         appURL: URL?,
+        installedBundleIdentifier: String? = nil,
         kind: InstallableKind,
         state: State,
         createdDate: Date?,
@@ -39,6 +41,7 @@ struct AppItem: Identifiable, Equatable {
         self.fileName = fileName
         self.fileURL = fileURL
         self.appURL = appURL
+        self.installedBundleIdentifier = installedBundleIdentifier
         self.kind = kind
         self.state = state
         self.createdDate = createdDate
@@ -84,6 +87,7 @@ struct AppItem: Identifiable, Equatable {
             fileName: item.url.lastPathComponent,
             fileURL: item.url,
             appURL: appURL,
+            installedBundleIdentifier: item.installedBundleIdentifier,
             kind: item.kind,
             state: state,
             createdDate: createdDate,
@@ -102,6 +106,7 @@ struct AppItem: Identifiable, Equatable {
             fileName: record.sourceName,
             fileURL: nil,
             appURL: record.appURL,
+            installedBundleIdentifier: record.bundleIdentifier,
             kind: kind ?? .diskImage,
             state: .installedCleanedUp(appURL: record.appURL),
             createdDate: record.date,
