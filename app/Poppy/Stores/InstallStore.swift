@@ -758,7 +758,7 @@ final class InstallStore: ObservableObject {
         let item = installableItems[index]
         if result?.sourceCleanup == .trashed {
             installableItems.remove(at: index)
-        } else if let result, result.sourceKey == item.snapshot.historyKey(for: item.kind) {
+        } else if let result, result.sourceKey == item.snapshot.historyKey(for: item.kind, contents: item.bundleFingerprint) {
             installableItems[index].status = .installed(appURL: result.appURL, installedAt: Date())
         } else {
             installableItems[index].status = .ready

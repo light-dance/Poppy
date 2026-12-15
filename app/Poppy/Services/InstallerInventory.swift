@@ -51,7 +51,7 @@ nonisolated struct InstallerInventory: Sendable {
             let date = (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate
                 ?? snapshot.identity.creationDate
             let status = installedStatus(
-                for: url, snapshot: snapshot, kind: kind, installerDate: date,
+                for: url, snapshot: snapshot, kind: kind, bundle: bundle, installerDate: date,
                 history: history[url.lastPathComponent] ?? [], destination: destination
             )
             items.append(InstallableItem(
@@ -68,12 +68,12 @@ nonisolated struct InstallerInventory: Sendable {
 
     private static func installedStatus(
         for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind,
-        installerDate: Date, history: [Installation], destination: URL
+        bundle: AppBundleFingerprint?, installerDate: Date, history: [Installation], destination: URL
     ) -> InstallableItem.Status {
         if !history.isEmpty {
             // Older rows have no key. Preserve them in history without marking
             // a new download with the same name as safe for cleanup.
-            let key = snapshot.historyKey(for: kind)
+            let key = snapshot.historyKey(for: kind, contents: bundle)
             for record in history where record.key == key {
                 let app = URL(fileURLWithPath: record.path, isDirectory: true)
                 if AppBundleMetadata.executableURL(in: app) != nil {

@@ -185,7 +185,10 @@ nonisolated final class InstallService: Sendable {
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
-                return InstallResult(appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind))
+                return InstallResult(
+                    appURL: sourceURL, warnings: [],
+                    sourceKey: source.snapshot.historyKey(for: kind, contents: source.appContents)
+                )
             }
 
             // Check the nearest existing parent before ensureWritable creates anything
@@ -215,7 +218,7 @@ nonisolated final class InstallService: Sendable {
             result = try await installZipArchive(source, installDirectory: installDirectory, progress: progress)
         }
 
-        result.sourceKey = source.snapshot.historyKey(for: kind)
+        result.sourceKey = source.snapshot.historyKey(for: kind, contents: source.appContents)
         // The app is committed. Never delete a new download that reused this path
         // during the copy, extraction, unmount or the final progress callback.
         guard shouldCleanUp, !Task.isCancelled else { return result }
