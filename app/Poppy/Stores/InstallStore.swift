@@ -246,6 +246,7 @@ final class InstallStore: ObservableObject {
             .first
 
         if let latestInstallable {
+            scanWatchedFolder()
             handleDetectedInstallable(latestInstallable)
         }
     }
@@ -282,7 +283,7 @@ final class InstallStore: ObservableObject {
             let insertIndex = queuedJobs.firstIndex { $0.approvalBehavior != .startImmediately } ?? queuedJobs.endIndex
             queuedJobs.insert(job, at: insertIndex)
             addDiagnosticLog("Queued install for \(sourceURL.lastPathComponent)")
-            scanWatchedFolder()
+            showProgress(for: job, step: "Waiting to install")
             return
         }
 
@@ -309,13 +310,15 @@ final class InstallStore: ObservableObject {
             try trashInstaller(item.url)
             removeHiddenInstallable(item.url)
             removePendingJobs(for: item.url)
+            installableItems.removeAll { $0.id == item.id }
+            hiddenInstallableItems.removeAll { $0.id == item.id }
             addRecord(
                 appName: item.displayName,
                 sourceName: item.url.lastPathComponent,
                 result: .success,
                 detail: "Moved installer to Trash"
             )
-            scanWatchedFolder()
+            scheduleMetadataRefresh()
         } catch {
             addRecord(
                 appName: item.displayName,
@@ -406,7 +409,7 @@ final class InstallStore: ObservableObject {
         let installDirectory = installFolderURL
         let deleteAfterInstall = DeleteAfterInstall.isEnabled(in: defaults)
         addDiagnosticLog("Starting install for \(job.sourceURL.lastPathComponent)")
-        scanWatchedFolder()
+        showProgress(for: installingJob, step: "Preparing")
 
         activeInstallTask?.cancel()
         activeInstallTask = Task {
@@ -507,6 +510,7 @@ final class InstallStore: ObservableObject {
                     deleteAfterInstall: deleteAfterInstall,
                     expectedSourceIdentity: job.sourceIdentity
                 ) { [weak self] message in
+                    guard !Task.isCancelled else { return }
                     self?.updateJob(job.id, state: .installing(message))
                 }
             } catch {
@@ -587,6 +591,7 @@ final class InstallStore: ObservableObject {
             // detection also supersedes a negative list result from an incomplete download.
             zipInspections.removeValue(forKey: sourceURL)?.task.cancel()
             zipInstallableCache[sourceURL] = ZipInstallableCacheEntry(fingerprint: snapshot, containsApp: true)
+            scheduleMetadataRefresh()
         }
         queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
         if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
@@ -605,7 +610,6 @@ final class InstallStore: ObservableObject {
             state: .awaitingApproval,
             approvalBehavior: approvalBehavior
         )
-        scanWatchedFolder()
         // A folder switch clears the old prompt immediately, but its cancelled task
         // can still own the install slot. Wait until approval can actually proceed.
         if currentJob == nil && activeInstallJobID == nil {
@@ -687,10 +691,24 @@ final class InstallStore: ObservableObject {
     }
 
     private func updateJob(_ jobID: UUID, state: InstallJob.State) {
-        guard var job = currentJob, job.id == jobID else { return }
+        guard var job = currentJob, job.id == jobID, job.state != state else { return }
         job.state = state
         currentJob = job
-        scanWatchedFolder()
+        if case .installing(let step) = state {
+            showProgress(for: job, step: step)
+        }
+    }
+
+    private func showProgress(for job: InstallJob, step: String) {
+        // The source and its metadata were already read by the folder scan. Do
+        // not enumerate Downloads again for each progress callback or queued job.
+        if let index = installableItems.firstIndex(where: {
+            $0.url == job.sourceURL && $0.snapshot.identity == job.sourceIdentity
+        }) {
+            installableItems[index].status = .installing(step, startedAt: job.startedAt)
+        } else {
+            scheduleMetadataRefresh()
+        }
     }
 
     private func notificationFailureDescription(for error: Error) -> String {
@@ -748,7 +766,6 @@ final class InstallStore: ObservableObject {
         job.appName = appName
         job.state = state
         currentJob = job
-        scanWatchedFolder()
     }
 
     private func addRecord(

@@ -49,7 +49,7 @@ struct InstallableItem: Identifiable, Equatable {
     let url: URL
     let snapshot: InstallerFileSnapshot
     let kind: InstallableKind
-    let status: Status
+    var status: Status
     let metadataDate: Date?
     let sizeBytes: Int64?
 

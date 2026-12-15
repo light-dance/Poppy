@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftData
 
 @main
@@ -39,6 +40,7 @@ struct InstallStoreTests {
         try testPendingCleanup(in: root, defaults: defaults)
         try await testKeptInstaller(in: root, defaults: defaults)
         try await testDelayedDetection(in: root, defaults: defaults)
+        try testDetectionBurst(in: root, defaults: defaults)
         try await testZipRefresh(in: root, defaults: defaults)
     }
 
@@ -188,6 +190,30 @@ struct InstallStoreTests {
                 try expect(store.currentJob == nil, "Delayed detection prompted twice for the same download")
             }
         }
+    }
+
+    private static func testDetectionBurst(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Burst", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        for index in 0..<20 {
+            try Data([1]).write(to: folder.appendingPathComponent("Download-\(index).dmg"))
+        }
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.start()
+        defer { store.stop() }
+        var listChanges = 0
+        let observation = store.$installableItems.dropFirst().sink { _ in listChanges += 1 }
+        defer { observation.cancel() }
+        let sources = store.readyItems
+        try expect(sources.count == 20, "Missing burst fixtures")
+        for item in sources { store.didDetectInstaller(item.url) }
+        try expect(listChanges == 0, "Detection republished the whole list for an unchanged folder")
+        for item in sources {
+            try expect(store.currentJob?.sourceURL == item.url, "Batching changed the approval queue")
+            store.cancelCurrentInstall()
+        }
+        try expect(store.currentJob == nil, "Duplicate prompt after the burst")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
