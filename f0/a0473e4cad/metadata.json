@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "f0a0473e4cad",
+  "strategy": "manual-commit",
+  "branch": "feat/nested-app-change-guard",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/AppBundleFingerprint.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/f0/a0473e4cad/0/metadata.json",
+      "transcript": "/f0/a0473e4cad/0/full.jsonl",
+      "compact_transcript": "/f0/a0473e4cad/0/transcript.jsonl",
+      "content_hash": "/f0/a0473e4cad/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 9974,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 868986,
+    "output_tokens": 3497,
+    "api_call_count": 5
+  },
+  "redaction": {
+    "replacements": 621,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 621,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
