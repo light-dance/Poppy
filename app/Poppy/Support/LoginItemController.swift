@@ -7,14 +7,30 @@ nonisolated protocol LoginItemService {
     func unregister() throws
 }
 
-extension SMAppService: LoginItemService {}
+// Resolve ServiceManagement on the login actor, including on SDKs that infer
+// main-actor isolation for a default argument using the imported service.
+private nonisolated struct MainAppLoginItem: LoginItemService {
+    var status: SMAppService.Status { SMAppService.mainApp.status }
+
+    func register() throws {
+        try SMAppService.mainApp.register()
+    }
+
+    func unregister() throws {
+        try SMAppService.mainApp.unregister()
+    }
+}
 
 // ServiceManagement calls are synchronous. Keep them serialized and off the main actor.
 actor LoginItemController {
     static let launchAtLoginKey = "launchAtLogin"
     private let service: any LoginItemService
 
-    init(service: sending any LoginItemService = SMAppService.mainApp) {
+    init() {
+        service = MainAppLoginItem()
+    }
+
+    init(service: sending any LoginItemService) {
         self.service = service
     }
 
