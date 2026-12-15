@@ -22,11 +22,13 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
-        checkStalledSchedule()
+        checkStalledSchedule(in: root)
+        async let freshDownload: Void = checkNewStall(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
+        try await freshDownload
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -89,7 +91,7 @@ struct DownloadsWatcherTests {
         precondition(detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"])
     }
 
-    private static func checkStalledSchedule() {
+    private static func checkStalledSchedule(in root: URL) {
         var files = DownloadsWatcher.StalledSchedule()
         var mixed = DownloadsWatcher.StalledSchedule()
         // Pending apps should not force expensive checks on unrelated, idle archives.
@@ -98,38 +100,81 @@ struct DownloadsWatcherTests {
             while true {
                 precondition((1...2).contains(mixed.delay), "A delayed executable inherited the file backoff")
                 elapsed += mixed.delay
-                let checksFiles = mixed.beginCheck()
+                let checksFiles = mixed.beginCheck().allFiles
                 mixed.advance(needsScan: false, pendingApps: true)
                 if checksFiles { break }
             }
             precondition(elapsed == files.delay, "A pending app changed the archive retry interval")
-            let checksFiles = files.beginCheck()
+            let checksFiles = files.beginCheck().allFiles
             precondition(checksFiles)
             files.advance(needsScan: false, pendingApps: false)
         }
 
-        // A new arrival replaces a long sleep. Further arrivals share the same prompt check.
-        let prompt = DownloadsWatcher.StalledSchedule().delay
-        precondition(files.delay > prompt)
-        let restart = files.shouldRestartForArrival()
-        let restartAgain = files.shouldRestartForArrival()
+        // Check the actual time left, not the original interval, before restarting a sleep.
+        let prompt = DownloadsWatcher.StalledSchedule.prompt
+        let incoming = root.appendingPathComponent("Recent.dmg")
+        let now = ContinuousClock.now
+        let deadline = files.beginSleep(at: now)
+        var almostDue = files
+        let tooLate = almostDue.shouldRestartForArrival(incoming, at: deadline.advanced(by: .seconds(-1)))
+        precondition(!tooLate && almostDue.delay == files.delay)
+        let restart = files.shouldRestartForArrival(incoming, at: now)
+        let restartAgain = files.shouldRestartForArrival(incoming, at: now)
         precondition(restart && !restartAgain && files.delay == prompt)
 
-        // A download joins after this check has taken its snapshot. Do not back off yet.
-        let includesFiles = files.beginCheck()
-        let cancelActive = files.shouldRestartForArrival()
-        files.advance(needsScan: false, pendingApps: false)
-        precondition(includesFiles && !cancelActive && files.delay == prompt)
+        // A download joining after the snapshot gets a prompt check without resetting older files.
+        var duringCheck = DownloadsWatcher.StalledSchedule()
+        let first = duringCheck.beginCheck()
+        let cancelActive = duringCheck.shouldRestartForArrival(incoming)
+        duringCheck.advance(needsScan: false, pendingApps: false)
+        precondition(first.allFiles && !cancelActive && duringCheck.delay == prompt)
+        let followUp = duringCheck.beginCheck()
+        precondition(!followUp.allFiles && followUp.arrivals == [incoming])
 
-        // A regular download arriving during an app-only sleep must join the upcoming check.
-        let nextIncludesFiles = files.beginCheck()
-        precondition(nextIncludesFiles)
+        // A regular download joining an app-only sleep does not force a full archive scan.
+        _ = files.beginCheck()
         files.advance(needsScan: false, pendingApps: true)
-        var noArrival = files
-        let appOnly = !noArrival.beginCheck()
-        let restartShortSleep = files.shouldRestartForArrival()
-        let checksNewDownload = files.beginCheck()
-        precondition(appOnly && !restartShortSleep && checksNewDownload)
+        _ = files.beginSleep(at: now)
+        let restartShortSleep = files.shouldRestartForArrival(incoming, at: now)
+        let brief = files.beginCheck()
+        precondition(!restartShortSleep && !brief.allFiles && brief.arrivals == [incoming])
+        files.advance(needsScan: false, pendingApps: true)
+        let due = files.beginCheck()
+        precondition(due.allFiles && due.arrivals.isEmpty)
+    }
+
+    private static func checkNewStall(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Backoff", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let prompt = Duration.seconds(DownloadsWatcher.StalledSchedule.prompt)
+        var sleeping = false
+        var restarted = false
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            stalledSleep: { deadline in
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                // Skip the initial short waits. Once the older download has backed off, use
+                // real sleeps so only cancellation by a new arrival can prompt an early check.
+                if !sleeping && remaining <= prompt * 2 { return }
+                if sleeping && remaining <= prompt { restarted = true }
+                sleeping = true
+                try await Task.sleep(until: deadline)
+            },
+            onDetected: { url, _ in detected.append(url.lastPathComponent) }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        try Data().write(to: folder.appendingPathComponent("Old.dmg"))
+        try await eventually("Old download never reached the long retry") { sleeping }
+        let recent = folder.appendingPathComponent("Recent.dmg")
+        try Data().write(to: recent)
+        try await eventually("A new stall did not restart the long retry") { restarted }
+        let writer = try FileHandle(forWritingTo: recent)
+        try writer.write(contentsOf: Data([1]))
+        try writer.close()
+        try await eventually("The recent download was missed") { detected == ["Recent.dmg"] }
     }
 
     private static func checkFileSnapshots(in root: URL) throws {
