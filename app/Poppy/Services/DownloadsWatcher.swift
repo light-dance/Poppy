@@ -9,6 +9,7 @@ final class DownloadsWatcher {
     private let readEntry: EntryReader
     private let stalledSleep: @MainActor (ContinuousClock.Instant) async throws -> Void
     private let onDetected: @MainActor (URL, InstallerVersion) -> Void
+    private let onPendingBundleChange: @MainActor (URL, InstallerVersion) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
 
@@ -48,6 +49,7 @@ final class DownloadsWatcher {
             try await Task.sleep(until: $0, tolerance: .milliseconds(250))
         },
         onDetected: @escaping @MainActor (URL, InstallerVersion) -> Void,
+        onPendingBundleChange: @escaping @MainActor (URL, InstallerVersion) -> Void = { _, _ in },
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
@@ -55,6 +57,7 @@ final class DownloadsWatcher {
         self.readEntry = readEntry
         self.stalledSleep = stalledSleep
         self.onDetected = onDetected
+        self.onPendingBundleChange = onPendingBundleChange
         self.onChanged = onChanged
         self.onLog = onLog
     }
@@ -515,7 +518,8 @@ final class DownloadsWatcher {
     }
 
     private nonisolated struct StalledDownload: Equatable, Sendable {
-        let file: InstallerFileSnapshot
+        let version: InstallerVersion
+        var file: InstallerFileSnapshot { version.file }
         let components: [PendingComponent]
         let archiveFooter: Data?
         enum Reason { case unfinished, pendingApproval, invalidated }
@@ -530,8 +534,8 @@ final class DownloadsWatcher {
 
     // A paused write can look complete until after the prompt appears. Check only the
     // specific version awaiting a decision, never a startup file or a declined installer.
-    func monitorPendingApproval(at url: URL, file: InstallerFileSnapshot) {
-        watchForResume(url, file: file, components: [], archiveFooter: nil, reason: .pendingApproval)
+    func monitorPendingApproval(at url: URL, version: InstallerVersion) {
+        watchForResume(url, version: version, components: [], archiveFooter: nil, reason: .pendingApproval)
     }
 
     func stopMonitoringApproval(at url: URL, matching identity: InstallerFileSnapshot.Identity? = nil) {
@@ -548,11 +552,11 @@ final class DownloadsWatcher {
     }
 
     private func watchForResume(
-        _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?,
+        _ url: URL, version: InstallerVersion, components: [PendingComponent], archiveFooter: Data?,
         reason: StalledDownload.Reason = .unfinished
     ) {
         stalledDownloads[url] = StalledDownload(
-            file: file, components: components, archiveFooter: archiveFooter, reason: reason
+            version: version, components: components, archiveFooter: archiveFooter, reason: reason
         )
         updateStalledChecks(arrival: url)
     }
@@ -582,6 +586,12 @@ final class DownloadsWatcher {
                 // A completed executable or archive can leave the outer file metadata unchanged.
                 for url in updates.resumed where self.stalledDownloads[url] == files[url] {
                     guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
+                    if stalled.reason == .pendingApproval {
+                        // A removed executable may keep this app incomplete indefinitely.
+                        // Retire its old prompt before waiting for a settled replacement.
+                        self.onPendingBundleChange(url, stalled.version)
+                        guard !Task.isCancelled else { return }
+                    }
                     self.waitUntilReady(url, identity: stalled.file.identity)
                 }
                 if self.stalledDownloads.isEmpty {
@@ -608,6 +618,12 @@ final class DownloadsWatcher {
             guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
             if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
+            } else if stalled.reason == .pendingApproval, let expected = stalled.version.contents {
+                // A nested write can leave the package root unchanged. Only pending apps
+                // take part in these serialized, backed-off metadata walks.
+                if let current = await AppBundleActivity.shared.fingerprint(at: url), current != expected {
+                    resumed.append(url)
+                }
             } else if stalled.incompleteApp,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
                       (check.allFiles && AppBundleMetadata.executableURL(in: url) != nil) {
@@ -642,7 +658,8 @@ final class DownloadsWatcher {
                     let components = sample.file.isDirectory ? await PendingComponent.observe(in: url) : []
                     guard !Task.isCancelled else { return }
                     self?.watchForResume(
-                        url, file: sample.file, components: components, archiveFooter: archiveFooter
+                        url, version: InstallerVersion(file: sample.file, contents: nil),
+                        components: components, archiveFooter: archiveFooter
                     )
                     return
                 }

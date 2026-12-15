@@ -124,6 +124,9 @@ final class InstallStore: ObservableObject {
             onDetected: { [weak self] sourceURL, version in
                 self?.didDetectInstaller(sourceURL, inspected: version.file, contents: version.contents)
             },
+            onPendingBundleChange: { [weak self] url, version in
+                self?.invalidatePendingBundle(at: url, version: version)
+            },
             onChanged: { [weak self] in
                 self?.removeJobsForMissingInstallers()
                 self?.scanWatchedFolder(afterFileEvent: true)
@@ -835,7 +838,7 @@ final class InstallStore: ObservableObject {
             approvalBehavior: approvalBehavior
         )
         if monitorChanges {
-            watcher?.monitorPendingApproval(at: sourceURL, file: snapshot)
+            watcher?.monitorPendingApproval(at: sourceURL, version: version)
         } else {
             watcher?.stopMonitoringApproval(at: sourceURL)
         }
@@ -887,6 +890,15 @@ final class InstallStore: ObservableObject {
             return false
         }
         return true
+    }
+
+    private func invalidatePendingBundle(at url: URL, version: InstallerVersion) {
+        func stale(_ job: InstallJob) -> Bool {
+            job.state == .awaitingApproval && job.sourceURL == url && job.sourceVersion == version
+        }
+        queuedJobs.removeAll { stale($0) }
+        if let currentJob, stale(currentJob) { advanceToNextJob() }
+        scheduleMetadataRefresh()
     }
 
     private func hasCurrentPendingVersion(_ job: InstallJob) -> Bool {
