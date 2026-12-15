@@ -25,12 +25,14 @@ struct DownloadsWatcherTests {
         checkStalledSchedule(in: root)
         async let freshDownload: Void = checkNewStall(in: root)
         async let wake: Void = checkWakeReconciliation(in: root)
+        async let inaccessible: Void = checkUnreadableReconnect(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
         try await freshDownload
         try await wake
+        try await inaccessible
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -239,6 +241,45 @@ struct DownloadsWatcherTests {
         try Data([5]).write(to: replacement.appendingPathComponent("Stopped.dmg"))
         try await Task.sleep(for: .milliseconds(200))
         precondition(log.count == count && detected.count == 4)
+    }
+
+    private static func checkUnreadableReconnect(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Read failure", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        let handled = folder.appendingPathComponent("Handled.dmg")
+        var detected: [String] = []
+        var changes = 0
+        var waiting = 0
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onChanged: { changes += 1 },
+            onLog: { if $0.contains("Waiting for watcher folder") { waiting += 1 } }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+        try Data([1]).write(to: handled)
+        try await eventually("No first detection") { detected == ["Handled.dmg"] }
+
+        let unfinished = folder.appendingPathComponent("Pending.dmg")
+        try Data().write(to: unfinished)
+        try await eventually("The pending download was not seen") { changes >= 2 }
+        let notifications = changes
+        // A directory can still open for events when its contents cannot be listed.
+        try files.setAttributes([.posixPermissions: 0o100], ofItemAtPath: folder.path)
+        watcher.reconcileAfterWake()
+        try await eventually("Failed folder read did not enter backoff") { waiting == 1 }
+        try await Task.sleep(for: .milliseconds(350))
+        precondition(changes == notifications && waiting == 1, "An unreadable folder was treated as empty")
+
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        try Data([2]).write(to: unfinished)
+        try Data([3]).write(to: folder.appendingPathComponent("While away.dmg"))
+        try await eventually("Recovery lost a download or repeated the old prompt") {
+            detected.sorted() == ["Handled.dmg", "Pending.dmg", "While away.dmg"]
+        }
     }
 
     private static func checkFileSnapshots(in root: URL) throws {
