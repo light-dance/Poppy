@@ -58,11 +58,13 @@ nonisolated struct InstallableItem: Identifiable, Equatable, Sendable {
         didSet {
             if case .installed = status { return }
             installedBundleIdentifier = nil
+            installedIdentity = nil
         }
     }
     let metadataDate: Date?
     let sizeBytes: Int64?
     var installedBundleIdentifier: String? = nil
+    var installedIdentity: InstallerFileSnapshot.Identity? = nil
 
     var displayName: String {
         url.deletingPathExtension().lastPathComponent

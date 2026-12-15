@@ -3,8 +3,16 @@ import Foundation
 
 nonisolated enum ZipArchiveInspector {
     /// Return the path of the outermost app, preferring the actual app to an accompanying uninstaller.
-    @concurrent
     static func findAppEntry(in zipURL: URL, extractingTo directory: URL? = nil) async throws -> String? {
+        try await appEntries(in: zipURL, extractingTo: directory, onlyPreferred: true).first
+    }
+
+    /// The watcher only needs the preferred name. Installation must also be able
+    /// to skip a placeholder whose Info.plist has no usable matching executable.
+    @concurrent
+    static func appEntries(
+        in zipURL: URL, extractingTo directory: URL? = nil, onlyPreferred: Bool = false
+    ) async throws -> [String] {
         try Task.checkCancellation()
         // zipinfo treats brackets and other characters in an archive path as wildcards.
         // Pass the actual file on stdin and list only bundle metadata, even for very large apps.
@@ -16,7 +24,7 @@ nonisolated enum ZipArchiveInspector {
         try Task.checkCancellation()
         // No matching files, or a valid empty ZIP, are both final answers.
         if listing.status == 11 || (listing.status == 1 && listing.output.hasPrefix("Empty zipfile.")) {
-            return nil
+            return []
         }
         try checkStatus(listing)
 
@@ -44,14 +52,21 @@ nonisolated enum ZipArchiveInspector {
         let volume = try? extractionDirectory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
         let ignoresCase = volume?.volumeSupportsCaseSensitiveNames == false
         var best: AppEntry?
+        var entries: [String: AppEntry] = [:]
         for line in listing.output.split(separator: "\n") {
             try Task.checkCancellation()
             guard let entry = escaped ? unescapePath(line) : line,
                   let candidate = AppEntry(entry, ignoresCase: ignoresCase) else { continue }
+            if !onlyPreferred, entries[candidate.path] == nil { entries[candidate.path] = candidate }
             if let current = best, !candidate.isPreferred(over: current) { continue }
             best = candidate
         }
-        return best?.path
+        guard let best else { return [] }
+        if onlyPreferred || entries.count == 1 { return [best.path] }
+        // Never substitute an accompanying uninstaller for an incomplete app.
+        return entries.values.filter { $0.isUninstaller == best.isUninstaller }
+            .sorted { $0.isPreferred(over: $1) }
+            .map(\.path)
     }
 
     /// FAT volumes derive change time from modification time. Filling a preallocated ZIP and
@@ -156,7 +171,8 @@ nonisolated enum ZipArchiveInspector {
         func isPreferred(over other: Self) -> Bool {
             if isUninstaller != other.isUninstaller { return !isUninstaller }
             if depth != other.depth { return depth < other.depth }
-            return path.localizedStandardCompare(other.path) == .orderedAscending
+            let order = path.localizedStandardCompare(other.path)
+            return order == .orderedSame ? path < other.path : order == .orderedAscending
         }
     }
 }

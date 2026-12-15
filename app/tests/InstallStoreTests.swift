@@ -142,12 +142,16 @@ struct InstallStoreTests {
         await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
         try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        var selections = [InstallableItem]()
+        store.performReadyMenuAction(for: item) { selections.append($0) }
+        try expect(selections == [item], "The menu ignored the current Ready item")
         var finishedBeforeRefresh = false
         let progress = store.$records.dropFirst().sink { _ in
             finishedBeforeRefresh = store.installingItems.isEmpty && store.installedItems.count == 1
         }
         defer { progress.cancel() }
         store.installNow(item)
+        store.performReadyMenuAction(for: item) { selections.append($0) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while store.records.isEmpty && .now < deadline {
             try await Task.sleep(for: .milliseconds(20))
@@ -156,6 +160,8 @@ struct InstallStoreTests {
             throw Failure(description: "The success notification did not report the retained installer")
         }
         try expect(finishedBeforeRefresh, "A completed install kept spinning until the next folder scan")
+        store.performReadyMenuAction(for: item) { selections.append($0) }
+        try expect(selections == [item], "A menu action targeted an installing or installed app")
         try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
                    "Expected both the download and installed copy")
         let reloaded = InstallStore(defaults: defaults, modelContext: ModelContext(database))
@@ -494,7 +500,10 @@ struct InstallStoreTests {
         guard let newItem = store.readyItems.first else { throw Failure(description: "Missing replacement") }
         try Data([3, 4]).write(to: source)
         store.cleanup(newItem)
+        store.hide(newItem)
+        await store.folderScan?.value
         try expect(trashed.isEmpty, "Deleted a changed file using a stale menu")
+        try expect(store.hiddenInstallableItems.isEmpty, "A stale menu hid a changed file with the same inode")
 
         let another = folder.appendingPathComponent("Another.dmg")
         try Data([5]).write(to: another)
