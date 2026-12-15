@@ -24,6 +24,7 @@ final class InstallStore: ObservableObject {
     @Published private(set) var watchedFolderURL: URL
     @Published private(set) var installFolderURL: URL
 
+    private var isTerminating = false
     private var queuedJobs: [InstallJob] = []
     private var activeInstallTask: Task<Void, Never>?
     private var activeInstallJobID: UUID?
@@ -38,6 +39,7 @@ final class InstallStore: ObservableObject {
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
+    private let installer: InstallService
     private let trashInstaller: (URL) throws -> Void
 
     private var detectedInstallApprovalBehavior: InstallJob.ApprovalBehavior {
@@ -66,12 +68,14 @@ final class InstallStore: ObservableObject {
     init(
         defaults: UserDefaults,
         modelContext: ModelContext?,
+        installer: InstallService = InstallService(),
         trashInstaller: @escaping (URL) throws -> Void = {
             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
         }
     ) {
         self.defaults = defaults
         self.modelContext = modelContext
+        self.installer = installer
         self.trashInstaller = trashInstaller
 
         if let storedPath = defaults.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
@@ -91,7 +95,7 @@ final class InstallStore: ObservableObject {
     }
 
     func start() {
-        guard watcher == nil else { return }
+        guard !isTerminating, watcher == nil else { return }
         scanWatchedFolder()
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
@@ -116,6 +120,20 @@ final class InstallStore: ObservableObject {
         watcher = nil
         manualSelections.removeAll()
         isWatching = false
+    }
+
+    /// Drop pending approvals before cancelling so a finishing install cannot
+    /// advance to another queued app while AppKit waits for cleanup.
+    func cancelForTermination() -> Task<Void, Never>? {
+        guard !isTerminating else { return activeInstallTask }
+        isTerminating = true
+        stop()
+        queuedJobs.removeAll()
+        currentJob = nil
+        cancelFolderScan()
+        discardMissingZipInspections(keeping: [])
+        activeInstallTask?.cancel()
+        return activeInstallTask
     }
 
     func chooseWatchedFolder() {
@@ -226,6 +244,7 @@ final class InstallStore: ObservableObject {
     }
 
     func promptForLatestInstallableInWatchedFolder() {
+        guard !isTerminating else { return }
         guard
             let urls = try? FileManager.default.contentsOfDirectory(
                 at: watchedFolderURL,
@@ -352,7 +371,7 @@ final class InstallStore: ObservableObject {
     }
 
     func simulateNotification(_ state: InstallJob.State) {
-        guard currentJob == nil, activeInstallJobID == nil else { return }
+        guard !isTerminating, currentJob == nil, activeInstallJobID == nil else { return }
         simulatedJob = InstallJob(
             sourceURL: watchedFolderURL.appendingPathComponent("ExampleApp-2.4.1.dmg"),
             sourceIdentity: nil,
@@ -506,7 +525,6 @@ final class InstallStore: ObservableObject {
             do {
                 try checkCancellation()
                 guard job.hasCurrentSource else { throw InstallServiceError.missingFile(job.sourceURL) }
-                let installer = InstallService()
                 return try await installer.install(
                     sourceURL: job.sourceURL,
                     kind: job.kind,
@@ -662,6 +680,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func isCurrentItem(_ item: InstallableItem) -> Bool {
+        guard !isTerminating else { return false }
         guard item.kind != .appBundle || !watchesInstallFolder,
               item.url.deletingLastPathComponent().resolvingSymlinksInPath() == watchedFolderURL.resolvingSymlinksInPath(),
               InstallerFileSnapshot.read(at: item.url)?.identity == item.snapshot.identity else {
@@ -868,6 +887,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func scanWatchedFolder() {
+        guard !isTerminating else { return }
         needsFolderScan = true
         guard folderScan == nil else { return }
         folderScan = Task { [weak self] in
