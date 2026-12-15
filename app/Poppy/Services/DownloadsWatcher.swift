@@ -534,8 +534,9 @@ final class DownloadsWatcher {
         watchForResume(url, file: file, components: [], archiveFooter: nil, reason: .pendingApproval)
     }
 
-    func stopMonitoringApproval(at url: URL) {
-        guard let reason = stalledDownloads[url]?.reason, reason != .unfinished else { return }
+    func stopMonitoringApproval(at url: URL, matching identity: InstallerFileSnapshot.Identity? = nil) {
+        guard let stalled = stalledDownloads[url], stalled.reason != .unfinished,
+              identity == nil || stalled.file.identity == identity else { return }
         stalledDownloads.removeValue(forKey: url)
         updateStalledChecks()
     }

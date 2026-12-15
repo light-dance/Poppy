@@ -2,13 +2,6 @@ import Darwin
 import Foundation
 
 nonisolated struct DiskImageService: Sendable {
-    struct CleanupFailure: LocalizedError {
-        let cause: any Error
-        let warning: String
-
-        var errorDescription: String? { "\(cause.localizedDescription) \(warning)" }
-    }
-
     struct Attachment: Sendable {
         let mountPoints: [URL]
         fileprivate let privateRoot: URL?
@@ -114,9 +107,9 @@ nonisolated struct DiskImageService: Sendable {
         case .success(let result) where result.status != 0: failure = InstallServiceError.attachFailed(Self.message(result))
         case .success: failure = InstallServiceError.noMountPoint
         }
-        if let warning { throw CleanupFailure(cause: failure, warning: warning) }
+        if let warning { throw InstallCleanupFailure(cause: failure, warning: warning) }
         if let warning = Self.removeEmptyFolders(at: root) {
-            throw CleanupFailure(cause: failure, warning: warning)
+            throw InstallCleanupFailure(cause: failure, warning: warning)
         }
         try Task.checkCancellation()
         throw failure
