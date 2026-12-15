@@ -1,0 +1,42 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "68992086ff72",
+  "strategy": "manual-commit",
+  "branch": "feat/route-watcher-shortcut",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/App/PoppyApp.swift",
+    "app/Poppy/Support/AppLifecycleController.swift",
+    "app/tests/AppShortcutTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/68/992086ff72/0/metadata.json",
+      "transcript": "/68/992086ff72/0/full.jsonl",
+      "compact_transcript": "/68/992086ff72/0/transcript.jsonl",
+      "content_hash": "/68/992086ff72/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 711,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 499497,
+    "output_tokens": 157,
+    "api_call_count": 3
+  },
+  "redaction": {
+    "replacements": 2981,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 2981,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
