@@ -20,13 +20,12 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     var isRegularFile: Bool { type == S_IFREG }
 
     // Persist the file's identity and version, never a process-randomized hash.
-    // Attaching a disk image can update ctime without changing its contents.
-    // Elsewhere, favor showing a tagged download as Ready over offering to
+    // Favor showing a tagged download as Ready over offering to
     // clean up a file rewritten in place with its original mtime restored.
     func historyKey(for kind: InstallableKind) -> String {
         let birth = identity.creationDate.timeIntervalSinceReferenceDate.bitPattern
         let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern
-        let changed = kind == .diskImage ? 0 : changeDate.timeIntervalSinceReferenceDate.bitPattern
+        let changed = changeDate.timeIntervalSinceReferenceDate.bitPattern
         return "\(identity.device):\(identity.inode):\(birth):\(modified):\(changed):\(size)"
     }
 
