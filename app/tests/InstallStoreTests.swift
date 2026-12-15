@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SwiftData
+import Synchronization
 
 @main
 struct InstallStoreTests {
@@ -47,6 +48,8 @@ struct InstallStoreTests {
         try await testDelayedDetection(in: root, defaults: defaults)
         try await testDetectionBurst(in: root, defaults: defaults)
         try await testFolderInventory(in: root, defaults: defaults)
+        try await testBundleCleanup(in: root, defaults: defaults)
+        try await testBusyBundleCleanup(in: root, defaults: defaults)
         try await testZipRefresh(in: root, defaults: defaults)
     }
 
@@ -310,13 +313,118 @@ struct InstallStoreTests {
         try expect(store.readyItems.first?.sizeBytes == size - 65_536, "Nested bundle size was stale")
     }
 
+    private static func testBundleCleanup(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Bundle Cleanup", isDirectory: true)
+        let app = try makeApp(in: folder)
+        let resource = app.appendingPathComponent("Contents/Resource")
+        try Data([1]).write(to: resource)
+        let log = Mutex<[URL]>([])
+        var trashed: [URL] { log.withLock { $0 } }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        guard let original = store.readyItems.first else { throw Failure(description: "Missing bundle fixture") }
+        try Data([2]).write(to: resource)
+        try expect(InstallerFileSnapshot.read(at: app) == original.snapshot, "Fixture changed its outer directory")
+        await store.cleanup(original)?.value
+        try expect(trashed.isEmpty, "A stale menu removed a bundle with an edited resource")
+        await store.folderScan?.value
+        guard let fresh = store.readyItems.first else { throw Failure(description: "Edited app did not refresh") }
+        let cancelled = store.cleanup(fresh)
+        store.setWatchedFolder(root)
+        try expect(cancelled?.isCancelled == true, "Folder change did not cancel the in-flight cleanup")
+        await cancelled?.value
+        try expect(trashed.isEmpty, "Cleanup continued after a folder change")
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        let stale = store.cleanup(original)
+        let pending = store.cleanup(fresh)
+        try expect(stale?.isCancelled == true && stale != pending, "An earlier check swallowed a new cleanup request")
+        let duplicate = store.cleanup(fresh)
+        try expect(pending != nil && duplicate == pending, "Repeated cleanup did not reuse the pending check")
+        await pending?.value
+        await duplicate?.value
+        try expect(trashed == [fresh.url], "Repeated cleanup should remove an unchanged app exactly once")
+
+        let moved = Mutex(false)
+        let proceed = DispatchSemaphore(value: 0)
+        let privateTrash = root.appendingPathComponent("Test Trash.app", isDirectory: true)
+        let finishing = InstallStore(defaults: defaults, modelContext: nil) { url in
+            try FileManager.default.moveItem(at: url, to: privateTrash)
+            moved.withLock { $0 = true }
+            precondition(proceed.wait(timeout: .now() + 10) == .success)
+        }
+        finishing.setWatchedFolder(folder)
+        await finishing.folderScan?.value
+        let completed = finishing.cleanup(fresh)
+        try await eventually("Cleanup did not reach the final move") { moved.withLock { $0 } }
+        finishing.setWatchedFolder(root)
+        proceed.signal()
+        await completed?.value
+        try expect(completed?.isCancelled == true && finishing.records.first?.result == .success,
+                   "A cancelled task lost the completed cleanup record")
+        try expect(files.fileExists(atPath: privateTrash.path) && !files.fileExists(atPath: fresh.url.path),
+                   "Cleanup did not preserve the moved fixture")
+    }
+
+    private static func testBusyBundleCleanup(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Busy cleanup", isDirectory: true)
+        let app = try makeApp(in: folder)
+        try files.copyItem(at: app, to: folder.appendingPathComponent("Other.app", isDirectory: true))
+        let log = Mutex<[URL]>([])
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        guard let busy = store.readyItems.first(where: { $0.url.lastPathComponent == "Sample.app" }),
+              let other = store.readyItems.first(where: { $0.url.lastPathComponent == "Other.app" }) else {
+            throw Failure(description: "Missing coordinated cleanup fixtures")
+        }
+
+        // Hold a real coordinated read of a child while deletion requests wait on its parent.
+        let held = Mutex(false)
+        let setHeld: @Sendable (Bool) -> Void = { value in held.withLock { $0 = value } }
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        DispatchQueue.global().async {
+            let reader = NSFileCoordinator(filePresenter: nil)
+            let file = app.appendingPathComponent("Contents/MacOS/Sample")
+            reader.coordinate(readingItemAt: file, options: [], error: nil) { _ in
+                setHeld(true)
+                _ = release.wait(timeout: .now() + 12)
+                setHeld(false)
+            }
+        }
+        try await eventually("Failed to hold the test bundle open") { held.withLock { $0 } }
+        guard let cancelled = store.cleanup(busy) else { throw Failure(description: "Missing cleanup task") }
+        try await Task.sleep(for: .milliseconds(100))
+        let start = ContinuousClock.now
+        cancelled.cancel()
+        await cancelled.value
+        try expect(start.duration(to: .now) < .seconds(2) && store.records.isEmpty,
+                   "Cancellation waited for the coordination deadline or recorded a failure")
+
+        let retry = store.cleanup(busy)
+        try expect(retry != nil && retry != cancelled, "A cancelled request blocked retry")
+        let next = store.cleanup(other)
+        try await eventually("A busy app stalled unrelated cleanups") { store.records.count == 2 }
+        await retry?.value
+        await next?.value
+        try expect(held.withLock { $0 } && store.records.contains {
+            $0.sourceName == "Sample.app" && $0.result == .failed && $0.detail.contains("busy")
+        }, "A busy app did not report its coordination timeout")
+        release.signal()
+        try await eventually("Reader did not finish") { !held.withLock { $0 } }
+        try expect(log.withLock { $0 } == [other.url], "A cancelled or timed-out cleanup moved the busy app")
+    }
+
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
         let folder = root.appendingPathComponent("Cleanup", isDirectory: true)
         _ = try makeApp(in: folder)
         let alias = root.appendingPathComponent("Install alias", isDirectory: true)
         try files.createSymbolicLink(at: alias, withDestinationURL: folder)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        let log = Mutex<[URL]>([])
+        var trashed: [URL] { log.withLock { $0 } }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
         store.setWatchedFolder(folder)
         await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
@@ -375,8 +483,9 @@ struct InstallStoreTests {
         let first = folder.appendingPathComponent("First.dmg")
         try Data([1]).write(to: first)
         try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        let log = Mutex<[URL]>([])
+        var trashed: [URL] { log.withLock { $0 } }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
         store.setWatchedFolder(folder)
         await store.folderScan?.value
         store.promptForLatestInstallableInWatchedFolder()
