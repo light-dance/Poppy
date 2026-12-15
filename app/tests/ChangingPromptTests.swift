@@ -10,10 +10,14 @@ struct ChangingPromptTests {
         do {
             async let growing: Void = run("Growing", checkGrowing)
             async let queued: Void = run("Queued", checkQueue)
+            async let resumed: Void = run("Resumed", checkResumed)
+            async let paused: Void = run("Paused", checkPaused)
+            async let restricted: Void = run("Restricted", checkRestrictedResume)
+            async let active: Void = run("Active", checkRestrictedActiveWatch)
             async let switched: Void = run("Reconnect", checkReconnect)
             async let archives: Void = run("ZIP", checkArchive)
             async let bundles: Void = run("App", checkApp)
-            _ = try await (growing, queued, switched, archives, bundles)
+            _ = try await (growing, queued, resumed, paused, restricted, active, switched, archives, bundles)
         } catch {
             print(error)
             exit(1)
@@ -126,6 +130,167 @@ struct ChangingPromptTests {
         guard store.currentJob == nil else { throw Failure(description: "An old queued prompt was promoted") }
         let next = try await prompt(store, for: second)
         guard next.sourceIdentity == original?.identity else { throw Failure(description: "Invalid queue fixture") }
+    }
+
+    private static func checkResumed(_ store: InstallStore, _ inbox: URL) async throws {
+        let first = inbox.appendingPathComponent("First.dmg")
+        let second = inbox.appendingPathComponent("Second.dmg")
+        store.start()
+        try Data([1]).write(to: first)
+        let original = try await prompt(store, for: first)
+        try Data([2]).write(to: second)
+        try await wait("Missing prompt before pause") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Second.dmg" }
+        }
+        for _ in 0..<3 {
+            store.stop()
+            store.start()
+        }
+        guard store.currentJob == original else { throw Failure(description: "Restart replaced an unchanged prompt") }
+        try Data([2, 3]).write(to: second)
+        store.cancelCurrentInstall()
+        guard store.currentJob == nil else { throw Failure(description: "Restart promoted an outdated queued job") }
+        let promoted = try await prompt(store, for: second)
+        store.stop()
+        store.start()
+        try Data([2, 3, 4]).write(to: second)
+        _ = try await prompt(store, for: second, replacing: promoted)
+
+        // Switching folders while paused must not carry over the old pending decision.
+        let other = inbox.deletingLastPathComponent().appendingPathComponent("Other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let preexisting = other.appendingPathComponent("Second.dmg")
+        try Data([5]).write(to: preexisting)
+        store.stop()
+        store.setWatchedFolder(other)
+        store.start()
+        guard store.currentJob == nil else { throw Failure(description: "A prompt followed the folder switch") }
+        for url in [second, preexisting] { try Data([6, 7]).write(to: url) }
+        let third = other.appendingPathComponent("Third.dmg")
+        try Data([8]).write(to: third)
+        _ = try await prompt(store, for: third)
+        store.cancelCurrentInstall()
+        let detected = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil && detected.count == 5 else {
+            throw Failure(description: "Restart restored a duplicate or unrelated prompt")
+        }
+    }
+
+    private static func checkPaused(_ store: InstallStore, _ inbox: URL) async throws {
+        let existing = inbox.appendingPathComponent("Existing.dmg")
+        let manual = inbox.appendingPathComponent("Manual.dmg")
+        let declined = inbox.appendingPathComponent("Declined.dmg")
+        let changed = inbox.appendingPathComponent("Changed.dmg")
+        let added = inbox.appendingPathComponent("Added.dmg")
+        for url in [existing, manual] { try Data([1]).write(to: url) }
+        store.start()
+        try Data([1]).write(to: declined)
+        _ = try await prompt(store, for: declined)
+        store.cancelCurrentInstall()
+        try Data([1]).write(to: changed)
+        let old = try await prompt(store, for: changed)
+        store.stop()
+        for url in [changed, added] { try Data([2, 3]).write(to: url) }
+        store.reconcileWatcherAfterWake()
+        guard store.currentJob == old else { throw Failure(description: "A paused watch changed a prompt") }
+        store.start()
+        guard store.currentJob == nil else { throw Failure(description: "Restart kept a stale approval") }
+
+        store.handleDetectedInstallable(manual)
+        let selected = try await prompt(store, for: manual)
+        store.stop()
+        store.start()
+        guard store.currentJob == selected else { throw Failure(description: "Restart replaced a manual choice") }
+        for url in [existing, manual, declined, changed, added] { try Data([4, 5, 6]).write(to: url) }
+        store.reconcileWatcherAfterWake()
+        let next = inbox.appendingPathComponent("New.dmg")
+        try Data([7]).write(to: next)
+        _ = try await prompt(store, for: next)
+        store.cancelCurrentInstall()
+        let detected = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil && detected.count == 3 else {
+            throw Failure(description: "Restart re-prompted for an unmonitored download")
+        }
+    }
+
+    private static func checkRestrictedResume(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        let first = inbox.appendingPathComponent("First.dmg")
+        let second = inbox.appendingPathComponent("Second.dmg")
+        store.start()
+        try Data([1]).write(to: first)
+        let original = try await prompt(store, for: first)
+        let writer = try FileHandle(forWritingTo: first)
+        defer { try? writer.close() }
+        try Data([2]).write(to: second)
+        try await wait("Missing queued prompt before access loss") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Second.dmg" }
+        }
+
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+        for permissions in [0o400, 0] {
+            // First deny metadata lookups, then make the directory itself unreadable.
+            store.stop()
+            try files.setAttributes([.posixPermissions: permissions], ofItemAtPath: inbox.path)
+            do {
+                _ = try InstallerFileSnapshot.readIfPresent(at: first)
+                throw Failure(description: "Expected a denied file lookup")
+            } catch let error as POSIXError where error.code == .EACCES || error.code == .EPERM {}
+            store.start()
+            store.approveCurrentInstall()
+            try await Task.sleep(for: .milliseconds(250))
+            guard store.currentJob == original, store.records.isEmpty else {
+                throw Failure(description: "A denied lookup discarded or approved a pending download")
+            }
+            if permissions == 0 {
+                try writer.write(contentsOf: Data([3, 4]))
+            }
+            let scans = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Scanned 2 ") }.count
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+            store.reconcileWatcherAfterWake()
+            try await wait("Missing baseline after restoring access") {
+                store.diagnosticLogEntries.filter { $0.message.hasPrefix("Scanned 2 ") }.count > scans
+            }
+            if permissions != 0, store.currentJob != original {
+                throw Failure(description: "An unchanged prompt was lost after restoring access")
+            }
+        }
+
+        let promoted = try await prompt(store, for: second)
+        try Data([2, 3]).write(to: second)
+        _ = try await prompt(store, for: second, replacing: promoted)
+        store.cancelCurrentInstall()
+        let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil && detections.count == 3 else {
+            throw Failure(description: "A file changed during access loss was offered as a new download")
+        }
+    }
+
+    private static func checkRestrictedActiveWatch(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        let url = inbox.appendingPathComponent("Active.dmg")
+        store.start()
+        try Data([1]).write(to: url)
+        var previous = try await prompt(store, for: url)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+        for replacement in [false, true] {
+            let writer = try FileHandle(forWritingTo: url)
+            defer { try? writer.close() }
+            try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: inbox.path)
+            store.approveCurrentInstall()
+            guard store.currentJob == previous, store.records.isEmpty else {
+                throw Failure(description: "An unreadable active prompt was lost or approved")
+            }
+            if !replacement { try writer.write(contentsOf: Data([2, 3])) }
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+            if replacement { try Data([4, 5]).write(to: url, options: .atomic) }
+            store.reconcileWatcherAfterWake()
+            let next = try await prompt(store, for: url)
+            guard previous.id != next.id, (previous.sourceIdentity != next.sourceIdentity) == replacement else {
+                throw Failure(description: "A changed or replaced installer inherited its previous approval")
+            }
+            previous = next
+        }
     }
 
     private static func checkReconnect(_ store: InstallStore, _ inbox: URL) async throws {

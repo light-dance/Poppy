@@ -386,6 +386,23 @@ struct DownloadsWatcherTests {
         try await eventually("A recovered file prompted twice or missed its replacement") {
             detected == ["Readable.dmg", "Delayed.dmg", "Other.dmg", "Existing.dmg"]
         }
+
+        // A read failure during active monitoring must preserve the last known
+        // version so a same-name replacement can receive its own decision.
+        guard let pending = InstallerFileSnapshot.read(at: delayed) else {
+            preconditionFailure("Missing active approval fixture")
+        }
+        watcher.monitorPendingApproval(at: delayed, file: pending)
+        let beforeDenial = changes
+        try Data().write(to: denied)
+        watcher.reconcileAfterWake()
+        try await eventually("Missing unreadable scan of a pending approval") { changes > beforeDenial }
+        try Data([6]).write(to: delayed, options: .atomic)
+        try files.removeItem(at: denied)
+        watcher.reconcileAfterWake()
+        try await eventually("A temporary read failure suppressed a replacement") {
+            detected == ["Readable.dmg", "Delayed.dmg", "Other.dmg", "Existing.dmg", "Delayed.dmg"]
+        }
         precondition(reconnects == 0)
     }
 

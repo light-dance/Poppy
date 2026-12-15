@@ -24,6 +24,7 @@ struct InstallJob: Identifiable, Equatable {
     let id = UUID()
     let sourceURL: URL
     let sourceVersion: InstallerVersion?
+    let monitorsSourceChanges: Bool
     var sourceIdentity: InstallerFileSnapshot.Identity? { sourceVersion?.file.identity }
     let kind: InstallableKind
     var appName: String?
@@ -39,10 +40,12 @@ struct InstallJob: Identifiable, Equatable {
         appName: String?,
         state: State,
         approvalBehavior: ApprovalBehavior = .manual,
+        monitorsSourceChanges: Bool = false,
         startedAt: Date? = nil
     ) {
         self.sourceURL = sourceURL
         self.sourceVersion = sourceVersion
+        self.monitorsSourceChanges = monitorsSourceChanges
         self.kind = kind ?? InstallableKind(url: sourceURL) ?? .diskImage
         self.appName = appName
         self.state = state
