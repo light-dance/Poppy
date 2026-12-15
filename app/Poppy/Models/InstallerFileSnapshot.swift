@@ -1,7 +1,8 @@
 import Darwin
 import Foundation
 
-/// A fresh observation of a path, without following symlinks or reusing cached URL resource values.
+/// Reads fresh metadata without following a symlink at the final path component.
+/// Ancestor symlinks are resolved normally.
 nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     struct Identity: Hashable, Sendable {
         let device: dev_t
@@ -20,6 +21,8 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
 
     // Persist the file's identity and version, never a process-randomized hash.
     // Attaching a disk image can update ctime without changing its contents.
+    // Elsewhere, favor showing a tagged download as Ready over offering to
+    // clean up a file rewritten in place with its original mtime restored.
     func historyKey(for kind: InstallableKind) -> String {
         let birth = identity.creationDate.timeIntervalSinceReferenceDate.bitPattern
         let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern
@@ -28,11 +31,16 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     }
 
     static func read(at url: URL) -> Self? {
-        // A trailing slash makes lstat follow directory symlinks.
+        guard url.isFileURL else { return nil }
+        // A trailing slash makes the system follow directory symlinks.
         var path = url.path
         while path.hasSuffix("/") && path != "/" { path.removeLast() }
+        return read(path, relativeTo: AT_FDCWD)
+    }
+
+    static func read(_ path: String, relativeTo directory: Int32) -> Self? {
         var info = stat()
-        guard url.isFileURL, !path.utf8.contains(0), lstat(path, &info) == 0 else { return nil }
+        guard !path.utf8.contains(0), fstatat(directory, path, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
         return Self(
             identity: Identity(
                 device: info.st_dev,
