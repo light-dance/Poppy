@@ -28,6 +28,7 @@ struct DownloadsWatcherTests {
         async let inaccessible: Void = checkUnreadableReconnect(in: root)
         async let restrictedSeed: Void = checkInaccessibleSeed(in: root)
         async let partial: Void = checkPartialRead(in: root)
+        async let linked: Void = checkLinkedWatchFolder(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
@@ -37,6 +38,7 @@ struct DownloadsWatcherTests {
         try await inaccessible
         try await restrictedSeed
         try await partial
+        try await linked
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -383,6 +385,50 @@ struct DownloadsWatcherTests {
             detected == ["Readable.dmg", "Delayed.dmg", "Other.dmg", "Existing.dmg"]
         }
         precondition(reconnects == 0)
+    }
+
+    private static func checkLinkedWatchFolder(in root: URL) async throws {
+        let files = FileManager.default
+        let target = root.appendingPathComponent("Target", isDirectory: true)
+        let nested = target.appendingPathComponent("Nested", isDirectory: true)
+        let link = root.appendingPathComponent("Selected % folder", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: link, withDestinationURL: target)
+        try Data([1]).write(to: target.appendingPathComponent("Existing.dmg"))
+        try Data([2]).write(to: target.appendingPathComponent(".Hidden.zip"))
+        try files.createSymbolicLink(
+            at: target.appendingPathComponent("Alias.dmg"),
+            withDestinationURL: target.appendingPathComponent("Existing.dmg")
+        )
+
+        let names = try InstallerFileSnapshot.contentsOfDirectory(at: link, includingPropertiesForKeys: [.fileSizeKey])
+        precondition(names.map(\.lastPathComponent).sorted() == ["Alias.dmg", "Existing.dmg", "Nested"])
+        precondition(names.allSatisfy { $0.deletingLastPathComponent().path == link.path })
+        precondition(names.first { $0.lastPathComponent == "Nested" }?.hasDirectoryPath == true)
+        let existing = names.first { $0.lastPathComponent == "Existing.dmg" }
+        let metadata = try existing?.resourceValues(forKeys: [.fileSizeKey])
+        precondition(metadata?.fileSize == 1)
+        precondition(InstallableKind.recognized(at: link.appendingPathComponent("Alias.dmg")) == nil)
+        let nestedLink = link.appendingPathComponent("Nested", isDirectory: true)
+        try Data([3]).write(to: nested.appendingPathComponent("Inside.dmg"))
+        let children = try InstallerFileSnapshot.contentsOfDirectory(at: nestedLink)
+        precondition(children.first?.path == nestedLink.appendingPathComponent("Inside.dmg").path)
+
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(
+            downloadsURL: link, onDetected: { url, _ in detected.append(url.path) }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+        let name = "Résumé [1] #25%.DMG"
+        try Data([4]).write(to: target.appendingPathComponent(name))
+        try await eventually("A new file in a linked watch folder was missed or lost its selected path") {
+            detected == [link.appendingPathComponent(name).path]
+        }
+        try Data([5]).write(to: target.appendingPathComponent("Second.dmg"))
+        try await eventually("The linked folder stopped receiving events") {
+            detected == [link.appendingPathComponent(name).path, link.appendingPathComponent("Second.dmg").path]
+        }
     }
 
     private static func checkFileSnapshots(in root: URL) throws {

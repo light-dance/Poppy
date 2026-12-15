@@ -392,10 +392,11 @@ struct MainWindowView: View {
 
     private func openApp(for item: AppItem) {
         guard item.canOpen else { return }
-        if let appURL = item.appURL {
+        if item.hasInstaller {
+            guard let installer = installableItem(for: item) else { return }
+            store.openApp(installer)
+        } else if let appURL = item.appURL {
             store.openApp(at: appURL, expectedBundleIdentifier: item.installedBundleIdentifier)
-        } else if let installableItem = installableItem(for: item) {
-            store.openApp(installableItem)
         }
     }
 
@@ -530,9 +531,9 @@ struct MainWindowView: View {
 
     private func revealInFinderMenuAction(for item: AppItem) -> some View {
         Button {
-            if !item.isDebugSample, let revealURL = item.revealURL {
-                NSWorkspace.shared.activateFileViewerSelecting([revealURL])
-            }
+            guard !item.isDebugSample, let revealURL = item.revealURL else { return }
+            guard !item.hasInstaller || installableItem(for: item) != nil else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([revealURL])
         } label: {
             Label("Show in Finder", systemImage: "finder")
         }
@@ -540,9 +541,7 @@ struct MainWindowView: View {
     }
 
     private func installableItem(for appItem: AppItem) -> InstallableItem? {
-        // Resolve again at click time in case the installer disappeared while a menu was open.
-        store.installableItems.first { $0.id == appItem.id }
-            ?? store.hiddenInstallableItems.first { $0.id == appItem.id }
+        appItem.matchingInstaller(visible: store.installableItems, hidden: store.hiddenInstallableItems)
     }
 }
 

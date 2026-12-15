@@ -9,6 +9,8 @@ final class InstallStore: ObservableObject {
     private static let watchedFolderPathKey = "watchedFolderPath"
     private static let installFolderPathKey = "installFolderPath"
     private static let hiddenInstallablePathsKey = "hiddenInstallablePaths"
+    private static let configuredHiddenPathsKey = "hiddenPathsUseConfiguredFolder"
+    private static let pendingHiddenPathsKey = "pendingHiddenPathMigration"
 
     @Published private(set) var currentJob: InstallJob? {
         didSet {
@@ -33,6 +35,7 @@ final class InstallStore: ObservableObject {
     private var watcher: DownloadsWatcher?
     private var manualSelections = [URL: InstallerFileSnapshot.Identity]()
     private var hiddenInstallablePaths: Set<String>
+    private var legacyHiddenPaths: (folder: URL, paths: [String])?
     private var zipInstallableCache = [URL: ZipInstallableCacheEntry]()
     private var zipInspections = [URL: ZipInspection]()
     private var metadataRefreshTask: Task<Void, Never>?
@@ -44,6 +47,7 @@ final class InstallStore: ObservableObject {
     private var cleanupChecks = [URL: (item: InstallableItem, task: Task<Void, Never>)]()
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
+    private let readinessClock: any Clock<Duration>
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
     private let installer: InstallService
@@ -76,6 +80,7 @@ final class InstallStore: ObservableObject {
         defaults: UserDefaults,
         modelContext: ModelContext?,
         installer: InstallService = InstallService(),
+        readinessClock: any Clock<Duration> = ContinuousClock(),
         trashInstaller: @escaping @Sendable (URL) throws -> Void = {
             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
         }
@@ -83,6 +88,7 @@ final class InstallStore: ObservableObject {
         self.defaults = defaults
         self.modelContext = modelContext
         self.installer = installer
+        self.readinessClock = readinessClock
         self.trashInstaller = trashInstaller
 
         if let storedPath = defaults.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
@@ -98,6 +104,15 @@ final class InstallStore: ObservableObject {
         }
 
         hiddenInstallablePaths = Set(defaults.stringArray(forKey: Self.hiddenInstallablePathsKey) ?? [])
+        if !defaults.bool(forKey: Self.configuredHiddenPathsKey) {
+            if let pending = defaults.dictionary(forKey: Self.pendingHiddenPathsKey),
+               let path = pending["folder"] as? String, path.hasPrefix("/"),
+               let paths = pending["paths"] as? [String] {
+                legacyHiddenPaths = (URL(fileURLWithPath: path, isDirectory: true), paths)
+            } else if !hiddenInstallablePaths.isEmpty {
+                legacyHiddenPaths = (watchedFolderURL, hiddenInstallablePaths.sorted())
+            }
+        }
         records = Self.loadRecords(from: modelContext)
     }
 
@@ -176,6 +191,14 @@ final class InstallStore: ObservableObject {
             removeJobsForMissingInstallers()
             scanWatchedFolder()
             return
+        }
+        // The original folder may be offline or its first scan unfinished.
+        // Retain the old names separately from future hides in other folders.
+        if let pending = legacyHiddenPaths, pending.folder == watchedFolderURL {
+            defaults.set(
+                ["folder": pending.folder.path, "paths": pending.paths],
+                forKey: Self.pendingHiddenPathsKey
+            )
         }
         let wasWatching = isWatching
         stop()
@@ -260,10 +283,8 @@ final class InstallStore: ObservableObject {
     func promptForLatestInstallableInWatchedFolder() {
         guard !isTerminating else { return }
         guard
-            let urls = try? FileManager.default.contentsOfDirectory(
-                at: watchedFolderURL,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
+            let urls = try? InstallerFileSnapshot.contentsOfDirectory(
+                at: watchedFolderURL, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
             )
         else {
             return
@@ -538,7 +559,8 @@ final class InstallStore: ObservableObject {
                 let result = try await installWithReadinessRetries(
                     job: installingJob,
                     installDirectory: installDirectory,
-                    deleteAfterInstall: deleteAfterInstall
+                    deleteAfterInstall: deleteAfterInstall,
+                    clock: readinessClock
                 )
                 // A successful update replaces the destination directory we last inspected.
                 applicationIdentities[.init(path: result.appURL.path, bundleIdentifier: result.bundleIdentifier)] = nil
@@ -621,19 +643,29 @@ final class InstallStore: ObservableObject {
         return false
     }
 
-    private func installWithReadinessRetries(
+    private func installWithReadinessRetries<C: Clock<Duration>>(
         job: InstallJob,
         installDirectory: URL,
-        deleteAfterInstall: Bool
+        deleteAfterInstall: Bool,
+        clock: C
     ) async throws -> InstallResult {
-        var lastObservedSize = fileSize(for: job.sourceURL)
-        var stableFailureCount = 0
+        // Bound the start of another attempt, never an install already in progress.
+        // The first attempt counts toward the window, including time spent mounting.
+        let retryDeadline = clock.now.advanced(by: .seconds(60))
+        var retriesRemaining = maxInstallReadinessStableRetries
         var expectedVersion = job.sourceVersion
+
+        func checkDeadline(_ instant: C.Instant, cause: Error) throws {
+            if instant >= retryDeadline {
+                addDiagnosticLog("Install retry window expired for \(job.sourceURL.lastPathComponent)")
+                throw cause
+            }
+        }
 
         while true {
             do {
                 try checkCancellation()
-                guard job.hasCurrentSource else { throw InstallServiceError.missingFile(job.sourceURL) }
+                _ = try currentSnapshot(for: job)
                 return try await installer.install(
                     sourceURL: job.sourceURL,
                     kind: job.kind,
@@ -652,26 +684,55 @@ final class InstallStore: ObservableObject {
 
                 // After a real read attempt an incomplete download can grow.
                 // Every subsequent attempt must still have the original identity.
-                expectedVersion = nil
                 try checkCancellation()
-                addDiagnosticLog("Install read failed for \(job.sourceURL.lastPathComponent): \(error.localizedDescription)")
-                updateJob(job.id, state: .installing("Installer may still be downloading. Retrying in 1s"))
-                try await Task.sleep(for: .seconds(1))
-                try checkCancellation()
-
-                let currentSize = fileSize(for: job.sourceURL)
-                if currentSize != lastObservedSize {
-                    stableFailureCount = 0
-                    addDiagnosticLog("Installer size changed; continuing retries for \(job.sourceURL.lastPathComponent)")
-                    updateJob(job.id, state: .installing("Download is still changing. Retrying install"))
-                } else {
-                    stableFailureCount += 1
-                    guard stableFailureCount <= maxInstallReadinessStableRetries else {
-                        addDiagnosticLog("Installer size stayed stable after retries; surfacing error for \(job.sourceURL.lastPathComponent)")
-                        throw error
+                guard retriesRemaining > 0 else {
+                    addDiagnosticLog("Install retry limit reached for \(job.sourceURL.lastPathComponent)")
+                    throw error
+                }
+                try checkDeadline(clock.now, cause: error)
+                var unreadable = 0
+                func sample() throws -> InstallerFileSnapshot? {
+                    do {
+                        let snapshot = try currentSnapshot(for: job)
+                        unreadable = 0
+                        return snapshot
+                    } catch let issue as POSIXError {
+                        // A permissions or I/O error cannot establish that the file went away.
+                        unreadable += 1
+                        guard unreadable <= maxInstallReadinessStableRetries else { throw issue }
+                        addDiagnosticLog("Cannot read \(job.sourceURL.lastPathComponent): \(issue.localizedDescription)")
+                        return nil
                     }
                 }
-                lastObservedSize = currentSize
+                var previous = try sample()
+                addDiagnosticLog("Install read failed for \(job.sourceURL.lastPathComponent): \(error.localizedDescription)")
+                updateJob(job.id, state: .installing("Installer may still be downloading. Retrying in 1s"))
+
+                // Poll metadata until the same download has settled. Changes must
+                // neither trigger an expensive mount nor replenish the retry budget.
+                var reportedChange = false
+                while true {
+                    let wake = clock.now.advanced(by: .seconds(1))
+                    try checkDeadline(wake, cause: error)
+                    try await clock.sleep(until: wake, tolerance: nil)
+                    try checkCancellation()
+                    try checkDeadline(clock.now, cause: error)
+                    guard let current = try sample() else {
+                        previous = nil
+                        continue
+                    }
+                    if current == previous {
+                        expectedVersion = InstallerVersion(file: current, contents: nil)
+                        break
+                    }
+                    previous = current
+                    if !reportedChange {
+                        reportedChange = true
+                        addDiagnosticLog("Waiting for the download to settle: \(job.sourceURL.lastPathComponent)")
+                        updateJob(job.id, state: .installing("Download is still changing. Retrying install"))
+                    }
+                }
+                retriesRemaining -= 1
             }
         }
     }
@@ -943,8 +1004,12 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func fileSize(for url: URL) -> Int64? {
-        InstallerFileSnapshot.read(at: url)?.size
+    private func currentSnapshot(for job: InstallJob) throws -> InstallerFileSnapshot {
+        guard let file = try InstallerFileSnapshot.readIfPresent(at: job.sourceURL),
+              file.identity == job.sourceIdentity, job.kind.accepts(file) else {
+            throw InstallServiceError.missingFile(job.sourceURL)
+        }
+        return file
     }
 
     private func checkCancellation() throws {
@@ -1022,6 +1087,31 @@ final class InstallStore: ObservableObject {
         }
     }
 
+    /// Older directory listings resolved ancestor links. Import only immediate
+    /// children of the folder selected at upgrade, once it becomes available.
+    /// Keep independent settings for the physical folder and other aliases.
+    private func restoreLegacyHiddenPaths() {
+        guard let pending = legacyHiddenPaths, pending.folder == watchedFolderURL,
+              let snapshot = InstallerFileSnapshot.read(at: watchedFolderURL) else { return }
+        let folder = pending.folder
+        legacyHiddenPaths = nil
+        if snapshot.isDirectory {
+            let selected = folder.standardizedFileURL.path
+            let original = folder.deletingLastPathComponent().resolvingSymlinksInPath()
+                .appendingPathComponent(folder.lastPathComponent, isDirectory: true).standardizedFileURL.path
+            if original != selected {
+                let additions = pending.paths.compactMap { path -> String? in
+                    let old = path as NSString
+                    guard old.deletingLastPathComponent == original else { return nil }
+                    // Treat the child as a name only. Never resolve a link to another download.
+                    return (selected as NSString).appendingPathComponent(old.lastPathComponent)
+                }
+                hiddenInstallablePaths.formUnion(additions)
+            }
+        }
+        saveHiddenInstallablePaths()
+    }
+
     private func insertHiddenInstallable(_ url: URL) {
         if hiddenInstallablePaths.insert(url.standardizedFileURL.path).inserted {
             saveHiddenInstallablePaths()
@@ -1035,11 +1125,17 @@ final class InstallStore: ObservableObject {
     }
 
     private func isHiddenInstallable(_ url: URL) -> Bool {
-        !hiddenInstallablePaths.isEmpty && hiddenInstallablePaths.contains(url.standardizedFileURL.path)
+        // A manual prompt can beat the first background inventory.
+        restoreLegacyHiddenPaths()
+        return !hiddenInstallablePaths.isEmpty && hiddenInstallablePaths.contains(url.standardizedFileURL.path)
     }
 
     private func saveHiddenInstallablePaths() {
         defaults.set(hiddenInstallablePaths.sorted(), forKey: Self.hiddenInstallablePathsKey)
+        guard legacyHiddenPaths == nil, !defaults.bool(forKey: Self.configuredHiddenPathsKey) else { return }
+        // Unhiding an imported name must survive a restart.
+        defaults.set(true, forKey: Self.configuredHiddenPathsKey)
+        defaults.removeObject(forKey: Self.pendingHiddenPathsKey)
     }
 
     private var successfulInstallations: [InstallerInventory.Installation] {
@@ -1155,6 +1251,7 @@ final class InstallStore: ObservableObject {
             discardMissingZipInspections(keeping: urls)
             manualSelections = manualSelections.filter { urls.contains($0.key) }
         }
+        restoreLegacyHiddenPaths()
         if !needsFolderScan && !hiddenInstallablePaths.isEmpty {
             let watchedPath = watchedFolderURL.standardizedFileURL.path
             let stale = hiddenInstallablePaths.filter { path in
