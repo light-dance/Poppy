@@ -47,6 +47,7 @@ struct LinkedInstallerFolderTests {
         try files.createSymbolicLink(
             at: folder.appendingPathComponent("Shortcut.dmg"), withDestinationURL: folder.appendingPathComponent(older)
         )
+        try await testDeferredMigration(folder: folder, destination: destination, newest: newest, older: older)
         try await testLegacyHiddenPaths(
             folder: folder, directLink: link, selected: ancestor.appendingPathComponent("Downloads", isDirectory: true),
             destination: destination, newest: newest, older: older
@@ -150,6 +151,69 @@ struct LinkedInstallerFolderTests {
             await reloaded.folderScan?.value
             guard reloaded.hiddenInstallableItems.map(\.url.lastPathComponent) == [older] else {
                 throw Failure(description: "A direct folder link inherited unrelated hidden names")
+            }
+        }
+    }
+
+    private static func testDeferredMigration(
+        folder: URL, destination: URL, newest: String, older: String
+    ) async throws {
+        let files = FileManager.default
+        let parent = folder.deletingLastPathComponent()
+        for unavailable in [true, false] {
+            let suite = "PoppyPendingHides-\(UUID())"
+            let link = parent.deletingLastPathComponent().appendingPathComponent(suite, isDirectory: false)
+            let selected = link.appendingPathComponent(folder.lastPathComponent, isDirectory: true)
+            let other = unavailable ? destination : folder
+            if unavailable {
+                try Data([4]).write(to: other.appendingPathComponent(older))
+            } else {
+                try files.createSymbolicLink(at: link, withDestinationURL: parent)
+            }
+
+            guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(description: "Missing test defaults") }
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(selected.path, forKey: "watchedFolderPath")
+            defaults.set(destination.path, forKey: "installFolderPath")
+            defaults.set([folder.appendingPathComponent(newest).standardizedFileURL.path], forKey: "hiddenInstallablePaths")
+            let store = InstallStore(defaults: defaults, modelContext: nil)
+            store.setWatchedFolder(selected)
+            // Either the first read fails, or the folder changes before it can finish.
+            if unavailable { await store.folderScan?.value }
+            store.setWatchedFolder(other)
+            await store.folderScan?.value
+            if !unavailable {
+                guard let physical = store.hiddenInstallableItems.first, physical.url.lastPathComponent == newest else {
+                    throw Failure(description: "Missing hide in the physical folder")
+                }
+                store.unhide(physical)
+                await store.folderScan?.value
+            }
+            guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == older }) else {
+                throw Failure(description: "Missing second folder fixture")
+            }
+            store.hide(item)
+            await store.folderScan?.value
+            _ = store.cancelForTermination()
+
+            let reloaded = InstallStore(defaults: defaults, modelContext: nil)
+            defer { _ = reloaded.cancelForTermination() }
+            reloaded.setWatchedFolder(other)
+            await reloaded.folderScan?.value
+            if unavailable { try files.createSymbolicLink(at: link, withDestinationURL: parent) }
+            reloaded.setWatchedFolder(selected)
+            await reloaded.folderScan?.value
+            guard reloaded.hiddenInstallableItems.map(\.url.lastPathComponent) == [newest],
+                  reloaded.readyItems.map(\.url.lastPathComponent) == [older] else {
+                throw Failure(description: "A different folder completed or changed the pending migration")
+            }
+            guard defaults.object(forKey: "pendingHiddenPathMigration") == nil else {
+                throw Failure(description: "Retained the original hidden names after importing them")
+            }
+            reloaded.setWatchedFolder(other)
+            await reloaded.folderScan?.value
+            guard reloaded.hiddenInstallableItems.map(\.url.lastPathComponent) == [older] else {
+                throw Failure(description: "Restoring an old hide changed the newer folder's settings")
             }
         }
     }
