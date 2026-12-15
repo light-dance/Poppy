@@ -41,6 +41,16 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
         return children.map { folder.appendingPathComponent($0.lastPathComponent, isDirectory: $0.hasDirectoryPath) }
     }
 
+    // Persist the file's identity and version, never a process-randomized hash.
+    // Favor showing a tagged download as Ready over offering to
+    // clean up a file rewritten in place with its original mtime restored.
+    func historyKey(for kind: InstallableKind) -> String {
+        let birth = identity.creationDate.timeIntervalSinceReferenceDate.bitPattern
+        let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern
+        let changed = changeDate.timeIntervalSinceReferenceDate.bitPattern
+        return "\(identity.device):\(identity.inode):\(birth):\(modified):\(changed):\(size)"
+    }
+
     static func read(at url: URL) -> Self? {
         try? readIfPresent(at: url)
     }

@@ -57,13 +57,14 @@ nonisolated struct InstallResult: Sendable {
     /// Non-fatal cleanup problems that happened after the app was installed.
     var warnings: [String]
     var sourceCleanup: SourceCleanup = .kept
+    var sourceKey: String?
 }
 
 nonisolated final class InstallService: Sendable {
     private struct Source: Sendable {
         let url: URL
         let kind: InstallableKind
-        let snapshot: InstallerFileSnapshot
+        private(set) var snapshot: InstallerFileSnapshot
         let appContents: AppBundleFingerprint?
 
         init(url: URL, kind: InstallableKind, expectedIdentity: InstallerFileSnapshot.Identity?) throws {
@@ -86,14 +87,18 @@ nonisolated final class InstallService: Sendable {
         }
 
         private var isUnchanged: Bool {
-            guard let current = InstallerFileSnapshot.read(at: url) else { return false }
-            // Mounting even a read-only image updates its metadata change time on
-            // macOS. Keep checking identity, content modification time and length.
-            if kind == .diskImage {
-                return current.isRegularFile && current.identity == snapshot.identity
-                    && current.modificationDate == snapshot.modificationDate && current.size == snapshot.size
+            InstallerFileSnapshot.read(at: url) == snapshot
+        }
+
+        mutating func recordMount(observation: ImageWriteObservation?) throws {
+            guard let current = InstallerFileSnapshot.read(at: url), current.isRegularFile,
+                  current.identity == snapshot.identity, current.modificationDate == snapshot.modificationDate,
+                  current.size == snapshot.size, observation?.wasUnmodified ?? (current == snapshot) else {
+                throw InstallServiceError.missingFile(url)
             }
-            return current == snapshot
+            // The first read-only attach can set an attribute. Only permit that
+            // change across the attach itself, then verify and persist the new ctime.
+            snapshot = current
         }
 
         func verify(includingContents: Bool = false) throws {
@@ -105,6 +110,47 @@ nonisolated final class InstallService: Sendable {
                     throw InstallServiceError.missingFile(url)
                 }
             }
+        }
+    }
+
+    /// Observe writes while hdiutil is allowed to update file attributes. A
+    /// synchronous poll also catches a same-length write with its mtime restored.
+    private final class ImageWriteObservation {
+        private let descriptor: Int32
+        private let queue: Int32
+
+        init?(_ url: URL) {
+            let file = open(url.path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW)
+            guard file >= 0 else { return nil }
+            let events = kqueue()
+            guard events >= 0 else {
+                close(file)
+                return nil
+            }
+            var change = kevent(
+                ident: UInt(file), filter: Int16(EVFILT_VNODE), flags: UInt16(EV_ADD | EV_CLEAR),
+                fflags: UInt32(NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE),
+                data: 0, udata: nil
+            )
+            guard fcntl(events, F_SETFD, FD_CLOEXEC) != -1,
+                  kevent(events, &change, 1, nil, 0, nil) == 0 else {
+                close(events)
+                close(file)
+                return nil
+            }
+            descriptor = file
+            queue = events
+        }
+
+        var wasUnmodified: Bool {
+            var event = kevent()
+            var immediate = timespec()
+            return kevent(queue, nil, 0, &event, 1, &immediate) == 0
+        }
+
+        deinit {
+            close(queue)
+            close(descriptor)
         }
     }
 
@@ -135,11 +181,11 @@ nonisolated final class InstallService: Sendable {
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
         try checkCancellation()
-        let source = try Source(url: sourceURL, kind: kind, expectedIdentity: expectedSourceIdentity)
+        var source = try Source(url: sourceURL, kind: kind, expectedIdentity: expectedSourceIdentity)
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
-                return InstallResult(appURL: sourceURL, warnings: [])
+                return InstallResult(appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind))
             }
 
             // Check the nearest existing parent before ensureWritable creates anything
@@ -155,11 +201,12 @@ nonisolated final class InstallService: Sendable {
         try ensureWritable(installDirectory)
 
         var result: InstallResult
+        var shouldCleanUp = deleteAfterInstall
         switch kind {
         case .diskImage:
-            let image = try await installDiskImage(source, installDirectory: installDirectory, progress: progress)
+            let image = try await installDiskImage(&source, installDirectory: installDirectory, progress: progress)
             // Never move the file behind a user's mount or one that is still in use.
-            guard image.detached else { return image.result }
+            shouldCleanUp = shouldCleanUp && image.detached
             result = image.result
         case .appBundle:
             await progress("Copying \(sourceURL.deletingPathExtension().lastPathComponent)")
@@ -168,9 +215,10 @@ nonisolated final class InstallService: Sendable {
             result = try await installZipArchive(source, installDirectory: installDirectory, progress: progress)
         }
 
+        result.sourceKey = source.snapshot.historyKey(for: kind)
         // The app is committed. Never delete a new download that reused this path
         // during the copy, extraction, unmount or the final progress callback.
-        guard deleteAfterInstall, !Task.isCancelled else { return result }
+        guard shouldCleanUp, !Task.isCancelled else { return result }
         await progress("Cleaning up download")
         do {
             try source.verify(includingContents: true)
@@ -191,16 +239,19 @@ nonisolated final class InstallService: Sendable {
     }
 
     private func installDiskImage(
-        _ source: Source,
+        _ source: inout Source,
         installDirectory: URL,
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> (result: InstallResult, detached: Bool) {
         try checkCancellation()
         await progress("Mounting disk image")
+        let observation = ImageWriteObservation(source.url)
         try source.verify()
         let attachment: DiskImageService.Attachment
         do {
             attachment = try await diskImages.attach(source.url)
+        } catch let failure as DiskImageService.CleanupFailure {
+            throw failure
         } catch {
             if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
             throw error
@@ -208,6 +259,7 @@ nonisolated final class InstallService: Sendable {
 
         var result: InstallResult
         do {
+            try source.recordMount(observation: observation)
             try source.verify()
             await progress("Finding app bundle")
             let sourceApp = try findApp(in: attachment.mountPoints)
@@ -216,7 +268,9 @@ nonisolated final class InstallService: Sendable {
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
             result = try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: false)
         } catch {
-            await diskImages.detach(attachment)
+            if let warning = await diskImages.detach(attachment) {
+                throw DiskImageService.CleanupFailure(cause: error, warning: warning)
+            }
             throw error
         }
 

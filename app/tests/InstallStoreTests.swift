@@ -1,4 +1,6 @@
 import Foundation
+import Combine
+import SwiftData
 
 @main
 struct InstallStoreTests {
@@ -29,14 +31,17 @@ struct InstallStoreTests {
         defaults.set(root.appendingPathComponent("Install").path, forKey: "installFolderPath")
         defaults.set(false, forKey: DeleteAfterInstall.storageKey)
 
-        try testHidesAcrossFolders(in: root, defaults: defaults)
+        try await testHidesAcrossFolders(in: root, defaults: defaults)
         try await testSwitchDuringInstall(in: root, defaults: defaults)
         try testRefreshDisconnectedFolder(in: root, defaults: defaults)
         try testSampleNotifications(in: root, defaults: defaults)
         try await testReplacedInstallers(in: root, defaults: defaults)
         try await testCleanup(in: root, defaults: defaults)
-        try testPendingCleanup(in: root, defaults: defaults)
+        try await testPendingCleanup(in: root, defaults: defaults)
         try await testKeptInstaller(in: root, defaults: defaults)
+        try await testDelayedDetection(in: root, defaults: defaults)
+        try await testDetectionBurst(in: root, defaults: defaults)
+        try await testFolderInventory(in: root, defaults: defaults)
         try await testZipRefresh(in: root, defaults: defaults)
     }
 
@@ -120,11 +125,19 @@ struct InstallStoreTests {
         let folder = root.appendingPathComponent("Source", isDirectory: true)
         let source = try makeApp(in: folder)
         let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        let store = InstallStore(defaults: defaults, modelContext: nil)
+        let configuration = ModelConfiguration(url: root.appendingPathComponent("History.store"))
+        let database = try ModelContainer(for: InstallRecord.self, configurations: configuration)
+        let store = InstallStore(defaults: defaults, modelContext: ModelContext(database))
         store.setInstallFolder(destination)
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
         try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        var finishedBeforeRefresh = false
+        let progress = store.$records.dropFirst().sink { _ in
+            finishedBeforeRefresh = store.installingItems.isEmpty && store.installedItems.count == 1
+        }
+        defer { progress.cancel() }
         store.installNow(item)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while store.records.isEmpty && .now < deadline {
@@ -133,8 +146,130 @@ struct InstallStoreTests {
         guard case .installed(let url, .kept) = store.currentJob?.state else {
             throw Failure(description: "The success notification did not report the retained installer")
         }
+        try expect(finishedBeforeRefresh, "A completed install kept spinning until the next folder scan")
         try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
                    "Expected both the download and installed copy")
+        let reloaded = InstallStore(defaults: defaults, modelContext: ModelContext(database))
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        try expect(reloaded.installedItems.count == 1, "Lost the installed source on relaunch")
+        try expect(reloaded.records.first?.sourceKey == item.snapshot.historyKey(for: item.kind),
+                   "Did not persist the source identity")
+        let other = root.appendingPathComponent("Other source", isDirectory: true)
+        _ = try makeApp(in: other)
+        reloaded.setWatchedFolder(other)
+        await reloaded.folderScan?.value
+        try expect(reloaded.readyItems.count == 1, "A download from another folder inherited installed status")
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        try files.moveItem(at: url, to: destination.appendingPathComponent("Moved.app"))
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        try expect(reloaded.installedItems.isEmpty && store.installedItems.isEmpty,
+                   "A missing app was still offered for cleanup")
+        try files.moveItem(at: destination.appendingPathComponent("Moved.app"), to: url)
+        try files.moveItem(at: source, to: root.appendingPathComponent("Previous.app"))
+        _ = try makeApp(in: folder)
+        try files.setAttributes([.modificationDate: item.snapshot.modificationDate], ofItemAtPath: source.path)
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        try expect(reloaded.readyItems.count == 1, "A replacement inherited installed status")
+        reloaded.records.first?.sourceKey = nil
+        reloaded.setWatchedFolder(folder)
+        await reloaded.folderScan?.value
+        try expect(reloaded.readyItems.count == 1, "Legacy history marked an unrelated download for cleanup")
+    }
+
+    private static func testDelayedDetection(in root: URL, defaults: UserDefaults) async throws {
+        for replace in [false, true] {
+            let folder = root.appendingPathComponent("Manual \(replace)", isDirectory: true)
+            let source = try makeApp(in: folder)
+            let store = InstallStore(defaults: defaults, modelContext: nil)
+            store.setInstallFolder(root.appendingPathComponent("Result \(replace)", isDirectory: true))
+            store.setWatchedFolder(folder)
+            await store.folderScan?.value
+            store.start()
+            await store.folderScan?.value
+            defer { store.stop() }
+            guard let item = store.readyItems.first else { throw Failure(description: "Missing manual installer") }
+            store.installNow(item)
+            try await eventually("Manual install did not finish") { !store.records.isEmpty }
+            try expect(store.records.first?.result == .success, "The manual install failed")
+            store.dismissCurrentJob()
+            if replace {
+                try files.moveItem(at: source, to: root.appendingPathComponent("Old.app"))
+                _ = try makeApp(in: folder)
+            }
+            store.didDetectInstaller(item.url)
+            if replace {
+                try expect(store.currentJob?.state == .awaitingApproval && store.currentJob?.hasCurrentSource == true,
+                           "A fresh same-name download was suppressed")
+            } else {
+                try expect(store.currentJob == nil, "Delayed detection prompted twice for the same download")
+            }
+        }
+    }
+
+    private static func testDetectionBurst(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Burst", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        for index in 0..<20 {
+            try Data([1]).write(to: folder.appendingPathComponent("Download-\(index).dmg"))
+        }
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        store.start()
+        await store.folderScan?.value
+        defer { store.stop() }
+        var listChanges = 0
+        let observation = store.$installableItems.dropFirst().sink { _ in listChanges += 1 }
+        defer { observation.cancel() }
+        let sources = store.readyItems
+        try expect(sources.count == 20, "Missing burst fixtures")
+        for item in sources { store.didDetectInstaller(item.url) }
+        try expect(listChanges == 0, "Detection republished the whole list for an unchanged folder")
+        for item in sources {
+            try expect(store.currentJob?.sourceURL == item.url, "Batching changed the approval queue")
+            store.cancelCurrentInstall()
+        }
+        try expect(store.currentJob == nil, "Duplicate prompt after the burst")
+    }
+
+    private static func testFolderInventory(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Inventory", isDirectory: true)
+        let app = try makeApp(in: folder)
+        let resource = app.appendingPathComponent("Contents/Large resource")
+        try Data(repeating: 1, count: 131_072).write(to: resource)
+        let loop = app.appendingPathComponent("Contents/Loop")
+        try files.createSymbolicLink(at: loop, withDestinationURL: folder)
+        let partial = folder.appendingPathComponent("Partial.app", isDirectory: true)
+        try files.createDirectory(at: partial, withIntermediateDirectories: false)
+        try Data().write(to: folder.appendingPathComponent("Empty.dmg"))
+
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        let cancelled = store.folderScan
+        let empty = root.appendingPathComponent("Switched", isDirectory: true)
+        try files.createDirectory(at: empty, withIntermediateDirectories: false)
+        store.setWatchedFolder(empty)
+        await cancelled?.value
+        await store.folderScan?.value
+        try expect(cancelled?.isCancelled == true && store.readyItems.isEmpty,
+                   "A cancelled scan published results in the new folder")
+
+        store.setWatchedFolder(folder)
+        for _ in 0..<12 { store.setWatchedFolder(folder) }
+        await store.folderScan?.value
+        try expect(store.readyItems.count == 1, "Empty or incomplete installers appeared as ready")
+        let size = store.readyItems.first?.sizeBytes ?? 0
+        try expect(size >= 131_072 && size < 132_096, "App size did not reflect the bundled files")
+        try Data(repeating: 1, count: 65_536).write(to: resource)
+        store.setWatchedFolder(folder)
+        await store.folderScan?.value
+        try expect(store.readyItems.first?.sizeBytes == size - 65_536, "Nested bundle size was stale")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
@@ -145,23 +280,28 @@ struct InstallStoreTests {
         var trashed = [URL]()
         let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
         store.promptForLatestInstallableInWatchedFolder()
         store.setInstallFolder(alias)
+        await store.folderScan?.value
         store.cleanup(item)
         store.promptForLatestInstallableInWatchedFolder()
         try expect(store.installableItems.isEmpty && store.currentJob == nil && trashed.isEmpty,
                    "An app in the install folder was offered as a download")
         store.setInstallFolder(folder)
+        await store.folderScan?.value
         try expect(store.installableItems.isEmpty, "A shared folder offered its own app for cleanup")
 
         let source = folder.appendingPathComponent("Download.dmg")
         try Data([1]).write(to: source)
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         guard let oldItem = store.readyItems.first else { throw Failure(description: "Missing shared folder DMG") }
         try Data([2]).write(to: source, options: .atomic)
         store.cleanup(oldItem)
         store.hide(oldItem)
+        await store.folderScan?.value
         try expect(trashed.isEmpty && store.hiddenInstallableItems.isEmpty, "A stale menu acted on a replacement")
         guard let newItem = store.readyItems.first else { throw Failure(description: "Missing replacement") }
         try Data([3, 4]).write(to: source)
@@ -171,12 +311,14 @@ struct InstallStoreTests {
         let another = folder.appendingPathComponent("Another.dmg")
         try Data([5]).write(to: another)
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         let pending = store.readyItems
         try expect(pending.count == 2, "Archives must still work when the folders are the same")
         pending.forEach { store.installNow($0) }
         pending.forEach { store.cleanup($0) }
         try expect(trashed.isEmpty, "Deleted an active or queued installer")
         store.setWatchedFolder(root)
+        await store.folderScan?.value
         store.cleanup(pending[0])
         try expect(trashed.isEmpty, "A stale action deleted a source from a different folder")
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -184,11 +326,12 @@ struct InstallStoreTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         store.cleanup(pending[0])
         try expect(trashed == [pending[0].url], "Blocked explicit deletion of a current, idle download")
     }
 
-    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) throws {
+    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) async throws {
         let folder = root.appendingPathComponent("Awaiting", isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         let first = folder.appendingPathComponent("First.dmg")
@@ -197,10 +340,12 @@ struct InstallStoreTests {
         var trashed = [URL]()
         let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         store.promptForLatestInstallableInWatchedFolder()
         let second = folder.appendingPathComponent("Second.dmg")
         try Data([2]).write(to: second)
         store.promptForLatestInstallableInWatchedFolder()
+        await store.folderScan?.value
         guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == second.lastPathComponent }) else {
             throw Failure(description: "Missing queued approval")
         }
@@ -217,6 +362,7 @@ struct InstallStoreTests {
         try Data([1]).write(to: file)
         let store = InstallStore(defaults: defaults, modelContext: nil)
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         store.promptForLatestInstallableInWatchedFolder()
         guard let first = store.currentJob, let oldItem = store.readyItems.first else {
             throw Failure(description: "Missing initial prompt")
@@ -226,6 +372,7 @@ struct InstallStoreTests {
         store.approveCurrentInstall()
         try expect(store.currentJob == nil && store.records.isEmpty, "A replacement inherited approval")
         store.installNow(oldItem)
+        await store.folderScan?.value
         try expect(store.currentJob == nil, "A stale menu action started a replacement")
         try expect(store.readyItems.first?.id != oldItem.id, "A stale row matched the new file")
         store.promptForLatestInstallableInWatchedFolder()
@@ -242,6 +389,7 @@ struct InstallStoreTests {
         let other = folder.appendingPathComponent("Other.dmg")
         try Data([4]).write(to: other)
         store.setWatchedFolder(folder)
+        await store.folderScan?.value
         guard let running = store.readyItems.first(where: { $0.url.lastPathComponent == "Other.dmg" }),
               let queued = store.readyItems.first(where: { $0.url.lastPathComponent == "Same.dmg" }) else {
             throw Failure(description: "Missing queue fixtures")
@@ -255,6 +403,7 @@ struct InstallStoreTests {
         while store.currentJob != nil && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
+        await store.folderScan?.value
         try expect(store.currentJob == nil && store.readyItems.count == 2,
                    "An explicit queued install was transferred to a replacement")
     }
@@ -316,6 +465,7 @@ struct InstallStoreTests {
         }
         let store = InstallStore(defaults: defaults, modelContext: nil)
         store.setWatchedFolder(first)
+        await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing first installer") }
         store.installNow(item)
         // Switch before the new task can run. The old task still owns the install slot.
@@ -342,7 +492,7 @@ struct InstallStoreTests {
         try expect(store.currentJob == nil, "Refreshing a paused folder left a deleted installer pending")
     }
 
-    private static func testHidesAcrossFolders(in root: URL, defaults: UserDefaults) throws {
+    private static func testHidesAcrossFolders(in root: URL, defaults: UserDefaults) async throws {
         let nested = root.appendingPathComponent("Nested", isDirectory: true)
         try files.createDirectory(at: nested, withIntermediateDirectories: false)
         let first = root.appendingPathComponent("Example.dmg")
@@ -352,25 +502,32 @@ struct InstallStoreTests {
 
         let store = InstallStore(defaults: defaults, modelContext: nil)
         store.setWatchedFolder(nested)
+        await store.folderScan?.value
         guard let nestedItem = store.readyItems.first else { throw Failure(description: "Missing nested installer") }
         store.hide(nestedItem)
         store.setWatchedFolder(root)
+        await store.folderScan?.value
         guard let otherItem = store.readyItems.first else { throw Failure(description: "Hides leaked across folders") }
         store.hide(otherItem)
         store.setWatchedFolder(nested)
+        await store.folderScan?.value
         try expect(store.hiddenInstallableItems.map(\.url.standardizedFileURL) == [second.standardizedFileURL],
                    "Lost nested hide after changing folders")
 
         let reopened = InstallStore(defaults: defaults, modelContext: nil)
         reopened.setWatchedFolder(root)
+        await reopened.folderScan?.value
         try expect(reopened.hiddenInstallableItems.map(\.url.standardizedFileURL) == [first.standardizedFileURL],
                    "Lost hide after relaunch")
         try files.removeItem(at: first)
         reopened.setInstallFolder(reopened.installFolderURL)
+        await reopened.folderScan?.value
         try expect(defaults.stringArray(forKey: "hiddenInstallablePaths") == [second.standardizedFileURL.path],
                    "Only the deleted item in the scanned folder should be forgotten")
         reopened.setWatchedFolder(nested)
+        await reopened.folderScan?.value
         reopened.unhide(nestedItem)
+        await reopened.folderScan?.value
         try expect(reopened.readyItems.map(\.url.standardizedFileURL) == [second.standardizedFileURL],
                    "Unhide did not restore installer")
     }
