@@ -17,10 +17,11 @@ struct MainWindowView: View {
                 LazyVStack(alignment: .leading, spacing: 24) {
                     availableSection
 
-                    if !installedAppItems.isEmpty {
+                    let installedItems = installedAppItems
+                    if !installedItems.isEmpty {
                         appItemSection(
                             title: "Installed",
-                            items: installedAppItems,
+                            items: installedItems,
                             emptyTitle: "No installed apps to delete",
                             emptySystemImage: "checkmark.circle"
                         )
@@ -191,32 +192,36 @@ struct MainWindowView: View {
     }
 
     private var availableSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Capture one sorted snapshot per section, including for the row separators.
+        let availableItems = availableAppItems
+        let hiddenItems = showsHiddenItems ? hiddenAppItems : []
+
+        return VStack(alignment: .leading, spacing: 12) {
             appItemSectionHeader(
                 title: "Available",
-                items: availableAppItems,
+                items: availableItems,
                 showsHiddenToggle: true
             )
 
-            if availableAppItems.isEmpty {
+            if availableItems.isEmpty {
                 AvailableAppsEmptyState()
             }
 
-            if !availableAppItems.isEmpty || (showsHiddenItems && !hiddenAppItems.isEmpty) {
+            if !availableItems.isEmpty || !hiddenItems.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(Array(availableAppItems.enumerated()), id: \.element.id) { index, item in
-                        AppItemElement(item: item, showsSeparator: showsAvailableSeparator(after: index), actions: {
+                    ForEach(Array(availableItems.enumerated()), id: \.element.id) { index, item in
+                        AppItemElement(item: item, showsSeparator: index < availableItems.count - 1, actions: {
                             controls(for: item)
                         }, contextMenuActions: {
                             contextMenuActions(for: item)
                         })
                     }
 
-                    if showsHiddenItems && !hiddenAppItems.isEmpty {
-                        hiddenSubheading
+                    if !hiddenItems.isEmpty {
+                        hiddenSubheading(for: hiddenItems, hasAvailableItems: !availableItems.isEmpty)
 
-                        ForEach(Array(hiddenAppItems.enumerated()), id: \.element.id) { index, item in
-                            AppItemElement(item: item, showsSeparator: index < hiddenAppItems.count - 1, actions: {
+                        ForEach(Array(hiddenItems.enumerated()), id: \.element.id) { index, item in
+                            AppItemElement(item: item, showsSeparator: index < hiddenItems.count - 1, actions: {
                                 controls(for: item)
                             }, contextMenuActions: {
                                 contextMenuActions(for: item)
@@ -228,24 +233,20 @@ struct MainWindowView: View {
         }
     }
 
-    private func showsAvailableSeparator(after index: Int) -> Bool {
-        index < availableAppItems.count - 1
-    }
-
-    private var hiddenSubheading: some View {
+    private func hiddenSubheading(for hiddenItems: [AppItem], hasAvailableItems: Bool) -> some View {
         HStack(spacing: 8) {
             Text("Hidden")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 6) {
-                Text(itemCountText(for: hiddenAppItems.count))
+                Text(itemCountText(for: hiddenItems.count))
 
                 Rectangle()
                     .fill(.secondary.opacity(0.35))
                     .frame(width: 1, height: 11)
 
-                Text(totalSizeText(for: hiddenAppItems))
+                Text(totalSizeText(for: hiddenItems))
             }
             .font(.caption.weight(.medium))
             .foregroundStyle(.secondary)
@@ -263,7 +264,7 @@ struct MainWindowView: View {
             .buttonStyle(.plain)
             .help("Hide Hidden Items")
         }
-        .padding(.top, availableAppItems.isEmpty ? 0 : 10)
+        .padding(.top, hasAvailableItems ? 10 : 0)
         .padding(.bottom, 4)
     }
 
@@ -357,8 +358,8 @@ struct MainWindowView: View {
             primaryCapsuleActionLabel("Install", systemImage: "arrow.down")
         }
         .buttonStyle(.plain)
-        .disabled(installableItem(for: item) == nil)
-        .opacity(installableItem(for: item) == nil ? 0.5 : 1)
+        .disabled(!item.hasInstaller)
+        .opacity(item.hasInstaller ? 1 : 0.5)
     }
 
     private func cleanupButton(for item: AppItem) -> some View {
@@ -369,7 +370,7 @@ struct MainWindowView: View {
         } label: {
             Label("Delete", systemImage: "trash")
         }
-        .disabled(installableItem(for: item) == nil)
+        .disabled(!item.hasInstaller)
     }
 
     private func cleanupIconButton(for item: AppItem) -> some View {
@@ -385,23 +386,28 @@ struct MainWindowView: View {
                 .frame(width: 30, height: 30)
         }
         .buttonStyle(.plain)
-        .disabled(installableItem(for: item) == nil)
-        .opacity(installableItem(for: item) == nil ? 0.5 : 1)
+        .disabled(!item.hasInstaller)
+        .opacity(item.hasInstaller ? 1 : 0.5)
+    }
+
+    private func openApp(for item: AppItem) {
+        guard item.canOpen else { return }
+        if let appURL = item.appURL {
+            NSWorkspace.shared.open(appURL)
+        } else if let installableItem = installableItem(for: item) {
+            store.openApp(installableItem)
+        }
     }
 
     private func openButton(for item: AppItem) -> some View {
         Button {
-            if let appURL = item.appURL {
-                NSWorkspace.shared.open(appURL)
-            } else if let installableItem = installableItem(for: item) {
-                store.openApp(installableItem)
-            }
+            openApp(for: item)
         } label: {
             primaryCapsuleActionLabel("Open")
         }
         .buttonStyle(.plain)
-        .disabled(item.appURL == nil && installableItem(for: item) == nil)
-        .opacity(item.appURL == nil && installableItem(for: item) == nil ? 0.5 : 1)
+        .disabled(!item.canOpen)
+        .opacity(item.canOpen ? 1 : 0.5)
     }
 
     private func primaryCapsuleActionLabel(_ title: String, systemImage: String? = nil) -> some View {
@@ -477,7 +483,7 @@ struct MainWindowView: View {
         } label: {
             Label("Install", systemImage: "arrow.down")
         }
-        .disabled(installableItem(for: item) == nil)
+        .disabled(!item.hasInstaller)
     }
 
     private func cleanupMenuAction(for item: AppItem) -> some View {
@@ -488,20 +494,16 @@ struct MainWindowView: View {
         } label: {
             Label("Delete", systemImage: "trash")
         }
-        .disabled(installableItem(for: item) == nil)
+        .disabled(!item.hasInstaller)
     }
 
     private func openMenuAction(for item: AppItem) -> some View {
         Button {
-            if let appURL = item.appURL {
-                NSWorkspace.shared.open(appURL)
-            } else if let installableItem = installableItem(for: item) {
-                store.openApp(installableItem)
-            }
+            openApp(for: item)
         } label: {
             Label("Open", systemImage: "arrow.up.right.square")
         }
-        .disabled(item.appURL == nil && installableItem(for: item) == nil)
+        .disabled(!item.canOpen)
     }
 
     private func hideMenuAction(for item: AppItem) -> some View {
@@ -512,7 +514,7 @@ struct MainWindowView: View {
         } label: {
             Label("Hide", systemImage: "eye.slash")
         }
-        .disabled(installableItem(for: item) == nil)
+        .disabled(!item.hasInstaller)
     }
 
     private func showMenuAction(for item: AppItem) -> some View {
@@ -523,21 +525,24 @@ struct MainWindowView: View {
         } label: {
             Label("Unhide", systemImage: "eye")
         }
-        .disabled(installableItem(for: item) == nil)
+        .disabled(!item.hasInstaller)
     }
 
     private func revealInFinderMenuAction(for item: AppItem) -> some View {
         Button {
-            if let revealURL = item.revealURL {
+            if !item.isDebugSample, let revealURL = item.revealURL {
                 NSWorkspace.shared.activateFileViewerSelecting([revealURL])
             }
         } label: {
             Label("Show in Finder", systemImage: "finder")
         }
+        .disabled(item.isDebugSample)
     }
 
     private func installableItem(for appItem: AppItem) -> InstallableItem? {
-        (store.installableItems + store.hiddenInstallableItems).first { $0.id == appItem.id }
+        // Resolve again at click time in case the installer disappeared while a menu was open.
+        store.installableItems.first { $0.id == appItem.id }
+            ?? store.hiddenInstallableItems.first { $0.id == appItem.id }
     }
 }
 
@@ -893,23 +898,12 @@ private struct LocationSegmentButton: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
         } else {
-            Text(shortPath(for: url))
+            Text((url.path as NSString).abbreviatingWithTildeInPath)
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
         }
-    }
-
-    private func shortPath(for url: URL) -> String {
-        let path = url.path(percentEncoded: false)
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false)
-
-        if path.hasPrefix(homePath) {
-            return "~" + path.dropFirst(homePath.count)
-        }
-
-        return path
     }
 }
 
@@ -1181,6 +1175,14 @@ private extension AppItem.State {
 }
 
 private extension AppItem {
+    var hasInstaller: Bool {
+        fileURL != nil && !isDebugSample
+    }
+
+    var canOpen: Bool {
+        !isDebugSample && (appURL != nil || hasInstaller)
+    }
+
     var revealURL: URL? {
         fileURL ?? appURL
     }

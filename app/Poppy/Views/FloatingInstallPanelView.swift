@@ -2,10 +2,11 @@ import SwiftUI
 
 struct FloatingInstallPanelView: View {
     let job: InstallJob
-    @ObservedObject var store: InstallStore
+    let performAction: ((InstallStore) -> Void) -> Void
+    @AppStorage(AutoInstallDetectedApplications.storageKey) private var automaticallyInstallDetectedApplications = false
     @AppStorage(NotificationDismissalDelay.storageKey) private var notificationDismissalDelayValue = NotificationDismissalDelay.after15Seconds.rawValue
     @Environment(\.colorScheme) private var colorScheme
-    @State private var notificationCountdownStart = Date()
+    @State private var notificationCountdownStart = SuspendingClock.now
 
     var body: some View {
         Group {
@@ -21,12 +22,31 @@ struct FloatingInstallPanelView: View {
             }
         }
         .frame(height: 62)
+        .task(id: countdown) { [countdown] in
+            guard let countdown else { return }
+            // Give the user the full countdown even if the Mac sleeps.
+            notificationCountdownStart = .now
+            do {
+                try await Task.sleep(for: .seconds(countdown.seconds), clock: .suspending)
+            } catch {
+                return
+            }
+            // Settings can change before SwiftUI cancels an old task.
+            guard !Task.isCancelled, countdown == currentCountdown(in: .standard) else { return }
+            performAction { store in
+                switch countdown.action {
+                case .approve: store.approveCurrentInstall()
+                case .cancel: store.cancelCurrentInstall()
+                case .dismiss: store.dismissCurrentJob()
+                }
+            }
+        }
     }
 
     private var approvalView: some View {
         HStack(spacing: 12) {
             Button {
-                store.cancelCurrentInstall()
+                performAction { $0.cancelCurrentInstall() }
             } label: {
                 approvalDismissButtonLabel
             }
@@ -48,7 +68,7 @@ struct FloatingInstallPanelView: View {
             .layoutPriority(1)
 
             Button {
-                store.approveCurrentInstall()
+                performAction { $0.approveCurrentInstall() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down")
@@ -73,29 +93,6 @@ struct FloatingInstallPanelView: View {
         .frame(minHeight: 62)
         .background(capsuleBackground)
         .fixedSize(horizontal: true, vertical: true)
-        .onAppear {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: job.id) {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: notificationDismissalDelayValue) {
-            notificationCountdownStart = Date()
-        }
-        .task(id: approvalDismissalTaskID) {
-            if let seconds = approvalAutoInstallSeconds {
-                try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-                guard !Task.isCancelled else { return }
-                store.approveCurrentInstall()
-                return
-            }
-
-            guard let seconds = notificationDismissalDelay.seconds else { return }
-
-            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            store.cancelCurrentInstall()
-        }
     }
 
     private var approvalDismissButtonLabel: some View {
@@ -103,7 +100,7 @@ struct FloatingInstallPanelView: View {
             Circle()
                 .fill(leftButtonBackground)
 
-            if notificationDismissalDelay.seconds != nil && approvalAutoInstallSeconds == nil {
+            if countdown?.action == .cancel {
                 notificationCountdownRing
             }
 
@@ -115,9 +112,9 @@ struct FloatingInstallPanelView: View {
     }
 
     private var notificationCountdownRing: some View {
-        TimelineView(.animation) { context in
+        TimelineView(.animation) { _ in
             Circle()
-                .trim(from: 0, to: notificationCountdownProgress(at: context.date))
+                .trim(from: 0, to: 1 - countdownProgress)
                 .stroke(
                     notificationCountdownRingColor,
                     style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
@@ -129,14 +126,15 @@ struct FloatingInstallPanelView: View {
 
     @ViewBuilder
     private var installButtonBackground: some View {
-        if approvalAutoInstallSeconds != nil {
-            TimelineView(.animation) { context in
+        if countdown?.action == .approve {
+            TimelineView(.animation) { _ in
+                let progress = countdownProgress
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
                         Color.blue.opacity(0.42)
 
                         Color.accentColor
-                            .frame(width: proxy.size.width * approvalAutoInstallProgress(at: context.date))
+                            .frame(width: proxy.size.width * progress)
                     }
                 }
             }
@@ -149,7 +147,7 @@ struct FloatingInstallPanelView: View {
         HStack(spacing: 12) {
             if isFailed {
                 Button {
-                    store.dismissCurrentJob()
+                    performAction { $0.dismissCurrentJob() }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
@@ -195,7 +193,7 @@ struct FloatingInstallPanelView: View {
     private var installingView: some View {
         HStack(spacing: 12) {
             Button {
-                store.cancelCurrentInstall()
+                performAction { $0.cancelCurrentInstall() }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 15, weight: .bold, design: .rounded))
@@ -232,7 +230,7 @@ struct FloatingInstallPanelView: View {
     private var installedView: some View {
         HStack(spacing: 12) {
             Button {
-                store.dismissCurrentJob()
+                performAction { $0.dismissCurrentJob() }
             } label: {
                 installedDismissButtonLabel
             }
@@ -254,7 +252,7 @@ struct FloatingInstallPanelView: View {
             .layoutPriority(1)
 
             Button {
-                store.openInstalledApp()
+                performAction { $0.openInstalledApp() }
             } label: {
                 Text("Open")
                     .font(.system(.headline, design: .rounded, weight: .semibold))
@@ -270,22 +268,6 @@ struct FloatingInstallPanelView: View {
         .frame(minHeight: 62)
         .background(capsuleBackground)
         .fixedSize(horizontal: true, vertical: true)
-        .onAppear {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: job.id) {
-            notificationCountdownStart = Date()
-        }
-        .onChange(of: notificationDismissalDelayValue) {
-            notificationCountdownStart = Date()
-        }
-        .task(id: installedDismissalTaskID) {
-            guard let seconds = notificationDismissalDelay.seconds else { return }
-
-            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            store.dismissCurrentJob()
-        }
     }
 
     private var installedDismissButtonLabel: some View {
@@ -293,7 +275,7 @@ struct FloatingInstallPanelView: View {
             Circle()
                 .fill(leftButtonBackground)
 
-            if notificationDismissalDelay.seconds != nil {
+            if countdown?.action == .dismiss {
                 notificationCountdownRing
             }
 
@@ -314,43 +296,29 @@ struct FloatingInstallPanelView: View {
             }
     }
 
-    private var notificationDismissalDelay: NotificationDismissalDelay {
-        NotificationDismissalDelay(rawValue: notificationDismissalDelayValue) ?? .after15Seconds
+    private var countdown: NotificationCountdown? {
+        makeCountdown(autoInstallEnabled: automaticallyInstallDetectedApplications, delay: notificationDismissalDelayValue)
     }
 
-    private var approvalDismissalTaskID: String {
-        "\(job.id.uuidString)-\(notificationDismissalDelayValue)-\(approvalAutoInstallSeconds ?? 0)"
+    private func currentCountdown(in defaults: UserDefaults) -> NotificationCountdown? {
+        makeCountdown(
+            autoInstallEnabled: defaults.bool(forKey: AutoInstallDetectedApplications.storageKey),
+            delay: defaults.string(forKey: NotificationDismissalDelay.storageKey) ?? ""
+        )
     }
 
-    private var installedDismissalTaskID: String {
-        "\(job.id.uuidString)-\(notificationDismissalDelayValue)-installed"
+    private func makeCountdown(autoInstallEnabled: Bool, delay: String) -> NotificationCountdown? {
+        NotificationCountdown(
+            jobID: job.id,
+            state: job.state,
+            approvalBehavior: job.approvalBehavior,
+            autoInstallEnabled: autoInstallEnabled,
+            dismissalDelay: NotificationDismissalDelay(rawValue: delay) ?? .after15Seconds
+        )
     }
 
-    private var approvalAutoInstallSeconds: Int? {
-        guard case .autoInstall(let seconds) = job.approvalBehavior else {
-            return nil
-        }
-
-        return seconds
-    }
-
-    private func notificationCountdownProgress(at date: Date) -> CGFloat {
-        guard let seconds = notificationDismissalDelay.seconds else {
-            return 0
-        }
-
-        let elapsed = date.timeIntervalSince(notificationCountdownStart)
-        let remaining = max(0, TimeInterval(seconds) - elapsed)
-        return CGFloat(remaining / TimeInterval(seconds))
-    }
-
-    private func approvalAutoInstallProgress(at date: Date) -> CGFloat {
-        guard let seconds = approvalAutoInstallSeconds else {
-            return 0
-        }
-
-        let elapsed = date.timeIntervalSince(notificationCountdownStart)
-        return min(1, max(0, CGFloat(elapsed / TimeInterval(seconds))))
+    private var countdownProgress: CGFloat {
+        countdown?.progress(after: notificationCountdownStart.duration(to: .now)) ?? 0
     }
 
     @ViewBuilder
@@ -362,7 +330,7 @@ struct FloatingInstallPanelView: View {
             InstallingSpinner(size: 40)
         case .installed:
             Button {
-                store.openInstalledApp()
+                performAction { $0.openInstalledApp() }
             } label: {
                 Text("Open")
                     .font(.system(.headline, design: .rounded, weight: .semibold))
@@ -374,7 +342,7 @@ struct FloatingInstallPanelView: View {
             .keyboardShortcut(.defaultAction)
         case .failed:
             Button {
-                store.dismissCurrentJob()
+                performAction { $0.dismissCurrentJob() }
             } label: {
                 Text("Dismiss")
                     .font(.system(.headline, design: .rounded, weight: .semibold))

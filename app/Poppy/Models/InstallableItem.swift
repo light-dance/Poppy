@@ -21,7 +21,11 @@ nonisolated enum InstallableKind: Equatable, Sendable {
     }
 
     init?(url: URL) {
-        switch url.pathExtension.lowercased() {
+        self.init(pathExtension: url.pathExtension)
+    }
+
+    init?(pathExtension: String) {
+        switch pathExtension.lowercased() {
         case "dmg":
             self = .diskImage
         case "app":
@@ -41,8 +45,13 @@ struct InstallableItem: Identifiable, Equatable {
         case installed(appURL: URL, installedAt: Date?)
     }
 
-    var id: String { url.path }
+    // A menu opened for a previous file must not resolve to its same-name replacement.
+    var id: String {
+        let file = snapshot.identity
+        return "\(file.device):\(file.inode):\(file.creationDate.timeIntervalSinceReferenceDate.bitPattern):\(url.path)"
+    }
     let url: URL
+    let snapshot: InstallerFileSnapshot
     let kind: InstallableKind
     let status: Status
     let metadataDate: Date?

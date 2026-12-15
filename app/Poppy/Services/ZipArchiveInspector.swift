@@ -1,40 +1,113 @@
 import Foundation
 
 nonisolated enum ZipArchiveInspector {
-    /// Returns the archive path of the shallowest `.app` bundle, ignoring AppleDouble metadata.
+    /// Return the path of the outermost app, preferring the actual app to an accompanying uninstaller.
+    @concurrent
     static func findAppEntry(in zipURL: URL) async throws -> String? {
-        let result = try await Shell.run("/usr/bin/zipinfo", arguments: ["-1", zipURL.path])
-        guard result.status == 0 else {
-            let message = [result.error, result.output]
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            throw InstallServiceError.archiveReadFailed(message)
+        try Task.checkCancellation()
+        // zipinfo treats brackets and other characters in an archive path as wildcards.
+        // Pass the actual file on stdin and list only bundle metadata, even for very large apps.
+        var listing = try await Shell.run(
+            "/usr/bin/zipinfo",
+            arguments: ["-1", "/dev/fd/0", "*/Info.plist"],
+            standardInputURL: zipURL
+        )
+        try Task.checkCancellation()
+        // No matching files, or a valid empty ZIP, are both final answers.
+        if listing.status == 11 || (listing.status == 1 && listing.output.hasPrefix("Empty zipfile.")) {
+            return nil
+        }
+        try checkStatus(listing)
+
+        // zipinfo can replace Unicode bytes with '?' and display control characters as '^J'.
+        // bsdtar also lists partial archives, so first verify the central directory with zipinfo.
+        let output = listing.output
+        let escaped = output.isEmpty || output.contains("?") || output.contains("^") || output.contains("\u{fffd}")
+        if escaped {
+            listing = try await Shell.run(
+                "/usr/bin/env",
+                arguments: [
+                    "LC_ALL=C", "/usr/bin/bsdtar", "--options", "zip:!mac-ext",
+                    "-tf", "/dev/fd/0", "--include", "*/Info.plist"
+                ],
+                standardInputURL: zipURL
+            )
+            try Task.checkCancellation()
+            try checkStatus(listing)
         }
 
-        var bestEntry: (path: String, depth: Int)?
-        for line in result.output.split(separator: "\n") {
-            let entry = String(line)
-            guard !entry.hasPrefix("__MACOSX/") else { continue }
-
-            let components = entry.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-            guard isSafeZipPath(entry, components: components) else { continue }
-
-            if let appIndex = components.firstIndex(where: {
-                URL(fileURLWithPath: $0).pathExtension.lowercased() == "app"
-            }), appIndex < (bestEntry?.depth ?? .max) {
-                bestEntry = (components[...appIndex].joined(separator: "/"), appIndex)
-            }
+        var best: AppEntry?
+        for line in listing.output.split(separator: "\n") where line.hasSuffix("/Info.plist") {
+            guard let entry = escaped ? unescapePath(line) : line, let candidate = AppEntry(entry) else { continue }
+            if let current = best, !candidate.isPreferred(over: current) { continue }
+            best = candidate
         }
-
-        return bestEntry?.path
+        return best?.path
     }
 
     static func containsAppBundle(_ zipURL: URL) async -> Bool {
         (try? await findAppEntry(in: zipURL)) != nil
     }
 
-    private static func isSafeZipPath(_ entry: String, components: [String]) -> Bool {
-        !entry.hasPrefix("/") && !components.isEmpty && !components.contains("..")
+    // In a UTF-8 locale bsdtar can escape only part of a multi-byte character. The C locale
+    // escapes all non-ASCII bytes. Decode after splitting lines so embedded newlines stay in names.
+    private static func unescapePath(_ line: Substring) -> Substring? {
+        guard line.contains("\\") else { return line }
+        let controls: [Character: UInt8] = ["\\": 92, "a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13]
+        var remaining = line
+        var bytes: [UInt8] = []
+        while let slash = remaining.firstIndex(of: "\\") {
+            bytes.append(contentsOf: remaining[..<slash].utf8)
+            remaining = remaining[remaining.index(after: slash)...]
+            guard let first = remaining.first else { return nil }
+            if let byte = controls[first] {
+                bytes.append(byte)
+                remaining.removeFirst()
+            } else {
+                let octal = remaining.prefix(3)
+                guard octal.count == 3, let byte = UInt8(octal, radix: 8), byte != 0 else { return nil }
+                bytes.append(byte)
+                remaining.removeFirst(3)
+            }
+        }
+        bytes.append(contentsOf: remaining.utf8)
+        guard let path = String(bytes: bytes, encoding: .utf8) else { return nil }
+        return path[...]
+    }
+
+    private static func checkStatus(_ result: ShellResult) throws {
+        guard result.status == 0 else {
+            let message = result.error.isEmpty ? result.output : result.error
+            throw InstallServiceError.archiveReadFailed(message.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    private struct AppEntry {
+        let path: String
+        let depth: Int
+        let isUninstaller: Bool
+
+        init?(_ entry: Substring) {
+            guard !entry.hasPrefix("/") else { return nil }
+            let components = entry.split(separator: "/").filter { $0 != "." }
+            guard !components.contains(where: { $0 == ".." || $0 == "__MACOSX" || $0.hasPrefix("._") }),
+                  let index = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }),
+                  components[index].count > 4 else { return nil }
+
+            // A plain file or symlink named *.app isn't a bundle. Ignore nested helpers in other apps.
+            let metadata = components[(index + 1)...]
+            guard metadata.elementsEqual(["Contents", "Info.plist"]) || metadata.elementsEqual(["Info.plist"]) else {
+                return nil
+            }
+            path = components[...index].joined(separator: "/")
+            depth = index
+            isUninstaller = components[index].localizedCaseInsensitiveContains("uninstall")
+        }
+
+        func isPreferred(over other: Self) -> Bool {
+            if isUninstaller != other.isUninstaller { return !isUninstaller }
+            if depth != other.depth { return depth < other.depth }
+            return path.localizedStandardCompare(other.path) == .orderedAscending
+        }
     }
 }

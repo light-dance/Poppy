@@ -1,13 +1,15 @@
 import AppKit
+import Combine
 import Sparkle
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     static let showsDebugMenuKey = "ShowsDebugMenu"
 
     let lifecycle = AppLifecycleController()
-    private let loginItemController = LoginItemController()
+    let store = InstallStore()
+    private let loginItemSettings = LoginItemSettings()
     private let panelController = FloatingInstallPanelController()
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true,
@@ -17,10 +19,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
 
+    @Published private(set) var launchAtLogin = false
+    @Published private(set) var canCheckForUpdates = false
+    @Published private(set) var automaticallyChecksForUpdates = false
+
+    override init() {
+        super.init()
+        let updater = updaterController.updater
+        updater.publisher(for: \.canCheckForUpdates)
+            .removeDuplicates()
+            .assign(to: &$canCheckForUpdates)
+        updater.publisher(for: \.automaticallyChecksForUpdates)
+            .removeDuplicates()
+            .assign(to: &$automaticallyChecksForUpdates)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
         lifecycle.applicationDidFinishLaunching()
         installDebugMenuShortcutMonitor()
+
+        // The main window may be restored late or recreated while watching is paused.
+        let defaults = UserDefaults.standard
+        let loginKey = LoginItemController.launchAtLoginKey
+        updateLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
+        panelController.bind(to: store)
+        store.start()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The user can revoke or approve launch access in System Settings.
+        updateLaunchAtLogin()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -29,17 +58,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @discardableResult
-    func configureLaunchAtLogin(_ isEnabled: Bool, showsAlert: Bool = false) -> Bool {
-        do {
-            try loginItemController.configureLaunchAtLogin(isEnabled)
-            return true
-        } catch {
-            NSLog("Failed to update launch at login: \(error.localizedDescription)")
-            if showsAlert {
-                showLaunchAtLoginError(error)
+    func updateLaunchAtLogin(_ requested: Bool? = nil, fromSettings: Bool = false) {
+        loginItemSettings.update(requested, fromSettings: fromSettings) { [weak self] enabled, error in
+            guard let self else { return }
+            if fromSettings || launchAtLogin != enabled {
+                launchAtLogin = enabled
             }
-            return false
+            if let error {
+                NSLog("Failed to update launch at login: \(error.localizedDescription)")
+                if fromSettings {
+                    showLaunchAtLoginError(error)
+                }
+            }
         }
     }
 
@@ -61,26 +91,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    func bind(to store: InstallStore) {
-        panelController.bind(to: store)
-    }
-
-    @MainActor
     func setNotificationPosition(_ position: NotificationPosition) {
         panelController.setNotificationPosition(position)
     }
 
-    var canCheckForUpdates: Bool {
-        updaterController.updater.canCheckForUpdates
-    }
-
-    var automaticallyChecksForUpdates: Bool {
-        get {
-            updaterController.updater.automaticallyChecksForUpdates
-        }
-        set {
-            updaterController.updater.automaticallyChecksForUpdates = newValue
-        }
+    func setAutomaticallyChecksForUpdates(_ isEnabled: Bool) {
+        updaterController.updater.automaticallyChecksForUpdates = isEnabled
     }
 
     @MainActor
@@ -105,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         window.center()
 
+        lifecycle.observeSecondaryWindow(window)
         let controller = NSWindowController(window: window)
         aboutWindowController = controller
         controller.showWindow(nil)
@@ -113,17 +130,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func installDebugMenuShortcutMonitor() {
         debugMenuShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 47 else {
-                return event
-            }
+            // Command-Shift-period belongs to the folder picker while it is open.
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option, .function])
+            guard let self, modifiers == [.command, .shift],
+                  event.characters(byApplyingModifiers: []) == ".",
+                  NSApp.modalWindow == nil, !(event.window is NSSavePanel), !(NSApp.keyWindow is NSSavePanel)
+            else { return event }
 
-            let requiredModifiers: NSEvent.ModifierFlags = [.command, .shift]
-            let activeModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard activeModifiers.isSuperset(of: requiredModifiers) else {
-                return event
+            if !event.isARepeat {
+                self.toggleDebugMenu()
             }
-
-            self?.toggleDebugMenu()
             return nil
         }
     }
@@ -136,21 +152,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct PoppyApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        PoppyScenes(appDelegate: appDelegate, store: appDelegate.store)
+            .onChange(of: scenePhase, initial: true) {
+                appDelegate.lifecycle.setMainWindowOpener { [openWindow] in
+                    openWindow(id: "main")
+                }
+            }
+    }
+}
+
+private struct PoppyScenes: Scene {
     private static let menuItemNameLimit = 22
 
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @ObservedObject var appDelegate: AppDelegate
+    @ObservedObject var store: InstallStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppLifecycleController.hideInDockKey) private var hideInDock = true
     @AppStorage(AppLifecycleController.hideInMenuBarKey) private var hideInMenuBar = false
-    @AppStorage(LoginItemController.launchAtLoginKey) private var launchAtLogin = true
     @AppStorage(DeleteAfterInstall.storageKey) private var deleteAfterInstall = true
     @AppStorage(AutoInstallDetectedApplications.storageKey) private var automaticallyInstallDetectedApplications = false
     @AppStorage(NotificationPosition.storageKey) private var notificationPositionValue = NotificationPosition.topRight.rawValue
     @AppStorage(NotificationDismissalDelay.storageKey) private var notificationDismissalDelayValue = NotificationDismissalDelay.after15Seconds.rawValue
     @AppStorage(HiddenItemsVisibility.storageKey) private var showsHiddenItems = false
     @AppStorage(AppDelegate.showsDebugMenuKey) private var showsDebugMenu = false
-    @StateObject private var store = InstallStore()
 
     var body: some Scene {
         WindowGroup("Poppy", id: "main") {
@@ -174,17 +204,6 @@ struct PoppyApp: App {
                             .allowsHitTesting(false)
                     }
                 }
-                .task {
-                    appDelegate.lifecycle.configure {
-                        openWindow(id: "main")
-                    }
-                    appDelegate.lifecycle.setHideInDock(hideInDock)
-                    appDelegate.lifecycle.setHideInMenuBar(hideInMenuBar)
-                    appDelegate.configureLaunchAtLogin(launchAtLogin)
-                    appDelegate.setNotificationPosition(notificationPosition)
-                    appDelegate.bind(to: store)
-                    store.start()
-                }
                 .background {
                     WindowLifecycleReporter { window in
                         appDelegate.lifecycle.observeMainWindow(window)
@@ -203,13 +222,6 @@ struct PoppyApp: App {
                     appDelegate.checkForUpdates()
                 }
                 .disabled(!appDelegate.canCheckForUpdates)
-            }
-            CommandGroup(after: .appInfo) {
-                Button("Toggle Debug Menu") {
-                    showsDebugMenu.toggle()
-                }
-                .keyboardShortcut(".", modifiers: [.command, .shift])
-                .hidden()
             }
             CommandGroup(replacing: .newItem) {
                 Button(store.isWatching ? "Pause Watching" : "Start Watching") {
@@ -308,7 +320,12 @@ struct PoppyApp: App {
             )
         ) {
             Button {
-                appDelegate.lifecycle.showMainWindow()
+                // Let the status menu finish tracking before activating a window.
+                DispatchQueue.main.async { [appDelegate, openWindow] in
+                    appDelegate.lifecycle.showMainWindow {
+                        openWindow(id: "main")
+                    }
+                }
             } label: {
                 Label("Open Poppy", systemImage: "sidebar.left")
             }
@@ -356,8 +373,10 @@ struct PoppyApp: App {
             Divider()
 
             Button {
-                appDelegate.lifecycle.showSettings {
-                    openSettings()
+                DispatchQueue.main.async { [appDelegate, openSettings] in
+                    appDelegate.lifecycle.showSettings {
+                        openSettings()
+                    }
                 }
             } label: {
                 Label("Settings", systemImage: "gearshape")
@@ -390,14 +409,8 @@ struct PoppyApp: App {
                     }
                 ),
                 launchAtLogin: Binding(
-                    get: { launchAtLogin },
-                    set: { newValue in
-                        let previousValue = launchAtLogin
-                        launchAtLogin = newValue
-                        if !appDelegate.configureLaunchAtLogin(newValue, showsAlert: true) {
-                            launchAtLogin = previousValue
-                        }
-                    }
+                    get: { appDelegate.launchAtLogin },
+                    set: { appDelegate.updateLaunchAtLogin($0, fromSettings: true) }
                 ),
                 deleteAfterInstall: $deleteAfterInstall,
                 automaticallyInstallDetectedApplications: $automaticallyInstallDetectedApplications,
@@ -414,7 +427,7 @@ struct PoppyApp: App {
                 ),
                 automaticallyChecksForUpdates: Binding(
                     get: { appDelegate.automaticallyChecksForUpdates },
-                    set: { appDelegate.automaticallyChecksForUpdates = $0 }
+                    set: { appDelegate.setAutomaticallyChecksForUpdates($0) }
                 )
             )
             .background {
@@ -427,6 +440,12 @@ struct PoppyApp: App {
 
         Window("Poppy Logs", id: "logs") {
             DiagnosticLogView(store: store)
+                .background {
+                    WindowLifecycleReporter { window in
+                        appDelegate.lifecycle.observeSecondaryWindow(window)
+                    }
+                    .frame(width: 0, height: 0)
+                }
         }
         .defaultSize(width: 760, height: 480)
     }

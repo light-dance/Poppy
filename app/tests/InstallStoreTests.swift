@@ -1,0 +1,207 @@
+import Foundation
+
+@main
+struct InstallStoreTests {
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private static let files = FileManager.default
+
+    static func main() async {
+        do {
+            try await run()
+        } catch {
+            print(error)
+            exit(1)
+        }
+    }
+
+    private static func run() async throws {
+        let suite = "PoppyTests-\(UUID().uuidString)"
+        let root = files.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw Failure(description: "Could not create isolated preferences")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(root.appendingPathComponent("Install").path, forKey: "installFolderPath")
+        defaults.set(false, forKey: DeleteAfterInstall.storageKey)
+
+        try testHidesAcrossFolders(in: root, defaults: defaults)
+        try await testSwitchDuringInstall(in: root, defaults: defaults)
+        try testRefreshDisconnectedFolder(in: root, defaults: defaults)
+        try testSampleNotifications(in: root, defaults: defaults)
+        try await testReplacedInstallers(in: root, defaults: defaults)
+    }
+
+    private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Replaced", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("Same.dmg")
+        try Data([1]).write(to: file)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let first = store.currentJob, let oldItem = store.readyItems.first else {
+            throw Failure(description: "Missing initial prompt")
+        }
+
+        try Data([2]).write(to: file, options: .atomic)
+        store.approveCurrentInstall()
+        try expect(store.currentJob == nil && store.records.isEmpty, "A replacement inherited approval")
+        store.installNow(oldItem)
+        try expect(store.currentJob == nil, "A stale menu action started a replacement")
+        try expect(store.readyItems.first?.id != oldItem.id, "A stale row matched the new file")
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let second = store.currentJob else { throw Failure(description: "Missing replacement prompt") }
+        try expect(second.id != first.id && second.hasCurrentSource, "Replacement did not get a new prompt")
+
+        try Data([3]).write(to: file, options: .atomic)
+        store.promptForLatestInstallableInWatchedFolder()
+        try expect(store.currentJob?.id != second.id && store.currentJob?.hasCurrentSource == true,
+                   "Detection kept the previous prompt alive")
+        store.cancelCurrentInstall()
+
+        // Simulate an explicit second install waiting for the first to cancel.
+        let other = folder.appendingPathComponent("Other.dmg")
+        try Data([4]).write(to: other)
+        store.setWatchedFolder(folder)
+        guard let running = store.readyItems.first(where: { $0.url.lastPathComponent == "Other.dmg" }),
+              let queued = store.readyItems.first(where: { $0.url.lastPathComponent == "Same.dmg" }) else {
+            throw Failure(description: "Missing queue fixtures")
+        }
+        store.installNow(running)
+        store.installNow(queued)
+        try expect(store.installingItems.count == 2, "Second install was not queued")
+        try Data([5]).write(to: file, options: .atomic)
+        store.cancelCurrentInstall()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.currentJob != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try expect(store.currentJob == nil && store.readyItems.count == 2,
+                   "An explicit queued install was transferred to a replacement")
+    }
+
+    private static func testSampleNotifications(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Preview", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let realFile = folder.appendingPathComponent("ExampleApp-2.4.1.dmg")
+        try Data([1]).write(to: realFile)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.simulateNotification(.awaitingApproval)
+        guard let preview = store.simulatedJob else { throw Failure(description: "Missing simulation") }
+        var acted = false
+        store.performNotificationAction(for: preview) { _ in acted = true }
+        try expect(!acted && store.currentJob == nil && store.simulatedJob == nil && store.records.isEmpty,
+                   "Sample approval acted on a real installer")
+
+        store.simulateNotification(.failed("Preview"))
+        try expect(store.simulatedJob?.state == .failed("Preview"), "Missing failed simulation")
+        store.dismissSimulatedNotification()
+        try expect(store.simulatedJob == nil, "Failed simulation stayed on screen")
+        store.simulateNotification(.installing("Preview"))
+        guard let installing = store.simulatedJob else { throw Failure(description: "Missing installing simulation") }
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let prompt = store.currentJob else { throw Failure(description: "Simulation blocked a real prompt") }
+        try expect(store.simulatedJob == nil, "Real prompt did not preempt the simulation")
+        store.simulateNotification(.failed("Should not replace a real prompt"))
+        try expect(store.simulatedJob == nil, "A debug notification replaced a real prompt")
+        store.dismissSimulatedNotification()
+        store.performNotificationAction(for: installing) { _ in acted = true }
+        try expect(!acted && store.currentJob == prompt && store.simulatedJob == nil,
+                   "A debug action affected a real prompt with the same filename")
+        store.performNotificationAction(for: prompt) { $0.cancelCurrentInstall() }
+        try expect(store.currentJob == nil && store.records.count == 1, "Lost the real prompt's action")
+    }
+
+    private static func testRefreshDisconnectedFolder(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Initially missing", isDirectory: true)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.start()
+        defer { store.stop() }
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        store.setWatchedFolder(folder)
+        try expect(store.diagnosticLogEntries.first?.message.contains("Seeded") == true,
+                   "Reselecting an available folder did not retry the watcher immediately")
+        let count = store.diagnosticLogEntries.count
+        store.setWatchedFolder(folder)
+        try expect(store.diagnosticLogEntries.count == count, "A healthy watcher was restarted")
+    }
+
+    private static func testSwitchDuringInstall(in root: URL, defaults: UserDefaults) async throws {
+        let first = root.appendingPathComponent("One", isDirectory: true)
+        let second = root.appendingPathComponent("Two", isDirectory: true)
+        for folder in [first, second] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data([1]).write(to: folder.appendingPathComponent("Item.dmg"))
+        }
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(first)
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing first installer") }
+        store.installNow(item)
+        // Switch before the new task can run. The old task still owns the install slot.
+        store.setWatchedFolder(second)
+        store.promptForLatestInstallableInWatchedFolder()
+        try expect(store.currentJob == nil, "Showed a prompt while approval could not start an install")
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.currentJob == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard let prompt = store.currentJob else { throw Failure(description: "Lost the new folder's prompt") }
+        try expect(prompt.sourceURL.deletingLastPathComponent().standardizedFileURL == second.standardizedFileURL,
+                   "Prompt belongs to a previous folder")
+        try expect(prompt.state == .awaitingApproval && store.records.first?.result == .cancelled,
+                   "Expected a cancelled install followed by a working prompt")
+        store.setWatchedFolder(second)
+        try expect(store.currentJob == prompt, "Choosing the same folder discarded pending work")
+        store.cancelCurrentInstall()
+        try expect(store.currentJob == nil, "Unexpected duplicate approval")
+        store.promptForLatestInstallableInWatchedFolder()
+        try files.removeItem(at: second.appendingPathComponent("Item.dmg"))
+        store.setWatchedFolder(second)
+        try expect(store.currentJob == nil, "Refreshing a paused folder left a deleted installer pending")
+    }
+
+    private static func testHidesAcrossFolders(in root: URL, defaults: UserDefaults) throws {
+        let nested = root.appendingPathComponent("Nested", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        let first = root.appendingPathComponent("Example.dmg")
+        let second = nested.appendingPathComponent("Example.dmg")
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: second)
+
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(nested)
+        guard let nestedItem = store.readyItems.first else { throw Failure(description: "Missing nested installer") }
+        store.hide(nestedItem)
+        store.setWatchedFolder(root)
+        guard let otherItem = store.readyItems.first else { throw Failure(description: "Hides leaked across folders") }
+        store.hide(otherItem)
+        store.setWatchedFolder(nested)
+        try expect(store.hiddenInstallableItems.map(\.url.standardizedFileURL) == [second.standardizedFileURL],
+                   "Lost nested hide after changing folders")
+
+        let reopened = InstallStore(defaults: defaults, modelContext: nil)
+        reopened.setWatchedFolder(root)
+        try expect(reopened.hiddenInstallableItems.map(\.url.standardizedFileURL) == [first.standardizedFileURL],
+                   "Lost hide after relaunch")
+        try files.removeItem(at: first)
+        reopened.setInstallFolder(reopened.installFolderURL)
+        try expect(defaults.stringArray(forKey: "hiddenInstallablePaths") == [second.standardizedFileURL.path],
+                   "Only the deleted item in the scanned folder should be forgotten")
+        reopened.setWatchedFolder(nested)
+        reopened.unhide(nestedItem)
+        try expect(reopened.readyItems.map(\.url.standardizedFileURL) == [second.standardizedFileURL],
+                   "Unhide did not restore installer")
+    }
+
+    private static func expect(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw Failure(description: message) }
+    }
+}

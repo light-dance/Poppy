@@ -8,6 +8,7 @@ final class FloatingInstallPanelController {
     private static let maximumPanelSize = NSSize(width: 500, height: 62)
     private static let screenPadding: CGFloat = 24
     private var panel: NSPanel?
+    private var presentationID: UUID?
     private var cancellable: AnyCancellable?
     private var notificationPosition: NotificationPosition
 
@@ -20,14 +21,17 @@ final class FloatingInstallPanelController {
     }
 
     func bind(to store: InstallStore) {
-        cancellable = store.$currentJob.sink { [weak self, weak store] job in
-            guard let self, let store else { return }
-            if let job {
-                self.show(job: job, store: store)
-            } else {
-                self.close()
+        cancellable = store.$currentJob.combineLatest(store.$simulatedJob)
+            .map { $0 ?? $1 }
+            .removeDuplicates()
+            .sink { [weak self, weak store] job in
+                guard let self, let store else { return }
+                if let job {
+                    self.show(job: job, store: store)
+                } else {
+                    self.close()
+                }
             }
-        }
     }
 
     func setNotificationPosition(_ position: NotificationPosition) {
@@ -40,17 +44,27 @@ final class FloatingInstallPanelController {
             panel = makePanel()
         }
 
-        let hostingController = NSHostingController(
-            rootView: FloatingInstallPanelView(job: job, store: store)
-        )
+        let hostingController = NSHostingController(rootView: makeContent(for: job, store: store))
         panel?.contentViewController = hostingController
         updatePanelSize(for: hostingController)
         positionPanel()
         panel?.orderFrontRegardless()
     }
 
+    private func makeContent(for job: InstallJob, store: InstallStore) -> FloatingInstallPanelView {
+        // A preempted prompt can return with the same job ID. Its old timers must stay invalid.
+        let id = UUID()
+        presentationID = id
+        return FloatingInstallPanelView(job: job) { [weak self, weak store] action in
+            guard self?.presentationID == id else { return }
+            store?.performNotificationAction(for: job, action)
+        }
+    }
+
     private func close() {
+        presentationID = nil
         panel?.orderOut(nil)
+        panel?.contentViewController = nil
     }
 
     private func makePanel() -> NSPanel {
@@ -67,6 +81,10 @@ final class FloatingInstallPanelController {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        // Timed prompts still need a working Cancel button while Poppy is
+        // hidden or a folder picker or Settings alert is running modally.
+        panel.canHide = false
+        panel.worksWhenModal = true
         return panel
     }
 
