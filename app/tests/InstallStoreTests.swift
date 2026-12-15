@@ -524,7 +524,7 @@ struct InstallStoreTests {
         }
         store.setWatchedFolder(folder)
         await store.folderScan?.value
-        store.cleanup(pending[0])
+        await store.cleanup(pending[0])?.value
         try expect(trashed == [pending[0].url], "Blocked explicit deletion of a current, idle download")
     }
 
