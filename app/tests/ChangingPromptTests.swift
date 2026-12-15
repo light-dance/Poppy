@@ -13,10 +13,11 @@ struct ChangingPromptTests {
             async let resumed: Void = run("Resumed", checkResumed)
             async let paused: Void = run("Paused", checkPaused)
             async let restricted: Void = run("Restricted", checkRestrictedResume)
+            async let active: Void = run("Active", checkRestrictedActiveWatch)
             async let switched: Void = run("Reconnect", checkReconnect)
             async let archives: Void = run("ZIP", checkArchive)
             async let bundles: Void = run("App", checkApp)
-            _ = try await (growing, queued, resumed, paused, restricted, switched, archives, bundles)
+            _ = try await (growing, queued, resumed, paused, restricted, active, switched, archives, bundles)
         } catch {
             print(error)
             exit(1)
@@ -262,6 +263,33 @@ struct ChangingPromptTests {
         let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
         guard store.currentJob == nil && detections.count == 3 else {
             throw Failure(description: "A file changed during access loss was offered as a new download")
+        }
+    }
+
+    private static func checkRestrictedActiveWatch(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        let url = inbox.appendingPathComponent("Active.dmg")
+        store.start()
+        try Data([1]).write(to: url)
+        var previous = try await prompt(store, for: url)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+        for replacement in [false, true] {
+            let writer = try FileHandle(forWritingTo: url)
+            defer { try? writer.close() }
+            try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: inbox.path)
+            store.approveCurrentInstall()
+            guard store.currentJob == previous, store.records.isEmpty else {
+                throw Failure(description: "An unreadable active prompt was lost or approved")
+            }
+            if !replacement { try writer.write(contentsOf: Data([2, 3])) }
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+            if replacement { try Data([4, 5]).write(to: url, options: .atomic) }
+            store.reconcileWatcherAfterWake()
+            let next = try await prompt(store, for: url)
+            guard previous.id != next.id, (previous.sourceIdentity != next.sourceIdentity) == replacement else {
+                throw Failure(description: "A changed or replaced installer inherited its previous approval")
+            }
+            previous = next
         }
     }
 

@@ -919,10 +919,7 @@ final class InstallStore: ObservableObject {
             }
         } catch {
             // A failed lookup cannot authorize an install or prove an approval obsolete.
-            if job.monitorsSourceChanges {
-                monitorPendingApproval(job, waitingForAccess: true)
-                return .unavailable
-            }
+            if job.monitorsSourceChanges { return .unavailable }
         }
         if job.approvalBehavior == .startImmediately {
             // Queued manual installs show progress, but have no pending prompt to monitor.
@@ -945,7 +942,9 @@ final class InstallStore: ObservableObject {
     private func removeJobsForMissingInstallers(resuming: Bool = false) {
         func stale(_ job: InstallJob) -> Bool {
             let version = pendingVersion(of: job)
-            if resuming && version == .current { monitorPendingApproval(job) }
+            if resuming && version != .stale {
+                monitorPendingApproval(job, waitingForAccess: version == .unavailable)
+            }
             return version == .stale
         }
         queuedJobs.removeAll { stale($0) }

@@ -400,23 +400,19 @@ final class DownloadsWatcher {
         let changed = firstComparison ? unchanged != current.count : current != previous
         var resumed = false
         for (url, stalled) in stalledDownloads {
-            if stalled.reason == .pendingApproval || stalled.reason == .waitingForAccess {
-                if scan.unreadable.contains(url) {
-                    stalledDownloads[url]?.reason = .waitingForAccess
-                    continue
+            // A live watch already knows which version triggered the prompt.
+            // Keep that comparison across temporary lookup failures.
+            if scan.unreadable.contains(url), stalled.reason != .unfinished { continue }
+            if stalled.reason == .waitingForAccess {
+                // Only an unreadable restart needs a new baseline.
+                if current[url] == stalled.file {
+                    stalledDownloads[url]?.reason = .pendingApproval
+                } else {
+                    stalledDownloads.removeValue(forKey: url)
                 }
-                if stalled.reason == .waitingForAccess {
-                    // Use the first readable version as the baseline. Keep monitoring
-                    // unchanged prompts and let the store discard stale decisions.
-                    if current[url] == stalled.file {
-                        stalledDownloads[url]?.reason = .pendingApproval
-                    } else {
-                        stalledDownloads.removeValue(forKey: url)
-                    }
-                    previous[url] = current[url]
-                    resumed = true
-                    continue
-                }
+                previous[url] = current[url]
+                resumed = true
+                continue
             }
             if current[url] != stalled.file {
                 // A read already in flight when a prompt arrived may contain an older sample.
@@ -628,12 +624,10 @@ final class DownloadsWatcher {
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
             guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
-            if stalled.reason == .waitingForAccess {
-                do {
-                    _ = try InstallerFileSnapshot.readIfPresent(at: url)
-                    needsScan = true
-                } catch { continue }
-            } else if InstallerFileSnapshot.read(at: url) != stalled.file {
+            let current: InstallerFileSnapshot?
+            do { current = try InstallerFileSnapshot.readIfPresent(at: url) }
+            catch { continue }
+            if stalled.reason == .waitingForAccess || current != stalled.file {
                 needsScan = true
             } else if stalled.incompleteApp,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
