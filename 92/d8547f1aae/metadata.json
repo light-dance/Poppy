@@ -1,0 +1,41 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "92d8547f1aae",
+  "strategy": "manual-commit",
+  "branch": "feat/recover-interrupted-mounts",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/DiskImageService.swift",
+    "app/tests/DiskImageTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/92/d8547f1aae/0/metadata.json",
+      "transcript": "/92/d8547f1aae/0/full.jsonl",
+      "compact_transcript": "/92/d8547f1aae/0/transcript.jsonl",
+      "content_hash": "/92/d8547f1aae/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 5473,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 385051,
+    "output_tokens": 897,
+    "api_call_count": 9
+  },
+  "redaction": {
+    "replacements": 1748,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 1748,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
