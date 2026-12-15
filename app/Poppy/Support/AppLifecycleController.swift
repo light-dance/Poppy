@@ -47,6 +47,22 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         }
     }
 
+    static func observeWakeAndActivation(
+        workspace: NotificationCenter,
+        application: NotificationCenter,
+        perform: @escaping @MainActor () -> Void
+    ) -> AnyCancellable {
+        // Waking, unlocking and activating Poppy can all describe a single return.
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
+            .merge(
+                with: workspace.publisher(for: NSWorkspace.screensDidWakeNotification),
+                workspace.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification),
+                application.publisher(for: NSApplication.didBecomeActiveNotification)
+            )
+            .debounce(for: .milliseconds(150), scheduler: DispatchQueue.main)
+            .sink { _ in perform() }
+    }
+
     func setHideInDock(_ isHidden: Bool) {
         hideInDock = isHidden
         updateActivationPolicy()
