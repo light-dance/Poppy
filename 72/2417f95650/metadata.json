@@ -1,0 +1,41 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "722417f95650",
+  "strategy": "manual-commit",
+  "branch": "feat/recover-automatic-approval",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/ChangingPromptTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/72/2417f95650/0/metadata.json",
+      "transcript": "/72/2417f95650/0/full.jsonl",
+      "compact_transcript": "/72/2417f95650/0/transcript.jsonl",
+      "content_hash": "/72/2417f95650/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 42539,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 5874604,
+    "output_tokens": 10683,
+    "api_call_count": 56
+  },
+  "redaction": {
+    "replacements": 5409,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 5409,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
