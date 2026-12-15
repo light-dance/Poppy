@@ -896,23 +896,12 @@ private struct LocationSegmentButton: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
         } else {
-            Text(shortPath(for: url))
+            Text((url.path as NSString).abbreviatingWithTildeInPath)
                 .font(.system(size: 11, design: .rounded))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
         }
-    }
-
-    private func shortPath(for url: URL) -> String {
-        let path = url.path(percentEncoded: false)
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false)
-
-        if path.hasPrefix(homePath) {
-            return "~" + path.dropFirst(homePath.count)
-        }
-
-        return path
     }
 }
 
