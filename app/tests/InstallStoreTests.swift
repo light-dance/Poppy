@@ -37,6 +37,7 @@ struct InstallStoreTests {
         try await testCleanup(in: root, defaults: defaults)
         try testPendingCleanup(in: root, defaults: defaults)
         try await testKeptInstaller(in: root, defaults: defaults)
+        try await testDelayedDetection(in: root, defaults: defaults)
         try await testZipRefresh(in: root, defaults: defaults)
     }
 
@@ -135,6 +136,34 @@ struct InstallStoreTests {
         }
         try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
                    "Expected both the download and installed copy")
+    }
+
+    private static func testDelayedDetection(in root: URL, defaults: UserDefaults) async throws {
+        for replace in [false, true] {
+            let folder = root.appendingPathComponent("Manual \(replace)", isDirectory: true)
+            let source = try makeApp(in: folder)
+            let store = InstallStore(defaults: defaults, modelContext: nil)
+            store.setInstallFolder(root.appendingPathComponent("Result \(replace)", isDirectory: true))
+            store.setWatchedFolder(folder)
+            store.start()
+            defer { store.stop() }
+            guard let item = store.readyItems.first else { throw Failure(description: "Missing manual installer") }
+            store.installNow(item)
+            try await eventually("Manual install did not finish") { !store.records.isEmpty }
+            try expect(store.records.first?.result == .success, "The manual install failed")
+            store.dismissCurrentJob()
+            if replace {
+                try files.moveItem(at: source, to: root.appendingPathComponent("Old.app"))
+                _ = try makeApp(in: folder)
+            }
+            store.didDetectInstaller(item.url)
+            if replace {
+                try expect(store.currentJob?.state == .awaitingApproval && store.currentJob?.hasCurrentSource == true,
+                           "A fresh same-name download was suppressed")
+            } else {
+                try expect(store.currentJob == nil, "Delayed detection prompted twice for the same download")
+            }
+        }
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
