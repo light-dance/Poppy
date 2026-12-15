@@ -26,9 +26,9 @@ private nonisolated final class StagingFileManager: FileManager, @unchecked Send
         return staging
     }
 
-    override func removeItem(at url: URL) throws {
-        if url == staging { pause(at: .cleanup) }
-        try super.removeItem(at: url)
+    func clearTemporaryDirectory(_ directory: Int32) throws {
+        pause(at: .cleanup)
+        try InstallService.removeTemporaryContents(directory)
     }
 
     private func pause(at current: Phase) {
@@ -82,7 +82,9 @@ struct InstallShutdownTests {
         let idle = InstallStore(defaults: defaults, modelContext: nil)
         idle.start()
         let initialScan = idle.folderScan
-        idle.didDetectInstaller(first)
+        idle.didDetectInstaller(
+            first, inspected: InstallerFileSnapshot.read(at: first), contents: try AppBundleFingerprint.read(at: first)
+        )
         precondition(idle.currentJob?.state == .awaitingApproval)
         let immediate = InstallTerminationController { preconditionFailure("Idle quit must not reply later") }
         precondition(immediate.requestTermination(of: idle) == .terminateNow)
@@ -90,7 +92,9 @@ struct InstallShutdownTests {
         precondition(initialScan?.isCancelled == true && idle.folderScan == nil && idle.readyItems.isEmpty)
         precondition(idle.currentJob == nil && !idle.isWatching)
         idle.start()
-        idle.didDetectInstaller(next)
+        idle.didDetectInstaller(
+            next, inspected: InstallerFileSnapshot.read(at: next), contents: try AppBundleFingerprint.read(at: next)
+        )
         idle.promptForLatestInstallableInWatchedFolder()
         idle.simulateNotification(.awaitingApproval)
         precondition(!idle.isWatching && idle.currentJob == nil && idle.simulatedJob == nil)
@@ -110,7 +114,9 @@ struct InstallShutdownTests {
         for switchFolder in [false, true] {
             defaults.set(downloads.path, forKey: "watchedFolderPath")
             let staging = StagingFileManager(in: root)
-            let installer = InstallService(fileManager: staging, runningAppURLs: { [] })
+            let installer = InstallService(
+                fileManager: staging, runningAppURLs: { [] }, clearTemporaryDirectory: staging.clearTemporaryDirectory
+            )
             let store = InstallStore(defaults: defaults, modelContext: nil, installer: installer) { _ in
                 preconditionFailure("A stale menu must not delete an installer during shutdown")
             }

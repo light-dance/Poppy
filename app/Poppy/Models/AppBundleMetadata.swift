@@ -19,8 +19,7 @@ nonisolated enum AppBundleMetadata {
 
     static func bundleIdentifier(in info: [String: Any]) -> String? {
         guard let value = info["CFBundleIdentifier"] as? String else { return nil }
-        let identifier = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return identifier.isEmpty ? nil : identifier
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
     }
 
     /// An unverified path for observing an incomplete copy. Never use this to validate an app.

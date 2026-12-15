@@ -298,9 +298,9 @@ struct DownloadsWatcherTests {
         var snapshots: [InstallerFileSnapshot] = []
         let watcher = DownloadsWatcher(
             downloadsURL: folder,
-            onDetected: { url, snapshot in
+            onDetected: { url, version in
                 detected.append(url.lastPathComponent)
-                snapshots.append(snapshot)
+                snapshots.append(version.file)
             }
         )
         defer { watcher.stop() }
