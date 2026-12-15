@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "88c6a3dfed4c",
+  "strategy": "manual-commit",
+  "branch": "feat/dock-visibility-combinations",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/App/PoppyApp.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/88/c6a3dfed4c/0/metadata.json",
+      "transcript": "/88/c6a3dfed4c/0/full.jsonl",
+      "compact_transcript": "/88/c6a3dfed4c/0/transcript.jsonl",
+      "content_hash": "/88/c6a3dfed4c/0/content_hash.txt",
+      "prompt": "/88/c6a3dfed4c/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 10414,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 4085319,
+    "output_tokens": 3045,
+    "api_call_count": 19
+  },
+  "redaction": {
+    "replacements": 5620,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 5620,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}

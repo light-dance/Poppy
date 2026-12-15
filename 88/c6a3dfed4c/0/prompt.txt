@@ -1,0 +1,2 @@
+sounds good. keep working on those and then also any work on making sure the app behaves correctly with the combination of settings of dock and menubar items? like making sure the app works correctly when you have hide in dock or hide in menubar toggled in different configurations.
+and use subagent swarming to finish up the work faster
