@@ -11,6 +11,7 @@ final class DownloadsWatcher {
     private let readInitialEntry: InitialEntryReader
     private let stalledSleep: @MainActor (ContinuousClock.Instant) async throws -> Void
     private let onDetected: @MainActor (URL, InstallerVersion) -> Void
+    private let onPendingBundleChange: @MainActor (URL, InstallerVersion) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
 
@@ -30,6 +31,7 @@ final class DownloadsWatcher {
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var stalledDownloads = [URL: StalledDownload]()
+    private var bundleChecks = [URL: Task<Void, Never>]()
     private var stalledSchedule = StalledSchedule()
     private var stalledCheck: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
@@ -51,6 +53,7 @@ final class DownloadsWatcher {
             try await Task.sleep(until: $0, tolerance: .milliseconds(250))
         },
         onDetected: @escaping @MainActor (URL, InstallerVersion) -> Void,
+        onPendingBundleChange: @escaping @MainActor (URL, InstallerVersion) -> Void = { _, _ in },
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
@@ -59,6 +62,7 @@ final class DownloadsWatcher {
         self.readInitialEntry = readInitialEntry
         self.stalledSleep = stalledSleep
         self.onDetected = onDetected
+        self.onPendingBundleChange = onPendingBundleChange
         self.onChanged = onChanged
         self.onLog = onLog
     }
@@ -80,10 +84,15 @@ final class DownloadsWatcher {
     /// A mount or symlink above the watched folder may change without invalidating the
     /// old descriptor. Reconcile missed arrivals even when the folder itself is unchanged.
     func reconcileAfterWake() {
-        guard let source else {
+        guard source != nil else {
             retryIfDisconnected(afterWake: true)
             return
         }
+        reconcileDirectory()
+    }
+
+    private func reconcileDirectory() {
+        guard let source else { return }
         // A second wake can arrive after the first lookup sampled the previous mount.
         needsReconciliation = true
         guard reconcileTask == nil else { return }
@@ -92,12 +101,14 @@ final class DownloadsWatcher {
         // The source's cancel handler may close and reuse its descriptor during a slow
         // filesystem lookup. Give the background check its own short-lived reference.
         guard let active = Int32(exactly: source.handle) else {
-            reconnect()
+            reconnect(afterReadFailure: true)
             return
         }
         let descriptor = fcntl(active, F_DUPFD_CLOEXEC, 0)
         guard descriptor >= 0 else {
-            reconnect()
+            // Opening the source can consume the last available descriptor.
+            // Back off instead of repeatedly opening and cancelling it.
+            reconnect(afterReadFailure: true)
             return
         }
         let id = observationID
@@ -106,10 +117,15 @@ final class DownloadsWatcher {
             guard !Task.isCancelled, let self, self.observationID == id else { return }
             self.reconcileTask = nil
             if !sameFolder {
-                self.reconnect()
+                self.reconnect(afterReadFailure: self.openingDirectory)
             } else if self.needsReconciliation {
-                self.reconcileAfterWake()
+                self.reconcileDirectory()
             } else {
+                if self.openingDirectory {
+                    self.openingDirectory = false
+                    if !self.refreshAfterReconnect { self.onChanged() }
+                    guard self.observationID == id else { return }
+                }
                 self.scheduleScan()
             }
         }
@@ -168,6 +184,8 @@ final class DownloadsWatcher {
         readinessTasks.removeAll()
         stalledCheck?.cancel()
         stalledCheck = nil
+        for task in bundleChecks.values { task.cancel() }
+        bundleChecks.removeAll()
         stalledDownloads.removeAll()
         stalledSchedule = StalledSchedule()
         initialIdentities = nil
@@ -191,7 +209,13 @@ final class DownloadsWatcher {
         source.setRegistrationHandler { [weak self] in
             // Close the registration window even if a file arrived before the first event.
             guard let self, self.observationID == id, self.source != nil else { return }
-            self.scheduleScan()
+            // A worker may have opened this descriptor before a mount or ancestor
+            // symlink changed. Verify the registered source before using its seed.
+            if self.openingDirectory {
+                self.reconcileDirectory()
+            } else {
+                self.scheduleScan()
+            }
         }
         source.setEventHandler { [weak self] in
             guard let self, self.observationID == id, let source = self.source else { return }
@@ -267,12 +291,14 @@ final class DownloadsWatcher {
         // A temporary outage is different from the first observation of a folder. Keep only
         // entries already handled, so arrivals during the gap and unfinished downloads are checked.
         let pending = stalledDownloads.filter { $0.value.reason != .unfinished }
+        let unverifiedSeed = openingDirectory && !refreshAfterReconnect
         var handled = initialIdentities ?? [:]
         for (url, file) in knownInstallables where !isUnfinished(url) {
             handled[url.lastPathComponent] = .known(file)
         }
         stop()
-        initialIdentities = handled
+        // Do not carry an unconfirmed first snapshot to a different directory.
+        if !unverifiedSeed { initialIdentities = handled }
         // Keep pending versions, but do not poll a disconnected folder.
         stalledDownloads = pending
         scheduleReconnect(immediately: !afterReadFailure)
@@ -316,12 +342,11 @@ final class DownloadsWatcher {
                     if attempt.descriptor >= 0 { close(attempt.descriptor) }
                     return
                 }
-                self.openingDirectory = false
                 if attempt.descriptor >= 0, self.startDirectoryEvents(using: attempt.descriptor, prepared: attempt.prepared) {
                     self.reconnectTask = nil
-                    if !self.refreshAfterReconnect { self.onChanged() }
                     return
                 }
+                self.openingDirectory = false
                 if immediate {
                     immediate = false
                     self.onLog("Waiting for watcher folder: \(downloadsURL.path)")
@@ -335,6 +360,9 @@ final class DownloadsWatcher {
     }
 
     private func scheduleScan() {
+        // Registration schedules a full scan after validation, including any events
+        // that occurred while the worker or its identity check was in flight.
+        guard !openingDirectory else { return }
         // A single operation such as renaming a browser download can emit several directory events.
         needsRescan = true
         guard scanTask == nil else { return }
@@ -443,26 +471,28 @@ final class DownloadsWatcher {
             if scan.unreadable.contains(url), stalled.reason != .unfinished { continue }
             if stalled.reason == .waitingForAccess {
                 // Only an unreadable restart needs a new baseline.
+                previous[url] = current[url]
                 if current[url] == stalled.file {
+                    // An accessible root does not prove the app's contents survived unchanged.
+                    guard stalled.version.contents == nil else { continue }
                     stalledDownloads[url]?.reason = .pendingApproval
                 } else {
-                    stalledDownloads.removeValue(forKey: url)
+                    removeStalledDownload(at: url)
                 }
-                previous[url] = current[url]
                 resumed = true
                 continue
             }
             if current[url] != stalled.file {
                 // A read already in flight when a prompt arrived may contain an older sample.
                 if stalled.reason == .pendingApproval && needsRescan { continue }
-                stalledDownloads.removeValue(forKey: url)
+                removeStalledDownload(at: url)
                 // A resumed download usually keeps the same inode. Check readiness again.
                 previous.removeValue(forKey: url)
                 resumed = true
             } else if stalled.reason == .invalidated && !needsRescan {
                 // A temporary outage may discard a prompt even if the original file returns.
                 // An unchanged file with no pending decision needs no further checks.
-                stalledDownloads.removeValue(forKey: url)
+                removeStalledDownload(at: url)
             }
         }
         updateStalledChecks()
@@ -514,7 +544,7 @@ final class DownloadsWatcher {
         }
     }
 
-    /// Full archive and bundle checks back off together. Pending apps and new arrivals can
+    /// File checks back off together. Incomplete apps and new arrivals can
     /// use an earlier check without resetting the schedule of unrelated downloads.
     struct StalledSchedule {
         static let prompt = 2
@@ -567,12 +597,31 @@ final class DownloadsWatcher {
         }
     }
 
+    /// New downloads can restart the shared polling timer. A long-lived approval
+    /// should not cause another full tree walk each time an unrelated file arrives.
+    nonisolated struct PendingBundleSchedule: Equatable, Sendable {
+        private var interval = 2
+        private var nextCheck: ContinuousClock.Instant?
+
+        func isDue(at now: ContinuousClock.Instant) -> Bool {
+            nextCheck.map { now >= $0 } ?? true
+        }
+
+        mutating func confirmed(at start: ContinuousClock.Instant) {
+            // Stay aligned with the file checks at first, then back off to two minutes.
+            interval = min(interval * 2, interval < 15 ? 15 : 120)
+            nextCheck = start.advanced(by: .seconds(interval))
+        }
+    }
+
     private nonisolated struct StalledDownload: Equatable, Sendable {
-        let file: InstallerFileSnapshot
+        let version: InstallerVersion
+        var file: InstallerFileSnapshot { version.file }
         let components: [PendingComponent]
         let archiveFooter: Data?
         enum Reason { case unfinished, pendingApproval, waitingForAccess, invalidated }
         var reason: Reason
+        var bundleSchedule = PendingBundleSchedule()
 
         var incompleteApp: Bool { file.isDirectory && reason == .unfinished }
     }
@@ -583,17 +632,28 @@ final class DownloadsWatcher {
 
     // A paused write can look complete until after the prompt appears. Check only the
     // specific version awaiting a decision, never a startup file or a declined installer.
-    func monitorPendingApproval(at url: URL, file: InstallerFileSnapshot, waitingForAccess: Bool = false) {
+    func monitorPendingApproval(at url: URL, version: InstallerVersion, waitingForAccess: Bool = false) {
         watchForResume(
-            url, file: file, components: [], archiveFooter: nil,
+            url, version: version, components: [], archiveFooter: nil,
             reason: waitingForAccess ? .waitingForAccess : .pendingApproval
         )
+    }
+
+    func isVerifyingBundle(at url: URL, version: InstallerVersion) -> Bool {
+        guard version.contents != nil, let stalled = stalledDownloads[url] else { return false }
+        return stalled.reason == .waitingForAccess && stalled.version == version
+    }
+
+    @discardableResult
+    private func removeStalledDownload(at url: URL) -> StalledDownload? {
+        bundleChecks.removeValue(forKey: url)?.cancel()
+        return stalledDownloads.removeValue(forKey: url)
     }
 
     func stopMonitoringApproval(at url: URL, matching identity: InstallerFileSnapshot.Identity? = nil) {
         guard let stalled = stalledDownloads[url], stalled.reason != .unfinished,
               identity == nil || stalled.file.identity == identity else { return }
-        stalledDownloads.removeValue(forKey: url)
+        removeStalledDownload(at: url)
         updateStalledChecks()
     }
 
@@ -604,11 +664,12 @@ final class DownloadsWatcher {
     }
 
     private func watchForResume(
-        _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?,
+        _ url: URL, version: InstallerVersion, components: [PendingComponent], archiveFooter: Data?,
         reason: StalledDownload.Reason = .unfinished
     ) {
+        bundleChecks.removeValue(forKey: url)?.cancel()
         stalledDownloads[url] = StalledDownload(
-            file: file, components: components, archiveFooter: archiveFooter, reason: reason
+            version: version, components: components, archiveFooter: archiveFooter, reason: reason
         )
         updateStalledChecks(arrival: url)
     }
@@ -635,9 +696,13 @@ final class DownloadsWatcher {
                 if updates.needsScan {
                     self.scheduleScan()
                 }
+                for url in updates.bundles {
+                    guard let stalled = files[url], self.stalledDownloads[url] == stalled else { continue }
+                    self.checkPendingBundle(at: url, matching: stalled)
+                }
                 // A completed executable or archive can leave the outer file metadata unchanged.
                 for url in updates.resumed where self.stalledDownloads[url] == files[url] {
-                    guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
+                    guard let stalled = self.removeStalledDownload(at: url) else { continue }
                     self.waitUntilReady(url, identity: stalled.file.identity)
                 }
                 if self.stalledDownloads.isEmpty {
@@ -653,20 +718,55 @@ final class DownloadsWatcher {
         }
     }
 
+    private func checkPendingBundle(at url: URL, matching stalled: StalledDownload) {
+        let start = ContinuousClock.now
+        guard let expected = stalled.version.contents, bundleChecks[url] == nil,
+              stalled.reason == .waitingForAccess || stalled.bundleSchedule.isDue(at: start) else { return }
+
+        // Keep the shared metadata timer responsive while the serialized reader
+        // walks a large app. A pause or decline cancels even a queued walk.
+        bundleChecks[url] = Task(priority: .utility) { [weak self] in
+            let current = await AppBundleActivity.shared.fingerprint(at: url)
+            guard !Task.isCancelled, let self else { return }
+            self.bundleChecks.removeValue(forKey: url)
+            guard let current, self.stalledDownloads[url] == stalled else { return }
+            if current == expected {
+                self.stalledDownloads[url]?.bundleSchedule.confirmed(at: start)
+                if stalled.reason == .waitingForAccess {
+                    self.stalledDownloads[url]?.reason = .pendingApproval
+                    self.onChanged()
+                }
+                return
+            }
+            // An incomplete app can remain unusable indefinitely. Retire its old
+            // prompt now. A change discovered on resume is not a new arrival.
+            self.removeStalledDownload(at: url)
+            self.updateStalledChecks()
+            let id = self.observationID
+            self.onPendingBundleChange(url, stalled.version)
+            guard id == self.observationID, stalled.reason == .pendingApproval else { return }
+            self.waitUntilReady(url, identity: stalled.file.identity)
+        }
+    }
+
     @concurrent
     private nonisolated static func stalledFileUpdates(
         _ files: [URL: StalledDownload], check: StalledSchedule.Check
-    ) async -> (needsScan: Bool, resumed: [URL]) {
+    ) async -> (needsScan: Bool, resumed: [URL], bundles: [URL]) {
         var needsScan = false
         var resumed: [URL] = []
+        var bundles: [URL] = []
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
             guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
             let current: InstallerFileSnapshot?
             do { current = try InstallerFileSnapshot.readIfPresent(at: url) }
             catch { continue }
-            if stalled.reason == .waitingForAccess || current != stalled.file {
+            if current != stalled.file || (stalled.reason == .waitingForAccess && stalled.version.contents == nil) {
                 needsScan = true
+            } else if stalled.version.contents != nil,
+                      stalled.reason == .pendingApproval || stalled.reason == .waitingForAccess {
+                bundles.append(url)
             } else if stalled.incompleteApp,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
                       (check.allFiles && AppBundleMetadata.executableURL(in: url) != nil) {
@@ -676,7 +776,7 @@ final class DownloadsWatcher {
                 resumed.append(url)
             }
         }
-        return (needsScan, resumed)
+        return (needsScan, resumed, bundles)
     }
 
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
@@ -701,7 +801,8 @@ final class DownloadsWatcher {
                     let components = sample.file.isDirectory ? await PendingComponent.observe(in: url) : []
                     guard !Task.isCancelled else { return }
                     self?.watchForResume(
-                        url, file: sample.file, components: components, archiveFooter: archiveFooter
+                        url, version: InstallerVersion(file: sample.file, contents: nil),
+                        components: components, archiveFooter: archiveFooter
                     )
                     return
                 }
