@@ -1,0 +1,59 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "b8ac2dd82463",
+  "strategy": "manual-commit",
+  "branch": "feat/follow-watched-folder-links",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/App/PoppyApp.swift",
+    "app/Poppy/Models/InstallRecord.swift",
+    "app/Poppy/Models/InstallableItem.swift",
+    "app/Poppy/Models/InstallerFileSnapshot.swift",
+    "app/Poppy/Services/AppBundleFingerprint.swift",
+    "app/Poppy/Services/DiskImageService.swift",
+    "app/Poppy/Services/InstallService.swift",
+    "app/Poppy/Services/InstallerInventory.swift",
+    "app/Poppy/Services/Shell.swift",
+    "app/Poppy/Services/ZipArchiveInspector.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/Poppy/Support/InstallTerminationController.swift",
+    "app/Poppy/Views/MainWindowView.swift",
+    "app/Poppy/Views/SettingsView.swift",
+    "app/scripts/test.sh",
+    "app/tests/DiskImageTests.swift",
+    "app/tests/InstallShutdownTests.swift",
+    "app/tests/InstallStoreTests.swift",
+    "app/tests/ShellTests.swift",
+    "app/tests/ZipArchiveInspectorTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/b8/ac2dd82463/0/metadata.json",
+      "transcript": "/b8/ac2dd82463/0/full.jsonl",
+      "compact_transcript": "/b8/ac2dd82463/0/transcript.jsonl",
+      "content_hash": "/b8/ac2dd82463/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 4210,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1475996,
+    "output_tokens": 1995,
+    "api_call_count": 8
+  },
+  "redaction": {
+    "replacements": 1990,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 1990,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
