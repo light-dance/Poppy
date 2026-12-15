@@ -116,7 +116,7 @@ final class InstallStore: ObservableObject {
         records = Self.loadRecords(from: modelContext)
     }
 
-    func start() {
+    func start(atLaunch: Bool = false) {
         guard !isTerminating, watcher == nil else { return }
         scanWatchedFolder()
         watcher = DownloadsWatcher(
@@ -132,7 +132,7 @@ final class InstallStore: ObservableObject {
                 self?.addDiagnosticLog(message)
             }
         )
-        watcher?.start()
+        watcher?.start(preparingInBackground: atLaunch)
         isWatching = true
     }
 

@@ -24,6 +24,10 @@ final class DownloadsWatcher {
         var unreadable = Set<URL>()
     }
 
+    // A fresh seed is provisional through the first registered scan. A reconnect
+    // already has a baseline from a previously confirmed directory.
+    private enum Registration { case manual, background, reconnect }
+
     private var initialIdentities: [String: InitialIdentity]?
     private var unreadableFiles = Set<URL>()
     private var readRetry: Task<Void, Never>?
@@ -37,9 +41,8 @@ final class DownloadsWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var observationID = UUID()
     private var reconnectTask: Task<Void, Never>?
-    private var openingDirectory = false
+    private var registration: Registration?
     private var nextRetryDelay = 1
-    private var refreshAfterReconnect = false
     private var reconcileTask: Task<Void, Never>?
     private var needsReconciliation = false
 
@@ -64,7 +67,7 @@ final class DownloadsWatcher {
     }
 
     func retryIfDisconnected(afterWake: Bool = false) {
-        guard let reconnectTask, !openingDirectory else { return }
+        guard let reconnectTask, registration == nil else { return }
         reconnectTask.cancel()
         self.reconnectTask = nil
         nextRetryDelay = 1
@@ -80,7 +83,7 @@ final class DownloadsWatcher {
     /// A mount or symlink above the watched folder may change without invalidating the
     /// old descriptor. Reconcile missed arrivals even when the folder itself is unchanged.
     func reconcileAfterWake() {
-        guard let source else {
+        guard source != nil else {
             retryIfDisconnected(afterWake: true)
             return
         }
@@ -89,15 +92,10 @@ final class DownloadsWatcher {
         guard reconcileTask == nil else { return }
         needsReconciliation = false
 
-        // The source's cancel handler may close and reuse its descriptor during a slow
-        // filesystem lookup. Give the background check its own short-lived reference.
-        guard let active = Int32(exactly: source.handle) else {
-            reconnect()
-            return
-        }
-        let descriptor = fcntl(active, F_DUPFD_CLOEXEC, 0)
-        guard descriptor >= 0 else {
-            reconnect()
+        guard let descriptor = copyDirectoryDescriptor() else {
+            // Opening the source can consume the last available descriptor.
+            // Back off instead of repeatedly opening and cancelling it.
+            reconnect(afterReadFailure: true)
             return
         }
         let id = observationID
@@ -106,13 +104,21 @@ final class DownloadsWatcher {
             guard !Task.isCancelled, let self, self.observationID == id else { return }
             self.reconcileTask = nil
             if !sameFolder {
-                self.reconnect()
+                self.reconnect(afterReadFailure: self.registration != nil)
             } else if self.needsReconciliation {
                 self.reconcileAfterWake()
             } else {
                 self.scheduleScan()
             }
         }
+    }
+
+    // The source's cancel handler may close and reuse its descriptor during a slow
+    // filesystem lookup. Give the background check its own short-lived reference.
+    private func copyDirectoryDescriptor() -> Int32? {
+        guard let source, let active = Int32(exactly: source.handle) else { return nil }
+        let descriptor = fcntl(active, F_DUPFD_CLOEXEC, 0)
+        return descriptor >= 0 ? descriptor : nil
     }
 
     @concurrent
@@ -132,11 +138,15 @@ final class DownloadsWatcher {
         return matches(watched) && (listing.map(matches) ?? true)
     }
 
-    func start() {
+    func start(preparingInBackground: Bool = false) {
         stop()
         nextRetryDelay = 1
         onLog("Starting watcher for \(downloadsURL.path)")
-        if !startDirectoryEvents() {
+        if preparingInBackground {
+            // The login volume may still be coming online. Reuse the first
+            // connection worker so opening a window never waits on a directory read.
+            scheduleReconnect(immediately: true)
+        } else if !startDirectoryEvents() {
             scheduleReconnect()
         }
     }
@@ -147,8 +157,7 @@ final class DownloadsWatcher {
         source = nil
         reconnectTask?.cancel()
         reconnectTask = nil
-        openingDirectory = false
-        refreshAfterReconnect = false
+        registration = nil
         reconcileTask?.cancel()
         reconcileTask = nil
         needsReconciliation = false
@@ -204,22 +213,21 @@ final class DownloadsWatcher {
 
         // A reconnect already has a handled baseline. The registration scan checks the
         // directory off the main actor and confirms it is readable before refreshing jobs.
-        if initialIdentities != nil {
-            refreshAfterReconnect = true
-            return true
-        }
+        if registration == .reconnect { return true }
         guard let existing = prepared ?? Self.initialInstallerIdentities(in: downloadsURL, read: readInitialEntry) else {
             source.cancel()
             self.source = nil
             return false
         }
+        if registration == nil { registration = .manual }
         initialIdentities = existing
         onLog("Seeded \(existing.count) existing installable file(s)")
         return true
     }
 
-    /// Establish the startup boundary before returning from start(). Only read metadata for
-    /// installer names. A replacement can reuse the inode of a file removed just after startup.
+    /// Manual restarts take this snapshot before returning. Automatic launch and
+    /// retries before the first connection take it on a worker. Later reconnects
+    /// reuse the retained baseline so files added during an outage are detected.
     private nonisolated static func initialInstallerIdentities(
         in downloadsURL: URL, read: InitialEntryReader, matching watched: Int32? = nil
     ) -> [String: InitialIdentity]? {
@@ -262,12 +270,14 @@ final class DownloadsWatcher {
         // A temporary outage is different from the first observation of a folder. Keep only
         // entries already handled, so arrivals during the gap and unfinished downloads are checked.
         let pending = stalledDownloads.filter { $0.value.reason != .unfinished }
+        let unverifiedSeed = registration == .manual || registration == .background
         var handled = initialIdentities ?? [:]
         for (url, file) in knownInstallables where !isUnfinished(url) {
             handled[url.lastPathComponent] = .known(file)
         }
         stop()
-        initialIdentities = handled
+        // Do not carry an unconfirmed first snapshot to a different directory.
+        if !unverifiedSeed { initialIdentities = handled }
         // Keep pending versions, but do not poll a disconnected folder.
         stalledDownloads = pending
         scheduleReconnect(immediately: !afterReadFailure)
@@ -303,20 +313,18 @@ final class DownloadsWatcher {
                     guard !Task.isCancelled else { return }
                     self?.nextRetryDelay = min(delay * 2, 30)
                 }
-                self?.openingDirectory = true
-                let attempt = await Self.reopen(
-                    downloadsURL, seedWith: self?.initialIdentities == nil ? readInitialEntry : nil
-                )
+                let needsSeed = self?.initialIdentities == nil
+                self?.registration = needsSeed ? .background : .reconnect
+                let attempt = await Self.reopen(downloadsURL, seedWith: needsSeed ? readInitialEntry : nil)
                 guard !Task.isCancelled, let self else {
                     if attempt.descriptor >= 0 { close(attempt.descriptor) }
                     return
                 }
-                self.openingDirectory = false
                 if attempt.descriptor >= 0, self.startDirectoryEvents(using: attempt.descriptor, prepared: attempt.prepared) {
                     self.reconnectTask = nil
-                    if !self.refreshAfterReconnect { self.onChanged() }
                     return
                 }
+                self.registration = nil
                 if immediate {
                     immediate = false
                     self.onLog("Waiting for watcher folder: \(downloadsURL.path)")
@@ -330,18 +338,26 @@ final class DownloadsWatcher {
     }
 
     private func scheduleScan() {
+        guard source != nil else { return }
         // A single operation such as renaming a browser download can emit several directory events.
         needsRescan = true
         guard scanTask == nil else { return }
-        scanTask = Task { [weak self, downloadsURL, readEntry] in
+        let id = observationID
+        scanTask = Task(priority: .utility) { [weak self, downloadsURL, readEntry] in
             while self?.needsRescan == true {
                 try? await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self?.observationID == id else { return }
                 self?.needsRescan = false
-                let current = await Task.detached(priority: .utility) {
-                    Self.currentInstallables(in: downloadsURL, using: readEntry)
-                }.value
-                guard let self, !Task.isCancelled else { return }
+                var watched: Int32?
+                if self?.registration != nil {
+                    guard let descriptor = self?.copyDirectoryDescriptor() else {
+                        self?.reconnect(afterReadFailure: true)
+                        return
+                    }
+                    watched = descriptor
+                }
+                let current = await Self.currentInstallables(in: downloadsURL, using: readEntry, matching: watched)
+                guard let self, !Task.isCancelled, self.observationID == id else { return }
                 guard let current else {
                     self.reconnect(afterReadFailure: true)
                     return
@@ -395,9 +411,9 @@ final class DownloadsWatcher {
         // Opening an event descriptor does not prove the directory is readable.
         // Reset the retry delay only after a successful listing.
         nextRetryDelay = 1
-        let reconnected = refreshAfterReconnect
-        refreshAfterReconnect = false
-        if reconnected { onLog("Reconnected watcher for \(downloadsURL.path)") }
+        let refreshAfterRegistration = registration == .background || registration == .reconnect
+        if registration == .reconnect { onLog("Reconnected watcher for \(downloadsURL.path)") }
+        registration = nil
         let current = scan.files
         var previous = knownInstallables
         knownInstallables = current
@@ -447,7 +463,8 @@ final class DownloadsWatcher {
             }
         }
         updateStalledChecks()
-        guard reconnected || accessChanged || changed || resumed || unchanged + retained.count != baseline.count else { return }
+        guard refreshAfterRegistration || accessChanged || changed || resumed
+            || unchanged + retained.count != baseline.count else { return }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
@@ -756,13 +773,17 @@ final class DownloadsWatcher {
         }
     }
 
+    @concurrent
     private nonisolated static func currentInstallables(
-        in downloadsURL: URL, using read: EntryReader
-    ) -> DirectoryScan? {
-        guard let urls = try? InstallerFileSnapshot.contentsOfDirectory(at: downloadsURL) else { return nil }
+        in downloadsURL: URL, using read: EntryReader, matching watched: Int32?
+    ) async -> DirectoryScan? {
+        defer { if let watched { close(watched) } }
+        guard !Task.isCancelled,
+              let urls = try? InstallerFileSnapshot.contentsOfDirectory(at: downloadsURL) else { return nil }
 
         var result = DirectoryScan()
         for url in urls {
+            guard !Task.isCancelled else { return nil }
             guard let kind = InstallableKind(url: url) else { continue }
             do {
                 guard let file = try read(url), kind.accepts(file) else { continue }
@@ -771,6 +792,10 @@ final class DownloadsWatcher {
                 result.unreadable.insert(url)
             }
         }
+        // A mount or ancestor symlink can change even during the entry lookups.
+        // Only publish the scan if the path still names the registered folder.
+        guard !Task.isCancelled else { return nil }
+        if let watched, !sameDirectory(downloadsURL, watched: watched) { return nil }
         return result
     }
 }
