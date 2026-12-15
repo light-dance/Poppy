@@ -1,0 +1,196 @@
+import Foundation
+
+@main
+struct ChangingPromptTests {
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    static func main() async {
+        do {
+            async let growing: Void = run("Growing", checkGrowing)
+            async let queued: Void = run("Queued", checkQueue)
+            async let switched: Void = run("Reconnect", checkReconnect)
+            async let archives: Void = run("ZIP", checkArchive)
+            async let bundles: Void = run("App", checkApp)
+            _ = try await (growing, queued, switched, archives, bundles)
+        } catch {
+            print(error)
+            exit(1)
+        }
+    }
+
+    private static func run(
+        _ name: String, _ check: @MainActor (InstallStore, URL) async throws -> Void
+    ) async throws {
+        let files = FileManager.default
+        let suite = "PoppyChanging\(name)Tests-\(UUID())"
+        let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(suite, isDirectory: true)
+        let inbox = root.appendingPathComponent("Downloads", isDirectory: true)
+        try files.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(inbox.path, forKey: "watchedFolderPath")
+        defaults.set(root.appendingPathComponent("Apps").path, forKey: "installFolderPath")
+        defaults.set(false, forKey: AutoInstallDetectedApplications.storageKey)
+        defaults.set(false, forKey: DeleteAfterInstall.storageKey)
+        let installer = InstallService(diskImages: DiskImageService(temporaryDirectory: root) { _, _ in
+            throw Failure(description: "A stale approval reached the disk image service")
+        }, runningAppURLs: { [] })
+        let store = InstallStore(defaults: defaults, modelContext: nil, installer: installer, trashInstaller: { _ in
+            throw Failure(description: "Unexpected Trash operation")
+        })
+        defer { _ = store.cancelForTermination() }
+        try await check(store, inbox)
+        guard store.records.allSatisfy({ $0.result == .cancelled }), store.installingItems.isEmpty else {
+            throw Failure(description: "A changed version inherited an approval")
+        }
+    }
+
+    private static func wait(_ message: String, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !ready() {
+            guard .now < deadline else { throw Failure(description: message) }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private static func prompt(
+        _ store: InstallStore, for url: URL, replacing prior: InstallJob? = nil
+    ) async throws -> InstallJob {
+        let snapshot = InstallerFileSnapshot.read(at: url)
+        try await wait("Missing fresh prompt for \(url.lastPathComponent)") {
+            guard let job = store.currentJob else { return false }
+            return job.id != prior?.id && job.sourceURL.lastPathComponent == url.lastPathComponent
+                && job.sourceVersion?.file == snapshot
+        }
+        guard let job = store.currentJob, job.state == .awaitingApproval, job.approvalBehavior == .manual,
+              prior == nil || job.sourceIdentity == prior?.sourceIdentity else {
+            throw Failure(description: "Incorrect prompt for an in-place change")
+        }
+        return job
+    }
+
+    private static func checkGrowing(_ store: InstallStore, _ inbox: URL) async throws {
+        let old = inbox.appendingPathComponent("Existing.dmg")
+        let fresh = inbox.appendingPathComponent("Growing.dmg")
+        try Data([1]).write(to: old)
+        store.start()
+        try Data([2]).write(to: fresh)
+        let first = try await prompt(store, for: fresh)
+        // Keep the writer open. There may be no directory event to invalidate this prompt.
+        let writer = try FileHandle(forWritingTo: fresh)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        try writer.write(contentsOf: Data([3]))
+        let updated = try await prompt(store, for: fresh, replacing: first)
+        store.performNotificationAction(for: first) { $0.approveCurrentInstall() }
+        guard store.currentJob == updated else { throw Failure(description: "The old prompt approved the new version") }
+        // A user may act before the next background check. This must trigger a fresh decision.
+        try writer.write(contentsOf: Data([4]))
+        store.approveCurrentInstall()
+        guard store.currentJob == nil else { throw Failure(description: "A stale approval survived a write") }
+        _ = try await prompt(store, for: fresh, replacing: updated)
+        store.cancelCurrentInstall()
+
+        try Data([5, 6]).write(to: old)
+        try writer.write(contentsOf: Data([7]))
+        store.reconcileWatcherAfterWake()
+        try await wait("The list did not refresh declined and existing files") {
+            store.readyItems.contains { $0.url.lastPathComponent == "Existing.dmg" && $0.snapshot.size == 2 }
+        }
+        let other = inbox.appendingPathComponent("Another.dmg")
+        try Data([8]).write(to: other)
+        _ = try await prompt(store, for: other)
+        store.cancelCurrentInstall()
+        let counts = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }.count
+        guard store.currentJob == nil, counts == 4 else {
+            throw Failure(description: "An existing or declined installer prompted again")
+        }
+    }
+
+    private static func checkQueue(_ store: InstallStore, _ inbox: URL) async throws {
+        let first = inbox.appendingPathComponent("First.dmg")
+        let second = inbox.appendingPathComponent("Second.dmg")
+        store.start()
+        try Data([1]).write(to: first)
+        _ = try await prompt(store, for: first)
+        try Data([2]).write(to: second)
+        try await wait("Missing queued prompt") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Second.dmg" }
+        }
+        let original = InstallerFileSnapshot.read(at: second)
+        try Data([3, 4]).write(to: second)
+        store.cancelCurrentInstall()
+        guard store.currentJob == nil else { throw Failure(description: "An old queued prompt was promoted") }
+        let next = try await prompt(store, for: second)
+        guard next.sourceIdentity == original?.identity else { throw Failure(description: "Invalid queue fixture") }
+    }
+
+    private static func checkReconnect(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        let moved = inbox.deletingLastPathComponent().appendingPathComponent("Offline", isDirectory: true)
+        let url = inbox.appendingPathComponent("Resume.dmg")
+        store.start()
+        try Data([1]).write(to: url)
+        let first = try await prompt(store, for: url)
+        let unchanged = inbox.appendingPathComponent("Unchanged.dmg")
+        try Data([2]).write(to: unchanged)
+        try await wait("Missing second prompt before disconnect") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Unchanged.dmg" }
+        }
+        try files.moveItem(at: inbox, to: moved)
+        try await wait("Missing folder did not clear pending approval") { store.currentJob == nil }
+        try Data([1, 2]).write(to: moved.appendingPathComponent("Resume.dmg"))
+        try files.moveItem(at: moved, to: inbox)
+        store.reconcileWatcherAfterWake()
+        _ = try await prompt(store, for: url, replacing: first)
+        store.cancelCurrentInstall()
+        // The other version returned unchanged. Its prompt was discarded during the outage,
+        // so later edits to that file must not trigger a new decision.
+        try Data([2, 3]).write(to: unchanged)
+        let new = inbox.appendingPathComponent("After.dmg")
+        try Data([3]).write(to: new)
+        _ = try await prompt(store, for: new)
+    }
+
+    private static func checkArchive(_ store: InstallStore, _ inbox: URL) async throws {
+        let source = inbox.deletingLastPathComponent().appendingPathComponent("ZIP source")
+        let manifest = source.appendingPathComponent("App.app/Contents/Info.plist")
+        try FileManager.default.createDirectory(at: manifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: manifest)
+        let zip = inbox.appendingPathComponent("Candidate.zip")
+        store.start()
+        let result = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", source.path, zip.path])
+        guard result.status == 0 else { throw Failure(description: result.error) }
+        let first = try await prompt(store, for: zip)
+        // A valid empty ZIP must no longer qualify. Never reuse the prior positive inspection.
+        try (Data([0x50, 0x4b, 0x05, 0x06]) + Data(repeating: 0, count: 18)).write(to: zip)
+        guard first.hasCurrentSource else { throw Failure(description: "Invalid ZIP fixture") }
+        store.reconcileWatcherAfterWake()
+        try await wait("Changed ZIP was not inspected again") {
+            store.diagnosticLogEntries.contains { $0.message == "Zip ignored because no app was found: Candidate.zip" }
+        }
+        guard store.currentJob == nil else { throw Failure(description: "A ZIP without an app prompted") }
+    }
+
+    private static func checkApp(_ store: InstallStore, _ inbox: URL) async throws {
+        let app = inbox.appendingPathComponent("Bundle.app", isDirectory: true)
+        let executable = app.appendingPathComponent("Contents/MacOS/Bundle")
+        store.start()
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": "Bundle"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try Data("test fixture".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let first = try await prompt(store, for: app)
+        try Data([3]).write(to: app.appendingPathComponent("Added"))
+        store.reconcileWatcherAfterWake()
+        let second = try await prompt(store, for: app, replacing: first)
+        guard first.sourceVersion?.contents != second.sourceVersion?.contents else {
+            throw Failure(description: "The changed app reused an old fingerprint")
+        }
+    }
+}

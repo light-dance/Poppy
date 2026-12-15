@@ -240,12 +240,15 @@ final class DownloadsWatcher {
     private func reconnect(afterReadFailure: Bool = false) {
         // A temporary outage is different from the first observation of a folder. Keep only
         // entries already handled, so arrivals during the gap and unfinished downloads are checked.
+        let pending = stalledDownloads.filter { $0.value.reason != .unfinished }
         var handled = initialIdentities ?? [:]
-        for (url, file) in knownInstallables where readinessTasks[url] == nil && stalledDownloads[url] == nil {
+        for (url, file) in knownInstallables where !isUnfinished(url) {
             handled[url.lastPathComponent] = .known(file.identity)
         }
         stop()
         initialIdentities = handled
+        // Keep pending versions, but do not poll a disconnected folder.
+        stalledDownloads = pending
         scheduleReconnect(immediately: !afterReadFailure)
     }
 
@@ -376,7 +379,7 @@ final class DownloadsWatcher {
             let name = url.lastPathComponent
             if let original = baseline[name] {
                 retained[name] = original
-            } else if let known = previous[url], readinessTasks[url] == nil, stalledDownloads[url] == nil {
+            } else if let known = previous[url], !isUnfinished(url) {
                 retained[name] = .known(known.identity)
             }
         }
@@ -394,19 +397,25 @@ final class DownloadsWatcher {
             }
         }
         let changed = firstComparison ? matched != current.count : current != previous
-        guard reconnected || accessChanged || changed || matched + retained.count != baseline.count else { return }
+        var resumed = false
+        for (url, stalled) in stalledDownloads {
+            if current[url] != stalled.file {
+                // A read already in flight when a prompt arrived may contain an older sample.
+                if stalled.reason == .pendingApproval && needsRescan { continue }
+                stalledDownloads.removeValue(forKey: url)
+                // A resumed download usually keeps the same inode. Check readiness again.
+                previous.removeValue(forKey: url)
+                resumed = true
+            } else if stalled.reason == .invalidated && !needsRescan {
+                // A temporary outage may discard a prompt even if the original file returns.
+                // An unchanged file with no pending decision needs no further checks.
+                stalledDownloads.removeValue(forKey: url)
+            }
+        }
+        updateStalledChecks()
+        guard reconnected || accessChanged || changed || resumed || matched + retained.count != baseline.count else { return }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
-        for (url, stalled) in stalledDownloads where current[url] != stalled.file {
-            stalledDownloads.removeValue(forKey: url)
-            // A resumed download usually keeps the same inode. Check readiness again.
-            previous.removeValue(forKey: url)
-        }
-        if stalledDownloads.isEmpty {
-            stalledCheck?.cancel()
-            stalledCheck = nil
-            stalledSchedule = StalledSchedule()
-        }
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
             task.cancel()
             readinessTasks.removeValue(forKey: url)
@@ -505,17 +514,59 @@ final class DownloadsWatcher {
         }
     }
 
-    private struct StalledDownload: Equatable, Sendable {
+    private nonisolated struct StalledDownload: Equatable, Sendable {
         let file: InstallerFileSnapshot
         let components: [PendingComponent]
         let archiveFooter: Data?
+        enum Reason { case unfinished, pendingApproval, invalidated }
+        var reason: Reason
+
+        var incompleteApp: Bool { file.isDirectory && reason == .unfinished }
+    }
+
+    private func isUnfinished(_ url: URL) -> Bool {
+        readinessTasks[url] != nil || stalledDownloads[url]?.reason == .unfinished
+    }
+
+    // A paused write can look complete until after the prompt appears. Check only the
+    // specific version awaiting a decision, never a startup file or a declined installer.
+    func monitorPendingApproval(at url: URL, file: InstallerFileSnapshot) {
+        watchForResume(url, file: file, components: [], archiveFooter: nil, reason: .pendingApproval)
+    }
+
+    func stopMonitoringApproval(at url: URL) {
+        guard let reason = stalledDownloads[url]?.reason, reason != .unfinished else { return }
+        stalledDownloads.removeValue(forKey: url)
+        updateStalledChecks()
+    }
+
+    func refreshPendingApproval(at url: URL) {
+        guard stalledDownloads[url]?.reason == .pendingApproval else { return }
+        stalledDownloads[url]?.reason = .invalidated
+        if source != nil { scheduleScan() }
     }
 
     private func watchForResume(
-        _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?
+        _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?,
+        reason: StalledDownload.Reason = .unfinished
     ) {
-        stalledDownloads[url] = StalledDownload(file: file, components: components, archiveFooter: archiveFooter)
-        guard stalledCheck == nil || stalledSchedule.shouldRestartForArrival(url) else { return }
+        stalledDownloads[url] = StalledDownload(
+            file: file, components: components, archiveFooter: archiveFooter, reason: reason
+        )
+        updateStalledChecks(arrival: url)
+    }
+
+    private func updateStalledChecks(arrival: URL? = nil) {
+        guard !stalledDownloads.isEmpty else {
+            stalledCheck?.cancel()
+            stalledCheck = nil
+            stalledSchedule = StalledSchedule()
+            return
+        }
+        guard source != nil else { return }
+        if stalledCheck != nil {
+            guard let arrival, stalledSchedule.shouldRestartForArrival(arrival) else { return }
+        }
         stalledCheck?.cancel()
         stalledCheck = Task { [weak self, stalledSleep] in
             while !Task.isCancelled, let deadline = self?.stalledSchedule.beginSleep() {
@@ -539,7 +590,7 @@ final class DownloadsWatcher {
                 }
                 self.stalledSchedule.advance(
                     needsScan: updates.needsScan,
-                    pendingApps: self.stalledDownloads.values.contains { $0.file.isDirectory }
+                    pendingApps: self.stalledDownloads.values.contains { $0.incompleteApp }
                 )
             }
         }
@@ -553,10 +604,10 @@ final class DownloadsWatcher {
         var resumed: [URL] = []
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
-            guard check.allFiles || stalled.file.isDirectory || check.arrivals.contains(url) else { continue }
+            guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
             if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
-            } else if stalled.file.isDirectory,
+            } else if stalled.incompleteApp,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
                       (check.allFiles && AppBundleMetadata.executableURL(in: url) != nil) {
                 resumed.append(url)

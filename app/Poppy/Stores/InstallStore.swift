@@ -215,8 +215,12 @@ final class InstallStore: ObservableObject {
         installFolderURL = folderURL
         defaults.set(folderURL.path, forKey: Self.installFolderPathKey)
         if watchesInstallFolder {
+            for job in queuedJobs where job.kind == .appBundle {
+                watcher?.stopMonitoringApproval(at: job.sourceURL)
+            }
             queuedJobs.removeAll { $0.kind == .appBundle }
-            if currentJob?.kind == .appBundle, currentJob?.state == .awaitingApproval {
+            if let currentJob, currentJob.kind == .appBundle, currentJob.state == .awaitingApproval {
+                watcher?.stopMonitoringApproval(at: currentJob.sourceURL)
                 advanceToNextJob()
             }
         }
@@ -278,11 +282,12 @@ final class InstallStore: ObservableObject {
 
     func approveCurrentInstall() {
         guard let job = currentJob, job.state == .awaitingApproval, activeInstallJobID == nil else { return }
-        guard job.hasCurrentVersion else {
+        guard hasCurrentPendingVersion(job) else {
             advanceToNextJob()
             scanWatchedFolder()
             return
         }
+        watcher?.stopMonitoringApproval(at: job.sourceURL)
         install(job: job)
     }
 
@@ -292,6 +297,7 @@ final class InstallStore: ObservableObject {
         removeJobsForMissingInstallers()
         guard !(isInstalling(sourceURL) && currentJob?.sourceIdentity == item.snapshot.identity),
               !isQueuedToInstall(item) else { return }
+        watcher?.stopMonitoringApproval(at: sourceURL)
         if watcher != nil { manualSelections[sourceURL] = item.snapshot.identity }
         if isHiddenInstallable(sourceURL) {
             removeHiddenInstallable(sourceURL)
@@ -585,6 +591,7 @@ final class InstallStore: ObservableObject {
             return
         }
 
+        watcher?.stopMonitoringApproval(at: job.sourceURL)
         addRecord(
             appName: job.displayName,
             sourceName: job.sourceURL.lastPathComponent,
@@ -618,7 +625,8 @@ final class InstallStore: ObservableObject {
             if current?.identity == selected { return }
         }
         handleDetectedInstallable(
-            sourceURL, inspected: inspected, contents: contents, approvalBehavior: detectedInstallApprovalBehavior
+            sourceURL, inspected: inspected, contents: contents, approvalBehavior: detectedInstallApprovalBehavior,
+            monitorChanges: inspected != nil
         )
     }
 
@@ -626,7 +634,8 @@ final class InstallStore: ObservableObject {
         _ sourceURL: URL,
         inspected: InstallerFileSnapshot? = nil,
         contents: AppBundleFingerprint? = nil,
-        approvalBehavior: InstallJob.ApprovalBehavior = .manual
+        approvalBehavior: InstallJob.ApprovalBehavior = .manual,
+        monitorChanges: Bool = false
     ) {
         guard !isHiddenInstallable(sourceURL),
               let kind = InstallableKind(url: sourceURL),
@@ -670,6 +679,11 @@ final class InstallStore: ObservableObject {
             state: .awaitingApproval,
             approvalBehavior: approvalBehavior
         )
+        if monitorChanges {
+            watcher?.monitorPendingApproval(at: sourceURL, file: snapshot)
+        } else {
+            watcher?.stopMonitoringApproval(at: sourceURL)
+        }
         // A folder switch clears the old prompt immediately, but its cancelled task
         // can still own the install slot. Wait until approval can actually proceed.
         if currentJob == nil && activeInstallJobID == nil {
@@ -720,24 +734,32 @@ final class InstallStore: ObservableObject {
         return true
     }
 
+    private func hasCurrentPendingVersion(_ job: InstallJob) -> Bool {
+        guard !job.hasCurrentVersion else { return true }
+        // A stale notification can be acted on before the next watcher check.
+        watcher?.refreshPendingApproval(at: job.sourceURL)
+        return false
+    }
+
     private func discardStaleQueueHead() {
-        while let next = queuedJobs.first, !next.hasCurrentVersion {
+        while let next = queuedJobs.first, !hasCurrentPendingVersion(next) {
             queuedJobs.removeFirst()
         }
     }
 
     /// A replacement at the same path needs its own approval, even when its size is unchanged.
     private func removeJobsForMissingInstallers() {
-        queuedJobs.removeAll { !$0.hasCurrentVersion }
+        queuedJobs.removeAll { !hasCurrentPendingVersion($0) }
         if let currentJob,
            currentJob.state == .awaitingApproval,
-           !currentJob.hasCurrentVersion {
+           !hasCurrentPendingVersion(currentJob) {
             addDiagnosticLog("Installer moved or replaced before approval: \(currentJob.sourceURL.lastPathComponent)")
             advanceToNextJob()
         }
     }
 
     private func removePendingJobs(for sourceURL: URL) {
+        watcher?.stopMonitoringApproval(at: sourceURL)
         queuedJobs.removeAll { $0.sourceURL == sourceURL }
 
         guard currentJob?.sourceURL == sourceURL else { return }
