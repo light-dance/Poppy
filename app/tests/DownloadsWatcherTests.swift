@@ -26,6 +26,7 @@ struct DownloadsWatcherTests {
         async let freshDownload: Void = checkNewStall(in: root)
         async let wake: Void = checkWakeReconciliation(in: root)
         async let inaccessible: Void = checkUnreadableReconnect(in: root)
+        async let restrictedSeed: Void = checkInaccessibleSeed(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
@@ -33,6 +34,7 @@ struct DownloadsWatcherTests {
         try await freshDownload
         try await wake
         try await inaccessible
+        try await restrictedSeed
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -280,6 +282,49 @@ struct DownloadsWatcherTests {
         try await eventually("Recovery lost a download or repeated the old prompt") {
             detected.sorted() == ["Handled.dmg", "Pending.dmg", "While away.dmg"]
         }
+    }
+
+    private static func checkInaccessibleSeed(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Restricted", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        let old = folder.appendingPathComponent("Preexisting.dmg")
+        let fresh = folder.appendingPathComponent("Immediate.dmg")
+        try Data([1]).write(to: old)
+        var detected: [String] = []
+        var snapshots: [InstallerFileSnapshot] = []
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { url, snapshot in
+                detected.append(url.lastPathComponent)
+                snapshots.append(snapshot)
+            }
+        )
+        defer { watcher.stop() }
+
+        // The directory allows listing file names, but denies metadata lookups.
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: folder.path)
+        do {
+            _ = try InstallerFileSnapshot.readIfPresent(at: old)
+            throw NSError(domain: "Expected a metadata access failure", code: 1)
+        } catch let error as POSIXError {
+            precondition(error.code == .EACCES || error.code == .EPERM)
+        }
+        watcher.start()
+        // Restore access before the first registration scan. The unknown item is old, but
+        // a different file created immediately after start must still produce a prompt.
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let missing = try InstallerFileSnapshot.readIfPresent(at: fresh)
+        precondition(missing == nil)
+        try Data([2]).write(to: fresh)
+        try await eventually("A restricted startup missed the immediate download") { detected.contains("Immediate.dmg") }
+
+        // The unresolved marker applies only until the first readable snapshot.
+        try Data([3]).write(to: old, options: .atomic)
+        let replacement = InstallerFileSnapshot.read(at: old)
+        try await eventually("A later replacement was not detected") { snapshots.last == replacement }
+        precondition(detected == ["Immediate.dmg", "Preexisting.dmg"])
     }
 
     private static func checkFileSnapshots(in root: URL) throws {

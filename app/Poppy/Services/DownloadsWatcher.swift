@@ -8,7 +8,13 @@ final class DownloadsWatcher {
     private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
-    private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
+
+    private enum InitialIdentity: Equatable {
+        case known(InstallerFileSnapshot.Identity)
+        case unreadable
+    }
+
+    private var initialIdentities: [String: InitialIdentity]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var stalledDownloads = [URL: StalledDownload]()
@@ -187,11 +193,11 @@ final class DownloadsWatcher {
 
     /// Establish the startup boundary before returning from start(). Only read metadata for
     /// installer names. A replacement can reuse the inode of a file removed just after startup.
-    private func initialInstallerIdentities() -> [String: InstallerFileSnapshot.Identity]? {
+    private func initialInstallerIdentities() -> [String: InitialIdentity]? {
         guard let directory = opendir(downloadsURL.path) else { return nil }
         defer { closedir(directory) }
         let descriptor = dirfd(directory)
-        var result = [String: InstallerFileSnapshot.Identity]()
+        var result = [String: InitialIdentity]()
         while true {
             errno = 0
             guard let entry = readdir(directory) else { return errno == 0 ? result : nil }
@@ -204,8 +210,15 @@ final class DownloadsWatcher {
                   let kind = InstallableKind(pathExtension: String(name[name.index(after: dot)...])) else { continue }
             let type = entry.pointee.d_type
             guard type == DT_UNKNOWN || type == (kind == .appBundle ? DT_DIR : DT_REG) else { continue }
-            guard let file = InstallerFileSnapshot.read(name, relativeTo: descriptor), kind.accepts(file) else { continue }
-            result[name] = file.identity
+            do {
+                guard let file = try InstallerFileSnapshot.readIfPresent(name, relativeTo: descriptor),
+                      kind.accepts(file) else { continue }
+                result[name] = .known(file.identity)
+            } catch {
+                // Without an identity, even a same-name replacement before the first successful
+                // scan is ambiguous. Never auto-install a name we already saw at startup.
+                result[name] = .unreadable
+            }
         }
     }
 
@@ -214,7 +227,7 @@ final class DownloadsWatcher {
         // entries already handled, so arrivals during the gap and unfinished downloads are checked.
         var handled = initialIdentities ?? [:]
         for (url, file) in knownInstallables where readinessTasks[url] == nil && stalledDownloads[url] == nil {
-            handled[url.lastPathComponent] = file.identity
+            handled[url.lastPathComponent] = .known(file.identity)
         }
         stop()
         initialIdentities = handled
@@ -302,7 +315,8 @@ final class DownloadsWatcher {
         if let initialIdentities {
             self.initialIdentities = nil
             previous = current.filter { url, file in
-                initialIdentities[url.lastPathComponent] == file.identity
+                guard let original = initialIdentities[url.lastPathComponent] else { return false }
+                return original == .unreadable || original == .known(file.identity)
             }
             guard reconnected || previous.count != current.count || previous.count != initialIdentities.count else { return }
         } else if current == previous {
@@ -589,13 +603,18 @@ final class DownloadsWatcher {
         }
 
         var result = [URL: InstallerFileSnapshot]()
-        for url in urls {
-            guard let kind = InstallableKind(url: url),
-                  let file = InstallerFileSnapshot.read(at: url),
-                  kind.accepts(file) else { continue }
-            result[url] = file
+        do {
+            for url in urls {
+                guard let kind = InstallableKind(url: url),
+                      let file = try InstallerFileSnapshot.readIfPresent(at: url),
+                      kind.accepts(file) else { continue }
+                result[url] = file
+            }
+            return result
+        } catch {
+            // A partial listing cannot prove that previously handled files disappeared.
+            return nil
         }
-        return result
     }
 }
 
