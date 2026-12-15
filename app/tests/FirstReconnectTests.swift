@@ -29,18 +29,20 @@ private nonisolated final class SeedGate: Sendable {
 
 @main
 struct FirstReconnectTests {
-    private enum Scenario: String { case wake, timer, restart, remount }
+    private enum Scenario: String { case launch, pauseDuringLaunch, wake, timer, restart, remount }
     private struct Failure: Error, CustomStringConvertible {
         let description: String
     }
 
     static func main() async {
         do {
+            async let launch: Void = run(.launch)
+            async let pause: Void = run(.pauseDuringLaunch)
             async let wake: Void = run(.wake)
             async let timer: Void = run(.timer)
             async let restart: Void = run(.restart)
             async let remount: Void = run(.remount)
-            _ = try await (wake, timer, restart, remount)
+            _ = try await (launch, pause, wake, timer, restart, remount)
         } catch {
             print(error)
             exit(1)
@@ -82,19 +84,34 @@ struct FirstReconnectTests {
             watcher.stop()
             gate.resume()
         }
-        watcher.start()
+        let launching = scenario == .launch || scenario == .pauseDuringLaunch
+        if !launching { watcher.start() }
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         try Data([1]).write(to: folder.appendingPathComponent("Existing.dmg"))
         try Data([1]).write(to: replace)
-        if scenario != .timer { watcher.reconcileAfterWake() }
+        if launching {
+            watcher.start(preparingInBackground: true)
+        } else if scenario != .timer {
+            watcher.reconcileAfterWake()
+        }
 
         try await wait("Missing first \(scenario) read") { gate.started }
         guard !gate.timedOut, seeds == 0, changes == 0 else {
             throw Failure(description: "The first \(scenario) read blocked the main actor or published a partial seed")
         }
         switch scenario {
-        case .wake, .timer:
+        case .launch, .wake, .timer:
             for _ in 0..<5 { watcher.reconcileAfterWake() }
+        case .pauseDuringLaunch:
+            watcher.stop()
+            gate.resume()
+            watcher.reconcileAfterWake()
+            try Data([5]).write(to: folder.appendingPathComponent("Paused.dmg"))
+            try await Task.sleep(for: .seconds(1))
+            guard seeds == 0, changes == 0, detected.isEmpty else {
+                throw Failure(description: "A cancelled launch reactivated the paused watcher")
+            }
+            return
         case .restart:
             watcher.stop()
             watcher.reconcileAfterWake()

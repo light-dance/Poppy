@@ -132,11 +132,15 @@ final class DownloadsWatcher {
         return matches(watched) && (listing.map(matches) ?? true)
     }
 
-    func start() {
+    func start(preparingInBackground: Bool = false) {
         stop()
         nextRetryDelay = 1
         onLog("Starting watcher for \(downloadsURL.path)")
-        if !startDirectoryEvents() {
+        if preparingInBackground {
+            // The login volume may still be coming online. Reuse the first
+            // connection worker so opening a window never waits on a directory read.
+            scheduleReconnect(immediately: true)
+        } else if !startDirectoryEvents() {
             scheduleReconnect()
         }
     }
@@ -218,8 +222,8 @@ final class DownloadsWatcher {
         return true
     }
 
-    /// Establish the startup boundary before returning from start(). Only read metadata for
-    /// installer names. A replacement can reuse the inode of a file removed just after startup.
+    /// A manual restart establishes its boundary before returning. Automatic launch
+    /// and recovery use the same snapshot on the worker before registering events.
     private nonisolated static func initialInstallerIdentities(
         in downloadsURL: URL, read: InitialEntryReader, matching watched: Int32? = nil
     ) -> [String: InitialIdentity]? {
