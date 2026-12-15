@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 final class DownloadsWatcher {
     private let downloadsURL: URL
+    private let stalledSleep: @MainActor (ContinuousClock.Instant) async throws -> Void
     private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
@@ -21,11 +22,15 @@ final class DownloadsWatcher {
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
+        stalledSleep: @escaping @MainActor (ContinuousClock.Instant) async throws -> Void = {
+            try await Task.sleep(until: $0, tolerance: .milliseconds(250))
+        },
         onDetected: @escaping @MainActor (URL, InstallerFileSnapshot) -> Void,
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.downloadsURL = downloadsURL
+        self.stalledSleep = stalledSleep
         self.onDetected = onDetected
         self.onChanged = onChanged
         self.onLog = onLog
@@ -64,6 +69,7 @@ final class DownloadsWatcher {
         stalledCheck?.cancel()
         stalledCheck = nil
         stalledDownloads.removeAll()
+        stalledSchedule = StalledSchedule()
         initialIdentities = nil
         knownInstallables.removeAll()
     }
@@ -219,6 +225,7 @@ final class DownloadsWatcher {
         if stalledDownloads.isEmpty {
             stalledCheck?.cancel()
             stalledCheck = nil
+            stalledSchedule = StalledSchedule()
         }
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
             task.cancel()
@@ -265,13 +272,44 @@ final class DownloadsWatcher {
         }
     }
 
-    /// One timer checks pending apps every two seconds. Keep the regular-file checks and
-    /// complete bundle validation on their slower schedule even when many apps are pending.
+    /// Full archive and bundle checks back off together. Pending apps and new arrivals can
+    /// use an earlier check without resetting the schedule of unrelated downloads.
     struct StalledSchedule {
-        private(set) var delay = 2
-        private var fileInterval = 2
-        private var remaining = 2
-        var checksAllFiles: Bool { delay >= remaining }
+        static let prompt = 2
+        private(set) var delay = Self.prompt
+        private var fileInterval = Self.prompt
+        private var remaining = Self.prompt
+        private var deadline: ContinuousClock.Instant?
+        private var arrivals = Set<URL>()
+
+        struct Check: Sendable {
+            let allFiles: Bool
+            let arrivals: Set<URL>
+        }
+
+        mutating func beginSleep(at now: ContinuousClock.Instant = .now) -> ContinuousClock.Instant {
+            let wake = now.advanced(by: .seconds(delay))
+            deadline = wake
+            return wake
+        }
+
+        mutating func shouldRestartForArrival(_ url: URL, at now: ContinuousClock.Instant = .now) -> Bool {
+            if let deadline, now.duration(to: deadline) > .seconds(Self.prompt) {
+                self = Self()
+                return true
+            }
+            // Share an imminent check. If its snapshot is already taken, request a prompt
+            // follow-up instead of cancelling the background work and losing its results.
+            arrivals.insert(url)
+            return false
+        }
+
+        mutating func beginCheck() -> Check {
+            deadline = nil
+            let check = Check(allFiles: delay >= remaining, arrivals: arrivals)
+            arrivals.removeAll()
+            return check
+        }
 
         mutating func advance(needsScan: Bool, pendingApps: Bool) {
             if needsScan {
@@ -283,7 +321,7 @@ final class DownloadsWatcher {
                 fileInterval = min(fileInterval * 2, 15)
                 remaining = fileInterval
             }
-            delay = pendingApps ? min(remaining, 2) : remaining
+            delay = pendingApps || !arrivals.isEmpty ? min(remaining, Self.prompt) : remaining
         }
     }
 
@@ -297,14 +335,14 @@ final class DownloadsWatcher {
         _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?
     ) {
         stalledDownloads[url] = StalledDownload(file: file, components: components, archiveFooter: archiveFooter)
-        guard stalledCheck == nil || (file.isDirectory && stalledSchedule.delay > 2) else { return }
+        guard stalledCheck == nil || stalledSchedule.shouldRestartForArrival(url) else { return }
         stalledCheck?.cancel()
-        stalledSchedule = StalledSchedule()
-        stalledCheck = Task { [weak self] in
-            while !Task.isCancelled, let schedule = self?.stalledSchedule {
-                try? await Task.sleep(for: .seconds(schedule.delay), tolerance: .milliseconds(250))
-                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
-                let updates = await Self.stalledFileUpdates(files, checkAll: schedule.checksAllFiles)
+        stalledCheck = Task { [weak self, stalledSleep] in
+            while !Task.isCancelled, let deadline = self?.stalledSchedule.beginSleep() {
+                try? await stalledSleep(deadline)
+                guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty,
+                      let check = self?.stalledSchedule.beginCheck() else { return }
+                let updates = await Self.stalledFileUpdates(files, check: check)
                 guard !Task.isCancelled, let self else { return }
                 if updates.needsScan {
                     self.scheduleScan()
@@ -316,6 +354,7 @@ final class DownloadsWatcher {
                 }
                 if self.stalledDownloads.isEmpty {
                     self.stalledCheck = nil
+                    self.stalledSchedule = StalledSchedule()
                     return
                 }
                 self.stalledSchedule.advance(
@@ -328,18 +367,18 @@ final class DownloadsWatcher {
 
     @concurrent
     private nonisolated static func stalledFileUpdates(
-        _ files: [URL: StalledDownload], checkAll: Bool
+        _ files: [URL: StalledDownload], check: StalledSchedule.Check
     ) async -> (needsScan: Bool, resumed: [URL]) {
         var needsScan = false
         var resumed: [URL] = []
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
-            guard checkAll || stalled.file.isDirectory else { continue }
+            guard check.allFiles || stalled.file.isDirectory || check.arrivals.contains(url) else { continue }
             if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
             } else if stalled.file.isDirectory,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
-                      (checkAll && AppBundleMetadata.executableURL(in: url) != nil) {
+                      (check.allFiles && AppBundleMetadata.executableURL(in: url) != nil) {
                 resumed.append(url)
             } else if let old = stalled.archiveFooter,
                       let latest = await ZipArchiveInspector.footer(at: url, matching: stalled.file), old != latest {
