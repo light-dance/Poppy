@@ -50,6 +50,7 @@ struct InstallStoreTests {
         try await testFolderInventory(in: root, defaults: defaults)
         try await testBundleCleanup(in: root, defaults: defaults)
         try await testBusyBundleCleanup(in: root, defaults: defaults)
+        try await testReplacementDuringCleanup(in: root, defaults: defaults)
         try await testZipRefresh(in: root, defaults: defaults)
     }
 
@@ -415,6 +416,47 @@ struct InstallStoreTests {
         release.signal()
         try await eventually("Reader did not finish") { !held.withLock { $0 } }
         try expect(log.withLock { $0 } == [other.url], "A cancelled or timed-out cleanup moved the busy app")
+    }
+
+    private static func testReplacementDuringCleanup(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Cleanup race", isDirectory: true)
+        let app = try makeApp(in: folder)
+        let moved = root.appendingPathComponent("Removed.app", isDirectory: true)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in
+            try FileManager.default.moveItem(at: url, to: moved)
+            _ = release.wait(timeout: .now() + 12)
+        }
+        store.setInstallFolder(root.appendingPathComponent("Race destination", isDirectory: true))
+        store.setWatchedFolder(folder)
+        store.start()
+        defer { store.stop() }
+        await store.folderScan?.value
+        guard let original = store.readyItems.first else { throw Failure(description: "Missing race fixture") }
+        store.installNow(original)
+        try await eventually("The retained installer did not finish") { !store.installedItems.isEmpty }
+        guard let installed = store.installedItems.first, let cleanup = store.cleanup(installed) else {
+            throw Failure(description: "Missing cleanup for the installed app")
+        }
+        try await eventually("Original app did not move") { files.fileExists(atPath: moved.path) }
+        _ = try makeApp(in: folder)
+        try await eventually("Missing replacement approval") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Sample.app" }
+        }
+        release.signal()
+        await cleanup.value
+        guard let replacement = store.currentJob, replacement.state == .awaitingApproval,
+              replacement.sourceIdentity != original.snapshot.identity, replacement.hasCurrentVersion else {
+            throw Failure(description: "Old cleanup dismissed the replacement's approval")
+        }
+        try Data([1]).write(to: app.appendingPathComponent("Added"))
+        store.reconcileWatcherAfterWake()
+        try await eventually("Old cleanup stopped monitoring the replacement") {
+            guard let updated = store.currentJob else { return false }
+            return updated.id != replacement.id && updated.sourceIdentity == replacement.sourceIdentity
+                && updated.hasCurrentVersion
+        }
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
