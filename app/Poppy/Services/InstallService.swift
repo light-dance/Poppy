@@ -140,7 +140,7 @@ nonisolated final class InstallService: Sendable {
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
-                return InstallResult(appURL: sourceURL, warnings: [])
+                return InstallResult(appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind))
             }
 
             // Check the nearest existing parent before ensureWritable creates anything
@@ -156,11 +156,12 @@ nonisolated final class InstallService: Sendable {
         try ensureWritable(installDirectory)
 
         var result: InstallResult
+        var shouldCleanUp = deleteAfterInstall
         switch kind {
         case .diskImage:
             let image = try await installDiskImage(source, installDirectory: installDirectory, progress: progress)
             // Never move the file behind a user's mount or one that is still in use.
-            guard image.detached else { return image.result }
+            shouldCleanUp = shouldCleanUp && image.detached
             result = image.result
         case .appBundle:
             await progress("Copying \(sourceURL.deletingPathExtension().lastPathComponent)")
@@ -172,7 +173,7 @@ nonisolated final class InstallService: Sendable {
         result.sourceKey = source.snapshot.historyKey(for: kind)
         // The app is committed. Never delete a new download that reused this path
         // during the copy, extraction, unmount or the final progress callback.
-        guard deleteAfterInstall, !Task.isCancelled else { return result }
+        guard shouldCleanUp, !Task.isCancelled else { return result }
         await progress("Cleaning up download")
         do {
             try source.verify(includingContents: true)
