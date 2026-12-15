@@ -10,6 +10,11 @@ struct ArchiveDeletionTests {
     private nonisolated enum Scenario: CaseIterable, Sendable {
         case diskImage, zip, retry, manual, installNow, optOut, nextPrompt, redisplayed
         case switchFolder, changed, rewritten, replaced, declined, held
+        case destinationAuto, destinationManual, roundTrip, linked, linkedAuto, cancelledBeforeRoundTrip
+        case replacementHide, replacedHidden, deleteHidden
+
+        var replacesSource: Bool { self == .replacementHide || self == .replacedHidden }
+        var startsHidden: Bool { self == .replacedHidden || self == .deleteHidden }
     }
 
     static func main() async {
@@ -62,14 +67,19 @@ struct ArchiveDeletionTests {
         let installer = InstallService(diskImages: images, runningAppURLs: { [] })
         let moved = root.appendingPathComponent("Removed-\(scenario)")
         let store = InstallStore(defaults: defaults, modelContext: nil, installer: installer) { url in
+            if scenario.replacesSource { try FileManager.default.moveItem(at: url, to: moved) }
             attempts.withLock { $0.append(url) }
             // Only the main actor can release the move. A synchronous Trash times out.
             guard release.wait(timeout: .now() + 6) == .success else {
                 blocked.withLock { $0 = true }
                 throw CocoaError(.fileWriteUnknown)
             }
-            guard scenario == .diskImage || scenario == .zip else { throw CocoaError(.fileWriteNoPermission) }
-            try FileManager.default.moveItem(at: url, to: moved)
+            switch scenario {
+            case .diskImage, .zip, .destinationAuto, .destinationManual, .roundTrip, .linked, .linkedAuto, .deleteHidden:
+                try FileManager.default.moveItem(at: url, to: moved)
+            case .replacementHide, .replacedHidden: break
+            default: throw CocoaError(.fileWriteNoPermission)
+            }
         }
         defer {
             release.signal()
@@ -85,6 +95,10 @@ struct ArchiveDeletionTests {
             try await checkCoordination(store, item: item)
             guard attempts.withLock({ $0.isEmpty }) else { throw Failure(description: "Deleted a busy archive") }
             return
+        }
+        if scenario.startsHidden {
+            store.hide(item)
+            await store.folderScan?.value
         }
         guard let deletion = store.cleanup(item), store.cleanup(item) == deletion else {
             throw Failure(description: "Delete blocked or submitted duplicate work for \(scenario)")
@@ -104,12 +118,49 @@ struct ArchiveDeletionTests {
         guard !blocked.withLock({ $0 }), attempts.withLock({ $0 }) == [item.url] else {
             throw Failure(description: "Delete stalled the main actor or ran twice for \(scenario)")
         }
+        switch scenario {
+        case .destinationAuto, .destinationManual, .roundTrip, .linked, .linkedAuto:
+            try await actAfterFolderChange(scenario, store: store, item: item, folder: folder, root: root)
+            release.signal()
+            await deletion.value
+            guard store.currentJob == nil, reads.withLock({ $0 }) == 0, store.records.first?.result == .success else {
+                throw Failure(description: "An old approval outlived deletion for \(scenario)")
+            }
+            return
+        case .replacementHide, .replacedHidden, .deleteHidden:
+            if scenario.replacesSource {
+                // An intervening read may already have pruned the original hide.
+                if scenario.startsHidden {
+                    store.setWatchedFolder(folder)
+                    await store.folderScan?.value
+                }
+                try Data([3]).write(to: target)
+                store.setWatchedFolder(folder)
+                await store.folderScan?.value
+                guard let new = store.readyItems.first(where: { $0.url == item.url }), new.id != item.id else {
+                    throw Failure(description: "Missing same-name replacement")
+                }
+                store.hide(new)
+            }
+            store.setWatchedFolder(root)
+            release.signal()
+            await deletion.value
+            if scenario == .deleteHidden { try Data([4]).write(to: target) }
+            store.setWatchedFolder(folder)
+            await store.folderScan?.value
+            let rows = scenario.replacesSource ? store.hiddenInstallableItems : store.readyItems
+            guard rows.contains(where: { $0.url == item.url && $0.id != item.id }) else {
+                throw Failure(description: "Old deletion changed the replacement visibility for \(scenario)")
+            }
+            return
+        default: break
+        }
         // A delayed watcher detection may arrive after Delete was clicked.
         store.handleDetectedInstallable(item.url, inspected: item.snapshot, approvalBehavior: .autoInstall(afterSeconds: 1))
         guard let original = store.currentJob, !deletion.isCancelled else {
             throw Failure(description: "A late detection cancelled deletion or lost the prompt")
         }
-        let fromRow = scenario == .installNow || scenario == .declined
+        let fromRow = scenario == .installNow || scenario == .declined || scenario == .cancelledBeforeRoundTrip
         if fromRow {
             store.installNow(item)
         } else {
@@ -137,8 +188,12 @@ struct ArchiveDeletionTests {
             guard store.currentJob == original else { throw Failure(description: "Prompt did not return") }
         case .rewritten, .replaced:
             try Data([2, 3]).write(to: target, options: scenario == .replaced ? .atomic : [])
-        case .switchFolder:
+        case .switchFolder, .cancelledBeforeRoundTrip:
             store.setWatchedFolder(root)
+            if scenario == .cancelledBeforeRoundTrip {
+                store.setWatchedFolder(folder)
+                await store.folderScan?.value
+            }
         default:
             break
         }
@@ -168,13 +223,47 @@ struct ArchiveDeletionTests {
             guard store.currentJob == nil else { throw Failure(description: "A declined deferred Install started again") }
         case .rewritten, .replaced:
             guard store.currentJob == nil else { throw Failure(description: "Transferred a delayed approval") }
-        case .switchFolder:
+        case .switchFolder, .cancelledBeforeRoundTrip:
             guard store.currentJob == nil, deletion.isCancelled else { throw Failure(description: "Folder switch lost") }
-        case .held, .changed:
+        default:
             break
         }
         guard reads.withLock({ $0 }) == (scenario == .redisplayed ? 1 : 0) else {
             throw Failure(description: "Unexpected install attempt for \(scenario)")
+        }
+    }
+
+    private static func actAfterFolderChange(
+        _ scenario: Scenario, store: InstallStore, item: InstallableItem, folder: URL, root: URL
+    ) async throws {
+        let fromDestination = scenario == .destinationAuto || scenario == .destinationManual
+        if fromDestination {
+            store.handleDetectedInstallable(item.url, approvalBehavior: .autoInstall(afterSeconds: 1))
+            store.setInstallFolder(root.appendingPathComponent("New destination", isDirectory: true))
+        } else if scenario == .roundTrip {
+            store.setWatchedFolder(root)
+            store.setWatchedFolder(folder)
+        } else {
+            let link = root.appendingPathComponent("Alias-\(scenario)", isDirectory: true)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+            store.setWatchedFolder(link)
+        }
+        await store.folderScan?.value
+        guard let row = store.readyItems.first(where: { $0.snapshot == item.snapshot }) else {
+            throw Failure(description: "The selected folder lost the original file")
+        }
+        if scenario == .linkedAuto {
+            store.handleDetectedInstallable(row.url, approvalBehavior: .autoInstall(afterSeconds: 1))
+        }
+        let prompt = store.currentJob
+        if fromDestination || scenario == .linkedAuto {
+            guard prompt?.state == .awaitingApproval else { throw Failure(description: "Missing prompt") }
+            store.approveCurrentInstall(automatically: scenario != .destinationManual)
+        } else {
+            store.installNow(row)
+        }
+        guard store.currentJob == prompt else {
+            throw Failure(description: "A folder switch let Install race a move for \(scenario)")
         }
     }
 
