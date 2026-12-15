@@ -38,8 +38,8 @@ nonisolated enum InstallableKind: Equatable, Sendable {
     }
 }
 
-struct InstallableItem: Identifiable, Equatable {
-    enum Status: Equatable {
+nonisolated struct InstallableItem: Identifiable, Equatable, Sendable {
+    enum Status: Equatable, Sendable {
         case ready
         case installing(String, startedAt: Date?)
         case installed(appURL: URL, installedAt: Date?)
@@ -51,7 +51,8 @@ struct InstallableItem: Identifiable, Equatable {
         return "\(file.device):\(file.inode):\(file.creationDate.timeIntervalSinceReferenceDate.bitPattern):\(url.path)"
     }
     let url: URL
-    let snapshot: InstallerFileSnapshot
+    var snapshot: InstallerFileSnapshot
+    let bundleFingerprint: AppBundleFingerprint?
     let kind: InstallableKind
     var status: Status
     let metadataDate: Date?

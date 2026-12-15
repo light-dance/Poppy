@@ -6,6 +6,9 @@ import Foundation
 /// Each entry is observed independently. An external writer can still race the
 /// scan or change a file between verification and replacement.
 nonisolated struct AppBundleFingerprint: Equatable, Sendable {
+    /// Logical bytes of regular files, counting hard links once per path.
+    /// Directories, symbolic links and special files do not contribute.
+    private(set) var sizeBytes: Int64 = 0
     private var count = 0
     private var sum = 0
     private var xor = 0
@@ -69,6 +72,11 @@ nonisolated struct AppBundleFingerprint: Equatable, Sendable {
 
             // Filesystem enumeration order can vary. Avoid sorting or retaining the tree.
             let value = hash.finalize()
+            if kind == FTS_F {
+                let (size, overflow) = result.sizeBytes.addingReportingOverflow(attributes.st_size)
+                guard !overflow else { throw failure }
+                result.sizeBytes = size
+            }
             result.count += 1
             result.sum &+= value
             result.xor ^= value
