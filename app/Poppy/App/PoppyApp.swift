@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     let lifecycle = AppLifecycleController()
     let store = InstallStore()
-    private let loginItemController = LoginItemController()
+    private let loginItemSettings = LoginItemSettings()
     private let panelController = FloatingInstallPanelController()
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true,
@@ -18,7 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     )
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
-    private var loginItemTask: Task<Void, Never>?
 
     @Published private(set) var launchAtLogin = false
     @Published private(set) var canCheckForUpdates = false
@@ -60,26 +59,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func updateLaunchAtLogin(_ requested: Bool? = nil, fromSettings: Bool = false) {
-        // Apply activation refreshes and user requests in order, even when a
-        // previous registration is still waiting for ServiceManagement.
-        loginItemTask = Task { [previous = loginItemTask] in
-            await previous?.value
-            if let requested {
-                do {
-                    try await loginItemController.configureLaunchAtLogin(requested)
-                    if fromSettings {
-                        UserDefaults.standard.set(requested, forKey: LoginItemController.launchAtLoginKey)
-                    }
-                } catch {
-                    NSLog("Failed to update launch at login: \(error.localizedDescription)")
-                    if fromSettings {
-                        showLaunchAtLoginError(error)
-                    }
-                }
-            }
-            let enabled = await loginItemController.isRegistered
+        loginItemSettings.update(requested, fromSettings: fromSettings) { [weak self] enabled, error in
+            guard let self else { return }
             if fromSettings || launchAtLogin != enabled {
                 launchAtLogin = enabled
+            }
+            if let error {
+                NSLog("Failed to update launch at login: \(error.localizedDescription)")
+                if fromSettings {
+                    showLaunchAtLoginError(error)
+                }
             }
         }
     }

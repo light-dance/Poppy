@@ -63,3 +63,49 @@ private nonisolated enum LoginItemError: LocalizedError {
         "Allow Poppy to open at login in System Settings under General → Login Items & Extensions."
     }
 }
+
+@MainActor
+final class LoginItemSettings {
+    private let controller: LoginItemController
+    private let savePreference: (Bool) -> Void
+    private var pending: Task<Void, Never>?
+
+    init(
+        controller: LoginItemController = LoginItemController(),
+        savePreference: @escaping (Bool) -> Void = {
+            UserDefaults.standard.set($0, forKey: LoginItemController.launchAtLoginKey)
+        }
+    ) {
+        self.controller = controller
+        self.savePreference = savePreference
+    }
+
+    // Serialize activation refreshes with settings requests, including publishing
+    // the effective macOS status after each registration attempt.
+    @discardableResult
+    func update(
+        _ requested: Bool? = nil,
+        fromSettings: Bool = false,
+        completion: @escaping (Bool, Error?) -> Void
+    ) -> Task<Void, Never> {
+        let task = Task { [previous = pending, controller, savePreference] in
+            await previous?.value
+            var failure: Error?
+            if let requested {
+                do {
+                    try await controller.configureLaunchAtLogin(requested)
+                } catch {
+                    failure = error
+                }
+                // Waiting for approval is a successful opt-in. Retaining a previous
+                // opt-out would unregister the service on the next launch.
+                if fromSettings && (failure == nil || failure as? LoginItemError == .requiresApproval) {
+                    savePreference(requested)
+                }
+            }
+            completion(await controller.isRegistered, failure)
+        }
+        pending = task
+        return task
+    }
+}
