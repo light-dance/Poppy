@@ -44,6 +44,21 @@ nonisolated enum InstallServiceError: LocalizedError {
 }
 
 nonisolated struct InstallResult: Sendable {
+    /// Staging and placement use a same-volume rename. The directory's change
+    /// time can change on rename, but the directory and executable must survive.
+    fileprivate struct InstalledCopy: Equatable, Sendable {
+        let identity: InstallerFileSnapshot.Identity
+        let executable: InstallerFileSnapshot
+
+        init?(at url: URL) {
+            guard let app = InstallerFileSnapshot.read(at: url), app.isDirectory,
+                  let binary = AppBundleMetadata.executableURL(in: url),
+                  let executable = InstallerFileSnapshot.read(at: binary), executable.isRegularFile else { return nil }
+            identity = app.identity
+            self.executable = executable
+        }
+    }
+
     enum SourceCleanup: Sendable, Equatable {
         /// Cleanup was disabled, unnecessary, cancelled or skipped to preserve a mounted image.
         case kept
@@ -58,6 +73,7 @@ nonisolated struct InstallResult: Sendable {
     var warnings: [String]
     var sourceCleanup: SourceCleanup = .kept
     var sourceKey: String?
+    fileprivate var installedCopy: InstalledCopy?
 }
 
 nonisolated final class InstallService: Sendable {
@@ -177,6 +193,18 @@ nonisolated final class InstallService: Sendable {
         await progress("Cleaning up download")
         do {
             try source.verify(includingContents: true)
+            // The installed copy could disappear or be replaced while unmounting
+            // an image, updating progress or checking a large download.
+            guard let copy = result.installedCopy, InstallResult.InstalledCopy(at: result.appURL) == copy else {
+                result.sourceCleanup = .failed
+                // This record must not authorize later cleanup of the download.
+                result.sourceKey = nil
+                result.warnings.append(
+                    "Kept the download because the installed app at \(result.appURL.path) changed or could not be verified."
+                )
+                return result
+            }
+            try source.verify()
         } catch {
             guard !Task.isCancelled else { return result }
             result.sourceCleanup = .failed
@@ -331,14 +359,14 @@ nonisolated final class InstallService: Sendable {
 
         // Check the actual copy before touching an existing installation. A source can
         // change during the copy or contain links that no longer work after the move.
-        guard isApplicationBundle(stagedApp) else {
+        guard let copy = InstallResult.InstalledCopy(at: stagedApp) else {
             throw InstallServiceError.copyFailed("The copied app bundle is incomplete or invalid.")
         }
         guard let original else {
             try installer.verify(includingContents: true)
             do {
                 try fileManager.moveItem(at: stagedApp, to: destinationApp)
-                return InstallResult(appURL: destinationApp, warnings: [])
+                return InstallResult(appURL: destinationApp, warnings: [], installedCopy: copy)
             } catch {
                 throw InstallServiceError.copyFailed(error.localizedDescription)
             }
@@ -402,12 +430,19 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.replaceFailed(appName: appName, message: detail)
         }
 
+        guard InstallResult.InstalledCopy(at: installedApp) == copy else {
+            throw InstallServiceError.replaceFailed(
+                appName: appName,
+                message: "Could not verify the replacement at \(installedApp.path). The previous version was kept at \(backup.path)."
+            )
+        }
+        var result = InstallResult(appURL: installedApp, warnings: [], installedCopy: copy)
         do {
             try fileManager.trashItem(at: backup, resultingItemURL: nil)
-            return InstallResult(appURL: installedApp, warnings: [])
         } catch {
-            return InstallResult(appURL: installedApp, warnings: ["The previous version was kept at \(backup.path)."])
+            result.warnings.append("The previous version was kept at \(backup.path).")
         }
+        return result
     }
 
     /// Copy into a fresh staging path. The caller owns removal of a partial copy.

@@ -4,10 +4,12 @@ import Foundation
 private nonisolated final class TestFileManager: FileManager, @unchecked Sendable {
     private let testTrash: URL?
     private let failReplacement: Bool
+    private let removeAfterReplacement: URL?
 
-    init(testTrash: URL? = nil, failReplacement: Bool = false) {
+    init(testTrash: URL? = nil, failReplacement: Bool = false, removeAfterReplacement: URL? = nil) {
         self.testTrash = testTrash
         self.failReplacement = failReplacement
+        self.removeAfterReplacement = removeAfterReplacement
         super.init()
     }
 
@@ -43,6 +45,7 @@ private nonisolated final class TestFileManager: FileManager, @unchecked Sendabl
             at: original, withItemAt: replacement, backupItemName: backupItemName,
             options: options, resultingItemURL: resultingItemURL
         )
+        if original == removeAfterReplacement { try removeItem(at: original) }
     }
 }
 
@@ -68,6 +71,7 @@ struct InstallServiceTests {
         try await testReplacement(in: root)
         try await testSourceIdentity(in: root)
         try await testSourceCleanup(in: root)
+        try await testInstalledCopyBeforeCleanup(in: root)
         try await testDestinationIdentity(in: root)
         try await testNestedChanges(in: root)
     }
@@ -430,6 +434,62 @@ struct InstallServiceTests {
         }
         try expect(changed.sourceCleanup == .failed, "Missed a changed executable inside an unchanged folder")
         try expect(try Data(contentsOf: executable) == newData, "Lost the changed executable")
+    }
+
+    private static func testInstalledCopyBeforeCleanup(in root: URL) async throws {
+        let trash = root.appendingPathComponent("InstallCheckTrash", isDirectory: true)
+        let destination = root.appendingPathComponent("InstallCheck", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+        let service = InstallService(fileManager: TestFileManager(testTrash: trash), runningAppURLs: { [] })
+
+        // A second valid bundle at the same path is not the copy Poppy committed.
+        let other = try makeApp(named: "ChangedCopy", in: root.appendingPathComponent("Other"))
+        for name in ["MissingCopy", "ChangedCopy", "EditedCopy"] {
+            let source = try makeApp(named: name, in: root)
+            let installed = destination.appendingPathComponent(source.lastPathComponent)
+            let executable = installed.appendingPathComponent("Contents/MacOS/\(name)")
+            let result = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { step in
+                guard step == "Cleaning up download" else { return }
+                if name == "EditedCopy" {
+                    try? Data("updated".utf8).write(to: executable)
+                } else {
+                    try? files.removeItem(at: installed)
+                    if name == "ChangedCopy" { try? files.moveItem(at: other, to: installed) }
+                }
+            }
+            try expect(result.sourceCleanup == .failed, "Discarded the installer after \(name)")
+            try expect(result.sourceKey == nil, "Authorized later cleanup after \(name)")
+            try expect(result.warnings.contains { $0.contains(installed.path) }, "Missing installed-copy warning")
+            try expect(files.fileExists(atPath: source.path), "Lost the only copy of \(name)")
+        }
+        try expect(!files.fileExists(atPath: other.path), "Replacement fixture did not run")
+        try expect(try files.contentsOfDirectory(atPath: trash.path).isEmpty, "Unexpected cleanup")
+
+        let interrupted = try makeApp(named: "MissingUpdate", in: root)
+        let previous = try makeApp(named: "MissingUpdate", in: destination)
+        try Data().write(to: previous.appendingPathComponent("old-version"))
+        let manager = TestFileManager(testTrash: trash, removeAfterReplacement: previous)
+        do {
+            _ = try await InstallService(fileManager: manager, runningAppURLs: { [] }).install(
+                sourceURL: interrupted, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { _ in }
+            throw Failure(description: "Accepted an update that disappeared before backup cleanup")
+        } catch InstallServiceError.replaceFailed(_, let message) {
+            let remaining = try files.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
+            guard let backup = remaining.first(where: { files.fileExists(atPath: $0.appendingPathComponent("old-version").path) })
+            else { throw Failure(description: "Lost the previous version") }
+            try expect(message.contains(backup.lastPathComponent), "Missing previous version recovery path")
+            try expect(files.fileExists(atPath: interrupted.path), "Lost the downloaded update")
+        }
+
+        let update = try makeApp(named: "VerifiedUpdate", in: root)
+        _ = try makeApp(named: "VerifiedUpdate", in: destination)
+        let result = try await service.install(
+            sourceURL: update, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { _ in }
+        try expect(result.sourceCleanup == .trashed && result.warnings.isEmpty, "Could not verify a successful update")
     }
 
     private static func testDestinationIdentity(in root: URL) async throws {
