@@ -290,10 +290,13 @@ final class DownloadsWatcher {
     private struct StalledDownload: Equatable, Sendable {
         let file: InstallerFileSnapshot
         let components: [PendingComponent]
+        let archiveFooter: Data?
     }
 
-    private func watchForResume(_ url: URL, file: InstallerFileSnapshot, components: [PendingComponent]) {
-        stalledDownloads[url] = StalledDownload(file: file, components: components)
+    private func watchForResume(
+        _ url: URL, file: InstallerFileSnapshot, components: [PendingComponent], archiveFooter: Data?
+    ) {
+        stalledDownloads[url] = StalledDownload(file: file, components: components, archiveFooter: archiveFooter)
         guard stalledCheck == nil || (file.isDirectory && stalledSchedule.delay > 2) else { return }
         stalledCheck?.cancel()
         stalledSchedule = StalledSchedule()
@@ -306,8 +309,8 @@ final class DownloadsWatcher {
                 if updates.needsScan {
                     self.scheduleScan()
                 }
-                // A newly executable file deep inside an app does not touch the app directory.
-                for url in updates.readyApps where self.stalledDownloads[url] == files[url] {
+                // A completed executable or archive can leave the outer file metadata unchanged.
+                for url in updates.resumed where self.stalledDownloads[url] == files[url] {
                     guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
                     self.waitUntilReady(url, identity: stalled.file.identity)
                 }
@@ -326,9 +329,9 @@ final class DownloadsWatcher {
     @concurrent
     private nonisolated static func stalledFileUpdates(
         _ files: [URL: StalledDownload], checkAll: Bool
-    ) async -> (needsScan: Bool, readyApps: [URL]) {
+    ) async -> (needsScan: Bool, resumed: [URL]) {
         var needsScan = false
-        var readyApps: [URL] = []
+        var resumed: [URL] = []
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
             guard checkAll || stalled.file.isDirectory else { continue }
@@ -337,10 +340,13 @@ final class DownloadsWatcher {
             } else if stalled.file.isDirectory,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
                       (checkAll && AppBundleMetadata.executableURL(in: url) != nil) {
-                readyApps.append(url)
+                resumed.append(url)
+            } else if let old = stalled.archiveFooter,
+                      let latest = await ZipArchiveInspector.footer(at: url, matching: stalled.file), old != latest {
+                resumed.append(url)
             }
         }
-        return (needsScan, readyApps)
+        return (needsScan, resumed)
     }
 
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {
@@ -354,6 +360,7 @@ final class DownloadsWatcher {
             }
 
             var failures = 0
+            var archiveFooter: Data?
             var previous = await InstallerSample.read(at: url, kind: kind)
             var previousContents: AppBundleFingerprint?
             if !Task.isCancelled, kind == .appBundle, previous?.isReady == true {
@@ -363,7 +370,9 @@ final class DownloadsWatcher {
                 if failures >= 2, let sample = previous, sample.file.isRegularFile || !sample.isReady {
                     let components = sample.file.isDirectory ? await PendingComponent.observe(in: url) : []
                     guard !Task.isCancelled else { return }
-                    self?.watchForResume(url, file: sample.file, components: components)
+                    self?.watchForResume(
+                        url, file: sample.file, components: components, archiveFooter: archiveFooter
+                    )
                     return
                 }
                 let delay: Duration = failures == 0 ? .milliseconds(750) : .seconds(min(failures, 2))
@@ -378,6 +387,7 @@ final class DownloadsWatcher {
 
                 if sample != previous {
                     previous = sample
+                    archiveFooter = nil
                     previousContents = nil
                     failures = 0
                     continue
@@ -404,6 +414,10 @@ final class DownloadsWatcher {
 
                 var shouldDetect = true
                 if kind == .zipArchive {
+                    if failures == 1 {
+                        archiveFooter = await ZipArchiveInspector.stalledFooterIfNeeded(at: url, matching: sample.file)
+                        guard !Task.isCancelled else { return }
+                    }
                     do {
                         shouldDetect = try await ZipArchiveInspector.findAppEntry(in: url) != nil
                     } catch {
