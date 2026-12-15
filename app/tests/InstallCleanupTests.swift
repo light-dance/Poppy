@@ -26,7 +26,7 @@ private nonisolated final class CleanupFiles: FileManager, @unchecked Sendable {
         return staging
     }
 
-    override func removeItem(at url: URL) throws {
+    func refuseRemoval(_ directory: Int32) throws {
         attemptedRemoval.withLock { $0 = true }
         throw CocoaError(.fileWriteNoPermission)
     }
@@ -51,6 +51,7 @@ struct InstallCleanupTests {
             defer { try? files.removeItem(at: root) }
             try await testArchive(in: root)
             try await testStagingOwnership(in: root)
+            try await testSwapDuringRemoval(in: root)
             try await testStore(in: root, cancelled: true)
             try await testStore(in: root, cancelled: false)
         } catch {
@@ -71,7 +72,9 @@ struct InstallCleanupTests {
             try files.createDirectory(at: workspace, withIntermediateDirectories: false)
             let manager = CleanupFiles(root: workspace)
             let active = running ? [try makeApp(in: destination)] : []
-            let service = InstallService(fileManager: manager, runningAppURLs: { active })
+            let service = InstallService(
+                fileManager: manager, runningAppURLs: { active }, clearTemporaryDirectory: manager.refuseRemoval
+            )
             let diagnostics: String
             do {
                 let installed = try await service.install(
@@ -109,7 +112,7 @@ struct InstallCleanupTests {
                 try? files.moveItem(at: manager.staging, to: moved)
                 if replaced { try? files.createDirectory(at: manager.staging, withIntermediateDirectories: false) }
                 return [existing]
-            })
+            }, clearTemporaryDirectory: manager.refuseRemoval)
             do {
                 _ = try await service.install(
                     sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: false
@@ -125,6 +128,50 @@ struct InstallCleanupTests {
             guard !manager.attemptedRemoval.withLock({ $0 }), files.fileExists(atPath: moved.path),
                   files.fileExists(atPath: manager.staging.path) == replaced else {
                 throw Failure(description: "Attempted to remove an unowned staging directory")
+            }
+        }
+    }
+
+    private static func testSwapDuringRemoval(in root: URL) async throws {
+        enum Race: CaseIterable, Sendable { case directory, link, failure }
+        for race in Race.allCases {
+            let workspace = root.appendingPathComponent("Race-\(race)", isDirectory: true)
+            let destination = workspace.appendingPathComponent("Install", isDirectory: true)
+            let source = try makeApp(in: workspace)
+            let manager = CleanupFiles(root: workspace)
+            let moved = workspace.appendingPathComponent("Moved", isDirectory: true)
+            let external = workspace.appendingPathComponent("External", isDirectory: true)
+            let path = "Subfolder/item"
+            let sentinel = Data("keep this".utf8)
+            try files.createDirectory(at: external.appendingPathComponent("Subfolder"), withIntermediateDirectories: true)
+            try sentinel.write(to: external.appendingPathComponent(path))
+            let service = InstallService(fileManager: manager, runningAppURLs: { [] }, clearTemporaryDirectory: { directory in
+                let files = FileManager.default
+                try files.createDirectory(at: manager.staging.appendingPathComponent("Subfolder"), withIntermediateDirectories: false)
+                try Data([1]).write(to: manager.staging.appendingPathComponent(path))
+                try files.createSymbolicLink(at: manager.staging.appendingPathComponent("link"), withDestinationURL: external)
+                var swapped = false
+                try InstallService.removeTemporaryContents(directory) {
+                    // Replace the root *during* the walk, after reading an entry.
+                    guard !swapped else { return }
+                    swapped = true
+                    try files.moveItem(at: manager.staging, to: moved)
+                    if case .link = race {
+                        try files.createSymbolicLink(at: manager.staging, withDestinationURL: external)
+                    } else {
+                        try files.copyItem(at: external, to: manager.staging)
+                    }
+                    if case .failure = race { throw CocoaError(.fileWriteNoPermission) }
+                }
+            })
+            let result = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: false
+            ) { _ in }
+            guard try Data(contentsOf: manager.staging.appendingPathComponent(path)) == sentinel,
+                  try Data(contentsOf: external.appendingPathComponent(path)) == sentinel,
+                  try files.contentsOfDirectory(atPath: moved.path).isEmpty == (race != .failure),
+                  result.warnings.contains(where: { $0.contains(moved.lastPathComponent) }) else {
+                throw Failure(description: "Lost the moved folder's recovery path or removed an unrelated file during \(race)")
             }
         }
     }
@@ -147,7 +194,10 @@ struct InstallCleanupTests {
         let diskImages = DiskImageService(temporaryDirectory: workspace) { _, _ in
             throw InstallCleanupFailure(cause: InstallServiceError.attachFailed("test"), warning: warning)
         }
-        let installer = InstallService(fileManager: manager, diskImages: diskImages, runningAppURLs: { [] })
+        let installer = InstallService(
+            fileManager: manager, diskImages: diskImages,
+            runningAppURLs: { [] }, clearTemporaryDirectory: manager.refuseRemoval
+        )
         let suite = "PoppyCleanupTests.\(UUID())"
         guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(description: "No test defaults") }
         defer { defaults.removePersistentDomain(forName: suite) }
