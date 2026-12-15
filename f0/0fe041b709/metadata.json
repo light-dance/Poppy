@@ -1,0 +1,44 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "f00fe041b709",
+  "strategy": "manual-commit",
+  "branch": "feat/verify-already-mounted-image",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/DiskImageService.swift",
+    "app/Poppy/Services/InstallService.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/DiskImageTests.swift",
+    "app/tests/InstallRetryTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/f0/0fe041b709/0/metadata.json",
+      "transcript": "/f0/0fe041b709/0/full.jsonl",
+      "compact_transcript": "/f0/0fe041b709/0/transcript.jsonl",
+      "content_hash": "/f0/0fe041b709/0/content_hash.txt",
+      "prompt": "/f0/0fe041b709/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 20321,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 5664861,
+    "output_tokens": 3660,
+    "api_call_count": 28
+  },
+  "redaction": {
+    "replacements": 5565,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 5565,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
