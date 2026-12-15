@@ -47,6 +47,10 @@ struct LinkedInstallerFolderTests {
         try files.createSymbolicLink(
             at: folder.appendingPathComponent("Shortcut.dmg"), withDestinationURL: folder.appendingPathComponent(older)
         )
+        try await testLegacyHiddenPaths(
+            folder: folder, directLink: link, selected: ancestor.appendingPathComponent("Downloads", isDirectory: true),
+            destination: destination, newest: newest, older: older
+        )
         let store = InstallStore(defaults: defaults, modelContext: nil, trashInstaller: { _ in
             throw Failure(description: "Unexpected cleanup")
         })
@@ -89,6 +93,64 @@ struct LinkedInstallerFolderTests {
               job.sourceURL.path == indirect.appendingPathComponent(fresh).path,
               store.readyItems.contains(where: { $0.url == job.sourceURL && $0.snapshot.identity == job.sourceIdentity }) else {
             throw Failure(description: "The watcher and list disagree about the selected download")
+        }
+    }
+
+    private static func testLegacyHiddenPaths(
+        folder: URL, directLink: URL, selected: URL, destination: URL, newest: String, older: String
+    ) async throws {
+        // The old Foundation enumeration returned this physical path for an
+        // ancestor link. A direct link and other folders have independent keys.
+        let physical = folder.appendingPathComponent(newest).standardizedFileURL.path
+        let configured = selected.appendingPathComponent(newest).standardizedFileURL.path
+        let original = [
+            physical, directLink.appendingPathComponent(older).standardizedFileURL.path,
+            folder.appendingPathComponent("Nested/" + older).standardizedFileURL.path,
+            folder.appendingPathComponent("Shortcut.dmg").standardizedFileURL.path,
+            destination.appendingPathComponent(older).standardizedFileURL.path
+        ]
+
+        for manualFirst in [false, true] {
+            let suite = "PoppyLegacyHides-\(UUID())"
+            guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(description: "Missing test defaults") }
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(selected.path, forKey: "watchedFolderPath")
+            defaults.set(destination.path, forKey: "installFolderPath")
+            defaults.set(original, forKey: "hiddenInstallablePaths")
+            let store = InstallStore(defaults: defaults, modelContext: nil)
+            defer { _ = store.cancelForTermination() }
+            store.setWatchedFolder(selected)
+            if manualFirst {
+                store.promptForLatestInstallableInWatchedFolder()
+                guard store.currentJob?.sourceURL.lastPathComponent == older else {
+                    throw Failure(description: "A manual prompt rediscovered a hidden installer before the first scan")
+                }
+            }
+            await store.folderScan?.value
+            guard store.hiddenInstallableItems.map(\.url.standardizedFileURL.path) == [configured],
+                  let hidden = store.hiddenInstallableItems.first,
+                  store.readyItems.map(\.url.lastPathComponent) == [older] else {
+                throw Failure(description: "Lost an ancestor-link hide or followed a child shortcut")
+            }
+            store.unhide(hidden)
+            await store.folderScan?.value
+            let saved = Set(defaults.stringArray(forKey: "hiddenInstallablePaths") ?? [])
+            guard saved.isSuperset(of: original), !saved.contains(configured) else {
+                throw Failure(description: "Unhiding a migrated item changed another folder's hide")
+            }
+
+            let reloaded = InstallStore(defaults: defaults, modelContext: nil)
+            defer { _ = reloaded.cancelForTermination() }
+            reloaded.setWatchedFolder(selected)
+            await reloaded.folderScan?.value
+            guard reloaded.hiddenInstallableItems.isEmpty, reloaded.readyItems.count == 2 else {
+                throw Failure(description: "An explicit Unhide was undone after relaunch")
+            }
+            reloaded.setWatchedFolder(directLink)
+            await reloaded.folderScan?.value
+            guard reloaded.hiddenInstallableItems.map(\.url.lastPathComponent) == [older] else {
+                throw Failure(description: "A direct folder link inherited unrelated hidden names")
+            }
         }
     }
 }

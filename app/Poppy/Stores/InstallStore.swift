@@ -8,6 +8,7 @@ final class InstallStore: ObservableObject {
     private static let watchedFolderPathKey = "watchedFolderPath"
     private static let installFolderPathKey = "installFolderPath"
     private static let hiddenInstallablePathsKey = "hiddenInstallablePaths"
+    private static let configuredHiddenPathsKey = "hiddenPathsUseConfiguredFolder"
 
     @Published private(set) var currentJob: InstallJob? {
         didSet {
@@ -32,6 +33,7 @@ final class InstallStore: ObservableObject {
     private var watcher: DownloadsWatcher?
     private var manualSelections = [URL: InstallerFileSnapshot.Identity]()
     private var hiddenInstallablePaths: Set<String>
+    private var legacyHiddenFolder: URL?
     private var zipInstallableCache = [URL: ZipInstallableCacheEntry]()
     private var zipInspections = [URL: ZipInspection]()
     private var metadataRefreshTask: Task<Void, Never>?
@@ -95,6 +97,9 @@ final class InstallStore: ObservableObject {
         }
 
         hiddenInstallablePaths = Set(defaults.stringArray(forKey: Self.hiddenInstallablePathsKey) ?? [])
+        if !hiddenInstallablePaths.isEmpty && !defaults.bool(forKey: Self.configuredHiddenPathsKey) {
+            legacyHiddenFolder = watchedFolderURL
+        }
         records = Self.loadRecords(from: modelContext)
     }
 
@@ -920,6 +925,30 @@ final class InstallStore: ObservableObject {
         }
     }
 
+    /// Older directory listings resolved ancestor links. Import only immediate
+    /// children of the folder selected at upgrade, once it becomes available.
+    /// Keep independent settings for the physical folder and other aliases.
+    private func restoreLegacyHiddenPaths() {
+        guard let folder = legacyHiddenFolder, folder == watchedFolderURL,
+              let snapshot = InstallerFileSnapshot.read(at: folder) else { return }
+        legacyHiddenFolder = nil
+        if snapshot.isDirectory {
+            let selected = folder.standardizedFileURL.path
+            let original = folder.deletingLastPathComponent().resolvingSymlinksInPath()
+                .appendingPathComponent(folder.lastPathComponent, isDirectory: true).standardizedFileURL.path
+            if original != selected {
+                let additions = hiddenInstallablePaths.compactMap { path -> String? in
+                    let old = path as NSString
+                    guard old.deletingLastPathComponent == original else { return nil }
+                    // Treat the child as a name only. Never resolve a link to another download.
+                    return (selected as NSString).appendingPathComponent(old.lastPathComponent)
+                }
+                hiddenInstallablePaths.formUnion(additions)
+            }
+        }
+        saveHiddenInstallablePaths()
+    }
+
     private func insertHiddenInstallable(_ url: URL) {
         if hiddenInstallablePaths.insert(url.standardizedFileURL.path).inserted {
             saveHiddenInstallablePaths()
@@ -933,11 +962,15 @@ final class InstallStore: ObservableObject {
     }
 
     private func isHiddenInstallable(_ url: URL) -> Bool {
-        !hiddenInstallablePaths.isEmpty && hiddenInstallablePaths.contains(url.standardizedFileURL.path)
+        // A manual prompt can beat the first background inventory.
+        restoreLegacyHiddenPaths()
+        return !hiddenInstallablePaths.isEmpty && hiddenInstallablePaths.contains(url.standardizedFileURL.path)
     }
 
     private func saveHiddenInstallablePaths() {
         defaults.set(hiddenInstallablePaths.sorted(), forKey: Self.hiddenInstallablePathsKey)
+        // Unhiding an imported name must survive a restart.
+        defaults.set(true, forKey: Self.configuredHiddenPathsKey)
     }
 
     private var successfulInstallations: [InstallerInventory.Installation] {
@@ -1048,6 +1081,7 @@ final class InstallStore: ObservableObject {
             discardMissingZipInspections(keeping: urls)
             manualSelections = manualSelections.filter { urls.contains($0.key) }
         }
+        restoreLegacyHiddenPaths()
         if !needsFolderScan && !hiddenInstallablePaths.isEmpty {
             let watchedPath = watchedFolderURL.standardizedFileURL.path
             let stale = hiddenInstallablePaths.filter { path in
