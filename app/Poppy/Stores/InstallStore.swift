@@ -21,8 +21,6 @@ final class InstallStore: ObservableObject {
         let id: UUID
         let item: InstallableItem
         let task: Task<Void, Never>
-        var hiddenPath: String?
-        var retryIfKept: CleanupAction?
     }
 
     @Published private(set) var currentJob: InstallJob? {
@@ -30,9 +28,8 @@ final class InstallStore: ObservableObject {
             if simulatedJob != nil { simulatedJob = nil }
             // Returning to a queued prompt starts a fresh countdown.
             if let oldValue, oldValue.id != currentJob?.id,
-               let key = cleanupKey(at: oldValue.sourceURL, matching: oldValue.sourceVersion?.file),
-               case .approve? = cleanupChecks[key]?.retryIfKept {
-                cleanupChecks[key]?.retryIfKept = nil
+               let source = oldValue.sourceVersion?.file, case .approve? = cleanupRetries[source]?.action {
+                cleanupRetries[source] = nil
             }
         }
     }
@@ -64,6 +61,9 @@ final class InstallStore: ObservableObject {
     private var needsFolderScan = false
     private let cleanupVerifier = CleanupVerifier()
     private var cleanupChecks = [URL: CleanupCheck]()
+    private var cleanupRetries = [InstallerFileSnapshot: (id: UUID, action: CleanupAction)]()
+    // A committed move can outlive the current check at a reused path.
+    private var cleanupHiddenPaths = [UUID: String]()
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
     private let readinessClock: any Clock<Duration>
@@ -413,6 +413,8 @@ final class InstallStore: ObservableObject {
             }
         }
 
+        // A later Delete supersedes any action waiting on this file, even via a folder alias.
+        cleanupRetries[item.snapshot] = nil
         if let check = cleanupChecks[item.url] {
             if check.item == item, !check.task.isCancelled { return check.task }
             check.task.cancel()
@@ -420,21 +422,27 @@ final class InstallStore: ObservableObject {
         // Compare and move within one coordinated write, without a trip
         // back through the main actor between those two operations.
         let id = UUID()
+        // Standardizing the URL after the move can give a different path.
+        if isHiddenInstallable(item.url) { cleanupHiddenPaths[id] = item.url.standardizedFileURL.path }
         let check = Task { [weak self, cleanupVerifier, trashInstaller] in
             let result = await cleanupVerifier.remove(item, using: trashInstaller)
             guard let self else { return }
             // A cancellation may race a completed move. Record the actual
             // outcome without clearing a newer check for the same path.
-            let completed = self.cleanupChecks[item.url]?.id == id
-                ? self.cleanupChecks.removeValue(forKey: item.url) : nil
+            let current = self.cleanupChecks[item.url]?.id == id
+            if current { self.cleanupChecks[item.url] = nil }
+            let retry = self.cleanupRetries[item.snapshot]?.id == id
+                ? self.cleanupRetries.removeValue(forKey: item.snapshot)?.action : nil
+            let hiddenPath = self.cleanupHiddenPaths.removeValue(forKey: id)
             if let result {
-                self.finishCleanup(item, hiddenPath: completed?.hiddenPath, result: result)
+                self.finishCleanup(item, hiddenPath: hiddenPath, result: result)
                 if case .success = result { return }
             } else if !Task.isCancelled {
                 self.addDiagnosticLog("Skipped cleanup after the installer or installed app changed: \(item.url.lastPathComponent)")
                 self.scanWatchedFolder()
             }
-            switch completed?.retryIfKept {
+            guard current else { return }
+            switch retry {
             case .approve(let id, let automatically):
                 if self.currentJob?.id == id { self.approveCurrentInstall(automatically: automatically) }
             case .install(let item): self.installNow(item)
@@ -443,17 +451,15 @@ final class InstallStore: ObservableObject {
             case nil: break
             }
         }
-        // Standardizing the URL after the move can give a different path.
-        let hiddenPath = isHiddenInstallable(item.url) ? item.url.standardizedFileURL.path : nil
-        cleanupChecks[item.url] = CleanupCheck(id: id, item: item, task: check, hiddenPath: hiddenPath)
+        cleanupChecks[item.url] = CleanupCheck(id: id, item: item, task: check)
         return check
     }
 
     // The folder can be reselected through a symlink during a move.
-    private func cleanupKey(at url: URL, matching snapshot: InstallerFileSnapshot?) -> URL? {
+    private func cleanupCheck(at url: URL, matching snapshot: InstallerFileSnapshot?) -> CleanupCheck? {
         guard !cleanupChecks.isEmpty, let snapshot else { return nil }
-        if cleanupChecks[url]?.item.snapshot == snapshot { return url }
-        return cleanupChecks.first { $0.value.item.snapshot == snapshot }?.key
+        if let check = cleanupChecks[url], check.item.snapshot == snapshot { return check }
+        return cleanupChecks.values.first { $0.item.snapshot == snapshot }
     }
 
     // Cancellation stops a pending verification but cannot undo a move once
@@ -461,12 +467,13 @@ final class InstallStore: ObservableObject {
     private func deferDuringCleanup(
         at url: URL, matching snapshot: InstallerFileSnapshot?, then action: CleanupAction
     ) -> Bool {
-        guard let key = cleanupKey(at: url, matching: snapshot), let check = cleanupChecks[key] else { return false }
+        guard let check = cleanupCheck(at: url, matching: snapshot) else { return false }
+        let source = check.item.snapshot
         // A countdown must not cancel an explicit Delete or override a later choice.
         if case .approve(_, true) = action {
-            if check.retryIfKept == nil { cleanupChecks[key]?.retryIfKept = action }
+            if cleanupRetries[source] == nil { cleanupRetries[source] = (check.id, action) }
         } else {
-            cleanupChecks[key]?.retryIfKept = action
+            cleanupRetries[source] = (check.id, action)
             check.task.cancel()
         }
         return true
@@ -475,10 +482,8 @@ final class InstallStore: ObservableObject {
     private func cancelCleanupChecks() {
         // Discard old actions immediately. A granted move cannot be interrupted,
         // so keep its file protected until the worker reports the outcome.
-        for key in cleanupChecks.keys {
-            cleanupChecks[key]?.retryIfKept = nil
-            cleanupChecks[key]?.task.cancel()
-        }
+        cleanupRetries.removeAll()
+        for check in cleanupChecks.values { check.task.cancel() }
     }
 
     private func finishCleanup(_ item: InstallableItem, hiddenPath: String?, result: Result<Void, Error>) {
@@ -820,9 +825,8 @@ final class InstallStore: ObservableObject {
 
         // A row Install can be waiting behind an already committed move.
         // A subsequent decline of that same source takes precedence.
-        if let key = cleanupKey(at: job.sourceURL, matching: job.sourceVersion?.file),
-           case .install? = cleanupChecks[key]?.retryIfKept {
-            cleanupChecks[key]?.retryIfKept = nil
+        if let source = job.sourceVersion?.file, case .install? = cleanupRetries[source]?.action {
+            cleanupRetries[source] = nil
         }
         watcher?.stopMonitoringApproval(at: job.sourceURL)
         addRecord(
@@ -1247,8 +1251,8 @@ final class InstallStore: ObservableObject {
     private func insertHiddenInstallable(_ url: URL) {
         let path = url.standardizedFileURL.path
         // A replacement can be hidden before an earlier move reports success.
-        for (key, check) in cleanupChecks where check.hiddenPath == path {
-            cleanupChecks[key]?.hiddenPath = nil
+        for (id, hiddenPath) in cleanupHiddenPaths where hiddenPath == path {
+            cleanupHiddenPaths[id] = nil
         }
         if hiddenInstallablePaths.insert(path).inserted {
             saveHiddenInstallablePaths()
