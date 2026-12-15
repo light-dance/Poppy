@@ -20,26 +20,26 @@ nonisolated enum ZipArchiveInspector {
         }
         try checkStatus(listing)
 
-        // macOS zipinfo can replace Unicode bytes with '?' or produce invalid UTF-8. Only use
-        // bsdtar after zipinfo checked the central directory, since it can also list partial archives.
-        var output = listing.output
-        if output.isEmpty || output.contains("?") || output.contains("\u{fffd}") {
+        // zipinfo can replace Unicode bytes with '?' and display control characters as '^J'.
+        // bsdtar also lists partial archives, so first verify the central directory with zipinfo.
+        let output = listing.output
+        let escaped = output.isEmpty || output.contains("?") || output.contains("^") || output.contains("\u{fffd}")
+        if escaped {
             listing = try await Shell.run(
                 "/usr/bin/env",
                 arguments: [
-                    "LC_ALL=en_US.UTF-8", "/usr/bin/bsdtar", "--options", "zip:!mac-ext",
+                    "LC_ALL=C", "/usr/bin/bsdtar", "--options", "zip:!mac-ext",
                     "-tf", "/dev/fd/0", "--include", "*/Info.plist"
                 ],
                 standardInputURL: zipURL
             )
             try Task.checkCancellation()
             try checkStatus(listing)
-            output = listing.output.replacingOccurrences(of: "\\\\", with: "\\")
         }
 
         var best: AppEntry?
-        for line in output.split(separator: "\n") where line.hasSuffix("/Info.plist") {
-            guard let candidate = AppEntry(line) else { continue }
+        for line in listing.output.split(separator: "\n") where line.hasSuffix("/Info.plist") {
+            guard let entry = escaped ? unescapePath(line) : line, let candidate = AppEntry(entry) else { continue }
             if let current = best, !candidate.isPreferred(over: current) { continue }
             best = candidate
         }
@@ -81,6 +81,32 @@ nonisolated enum ZipArchiveInspector {
 
     static func containsAppBundle(_ zipURL: URL) async -> Bool {
         (try? await findAppEntry(in: zipURL)) != nil
+    }
+
+    // In a UTF-8 locale bsdtar can escape only part of a multi-byte character. The C locale
+    // escapes all non-ASCII bytes. Decode after splitting lines so embedded newlines stay in names.
+    private static func unescapePath(_ line: Substring) -> Substring? {
+        guard line.contains("\\") else { return line }
+        let controls: [Character: UInt8] = ["\\": 92, "a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13]
+        var remaining = line
+        var bytes: [UInt8] = []
+        while let slash = remaining.firstIndex(of: "\\") {
+            bytes.append(contentsOf: remaining[..<slash].utf8)
+            remaining = remaining[remaining.index(after: slash)...]
+            guard let first = remaining.first else { return nil }
+            if let byte = controls[first] {
+                bytes.append(byte)
+                remaining.removeFirst()
+            } else {
+                let octal = remaining.prefix(3)
+                guard octal.count == 3, let byte = UInt8(octal, radix: 8), byte != 0 else { return nil }
+                bytes.append(byte)
+                remaining.removeFirst(3)
+            }
+        }
+        bytes.append(contentsOf: remaining.utf8)
+        guard let path = String(bytes: bytes, encoding: .utf8) else { return nil }
+        return path[...]
     }
 
     private static func checkStatus(_ result: ShellResult) throws {

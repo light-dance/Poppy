@@ -444,7 +444,7 @@ private struct SettingsFolderRow: View {
                 .foregroundStyle(.secondary)
         } else {
             HoverMarqueeText(
-                text: shortPath(for: url),
+                text: (url.path as NSString).abbreviatingWithTildeInPath,
                 isHovering: isHoveringLocation,
                 font: .body,
                 nsFont: .preferredFont(forTextStyle: .body)
@@ -452,17 +452,6 @@ private struct SettingsFolderRow: View {
             .foregroundStyle(.secondary)
             .textSelection(.enabled)
         }
-    }
-
-    private func shortPath(for url: URL) -> String {
-        let path = url.path(percentEncoded: false)
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false)
-
-        if path.hasPrefix(homePath) {
-            return "~" + path.dropFirst(homePath.count)
-        }
-
-        return path
     }
 }
 
@@ -490,11 +479,10 @@ private struct HoverMarqueeText: View {
 
             ZStack(alignment: .leading) {
                 staticText(width: availableWidth)
-                    .opacity(isHovering ? 0 : 1)
+                    .opacity(shouldScroll ? 0 : 1)
 
-                if isHovering {
-                    marqueeText(width: availableWidth, contentWidth: contentWidth, shouldScroll: shouldScroll)
-                        .opacity(1)
+                if shouldScroll {
+                    marqueeText(width: availableWidth, contentWidth: contentWidth)
                 }
             }
             .frame(width: availableWidth, height: height, alignment: .leading)
@@ -518,21 +506,15 @@ private struct HoverMarqueeText: View {
             .frame(width: width, height: height, alignment: .leading)
     }
 
-    private func marqueeText(width: CGFloat, contentWidth: CGFloat, shouldScroll: Bool) -> some View {
+    private func marqueeText(width: CGFloat, contentWidth: CGFloat) -> some View {
         TimelineView(.animation) { context in
-            let offset = shouldScroll ? offset(at: context.date, contentWidth: contentWidth) : 0
+            let offset = offset(at: context.date, contentWidth: contentWidth)
 
-            Group {
-                if shouldScroll {
-                    HStack(spacing: repeatGap) {
-                        singleLineText
-                        singleLineText
-                    }
-                    .offset(x: -offset)
-                } else {
-                    singleLineText
-                }
+            HStack(spacing: repeatGap) {
+                singleLineText
+                singleLineText
             }
+            .offset(x: -offset)
             .frame(width: width, height: height, alignment: .leading)
             .mask(alignment: .leading) {
                 fadeMask(showLeadingFade: offset > 0.5)

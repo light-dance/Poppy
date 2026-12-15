@@ -17,6 +17,7 @@ struct InstallJob: Identifiable, Equatable {
 
     let id = UUID()
     let sourceURL: URL
+    let sourceIdentity: InstallerFileSnapshot.Identity?
     let kind: InstallableKind
     var appName: String?
     var state: State
@@ -25,6 +26,7 @@ struct InstallJob: Identifiable, Equatable {
 
     init(
         sourceURL: URL,
+        sourceIdentity: InstallerFileSnapshot.Identity?,
         kind: InstallableKind? = nil,
         appName: String?,
         state: State,
@@ -32,6 +34,7 @@ struct InstallJob: Identifiable, Equatable {
         startedAt: Date? = nil
     ) {
         self.sourceURL = sourceURL
+        self.sourceIdentity = sourceIdentity
         self.kind = kind ?? InstallableKind(url: sourceURL) ?? .diskImage
         self.appName = appName
         self.state = state
@@ -41,5 +44,10 @@ struct InstallJob: Identifiable, Equatable {
 
     var displayName: String {
         appName ?? sourceURL.deletingPathExtension().lastPathComponent
+    }
+
+    var hasCurrentSource: Bool {
+        guard let sourceIdentity else { return false }
+        return InstallerFileSnapshot.read(at: sourceURL)?.identity == sourceIdentity
     }
 }
