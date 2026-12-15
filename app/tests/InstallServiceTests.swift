@@ -597,6 +597,25 @@ struct InstallServiceTests {
                                "CFBundlePackageType": "APPL", "CFBundleVersion": "2"],
             format: .xml, options: 0
         )
+        // Rewriting the staged identifier after validation must not replace
+        // the installed app or change the identity recorded in history.
+        let changedStaging = InstallService(fileManager: files, runningAppURLs: {
+            if let directory = TestFileManager.stagingDirectories.withLock({ $0.last }) {
+                let staged = directory.appendingPathComponent("SameName.app/Contents/Info.plist")
+                let modified = ["CFBundleExecutable": "SameName", "CFBundlePackageType": "APPL"]
+                try? PropertyListSerialization.data(fromPropertyList: modified, format: .xml, options: 0).write(to: staged)
+            }
+            return []
+        })
+        do {
+            _ = try await changedStaging.install(
+                sourceURL: source, kind: .appBundle, installDirectory: folder, deleteAfterInstall: false
+            ) { _ in }
+            throw Failure(description: "Replaced an app with a changed staged bundle")
+        } catch InstallServiceError.copyFailed(let message) {
+            try expect(message.contains("staged app changed") && files.fileExists(atPath: marker.path),
+                       "The original app was not preserved after staging changed")
+        }
         let resources = destination.appendingPathComponent("Contents/Resources/en.lproj", isDirectory: true)
         try files.createDirectory(at: resources, withIntermediateDirectories: true)
         try Data("original".utf8).write(to: resources.appendingPathComponent("Labels.strings"))

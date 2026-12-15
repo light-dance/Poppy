@@ -640,11 +640,8 @@ nonisolated final class InstallService: Sendable {
         }
         // The filename alone is not an application identity. Preserve compatibility
         // with older bundles that do not declare an identifier.
-        guard let incoming = AppBundleMetadata.applicationInfo(in: stagedApp) else {
-            throw InstallServiceError.noAppFound
-        }
         if let oldID = AppBundleMetadata.bundleIdentifier(in: existing),
-           let newID = AppBundleMetadata.bundleIdentifier(in: incoming),
+           let newID = copy.bundleIdentifier,
            oldID.caseInsensitiveCompare(newID) != .orderedSame {
             throw InstallServiceError.replaceFailed(
                 appName: appName,
@@ -665,6 +662,9 @@ nonisolated final class InstallService: Sendable {
         guard try AppBundleFingerprint.read(at: destinationApp) == originalContents,
               InstallerFileSnapshot.read(at: destinationApp) == original else {
             throw InstallServiceError.replaceFailed(appName: appName, message: "The destination changed. Try again.")
+        }
+        guard InstallResult.InstalledCopy(at: stagedApp) == copy else {
+            throw InstallServiceError.copyFailed("The staged app changed. Try again.")
         }
         try installer.verify()
         do {
