@@ -26,6 +26,9 @@ final class InstallStore: ObservableObject {
     @Published private(set) var currentJob: InstallJob? {
         didSet {
             if simulatedJob != nil { simulatedJob = nil }
+            if oldValue?.id != currentJob?.id || currentJob?.state != .awaitingApproval {
+                interruptedCountdownID = nil
+            }
             // Returning to a queued prompt starts a fresh countdown.
             if let oldValue, oldValue.id != currentJob?.id,
                let source = oldValue.sourceVersion?.file, case .approve? = cleanupRetries[source]?.action {
@@ -50,6 +53,7 @@ final class InstallStore: ObservableObject {
     private var activeInstallJobID: UUID?
     private var watcher: DownloadsWatcher?
     private var resumingBundleApprovals = Set<UUID>()
+    private var interruptedCountdownID: UUID?
     private var manualSelections = [URL: InstallerFileSnapshot.Identity]()
     private var hiddenInstallablePaths: Set<String>
     private var legacyHiddenPaths: (folder: URL, paths: [String])?
@@ -381,6 +385,12 @@ final class InstallStore: ObservableObject {
         ) { return }
         switch pendingVersion(of: job) {
         case .unavailable:
+            // The panel's one-shot timer has finished. Never replay an approval
+            // after access returns. A verified download gets a new countdown.
+            if automatically {
+                interruptedCountdownID = job.id
+                scanWatchedFolder()
+            }
             return
         case .stale:
             advanceToNextJob()
@@ -390,6 +400,26 @@ final class InstallStore: ObservableObject {
             watcher?.stopMonitoringApproval(at: job.sourceURL)
             install(job: job)
         }
+    }
+
+    private func restartInterruptedCountdown(using inventory: InstallerInventory) {
+        guard let id = interruptedCountdownID, let job = currentJob, job.id == id,
+              let version = job.sourceVersion, job.state == .awaitingApproval else { return }
+        guard defaults.bool(forKey: AutoInstallDetectedApplications.storageKey) else {
+            interruptedCountdownID = nil
+            return
+        }
+        guard watcher != nil, pendingVersion(of: job) == .current,
+              inventory.items.contains(where: {
+                  $0.url == job.sourceURL && $0.snapshot == version.file && $0.bundleFingerprint == version.contents
+              }) else { return }
+        // Give the panel a fresh identity so delayed actions from the old timer
+        // cannot bypass the new cancellation window.
+        currentJob = InstallJob(
+            sourceURL: job.sourceURL, sourceVersion: version, kind: job.kind,
+            appName: job.appName, state: .awaitingApproval, approvalBehavior: job.approvalBehavior,
+            monitorsSourceChanges: job.monitorsSourceChanges
+        )
     }
 
     func installNow(_ item: InstallableItem) {
@@ -1436,6 +1466,7 @@ final class InstallStore: ObservableObject {
         }
 
         resumeBundleApprovals(using: inventory)
+        restartInterruptedCountdown(using: inventory)
         if !needsFolderScan {
             let urls = Set(inventory.items.map(\.url))
             discardMissingZipInspections(keeping: urls)

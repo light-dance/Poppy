@@ -20,8 +20,9 @@ struct ChangingPromptTests {
             async let nested: Void = run("Nested", checkNestedApp)
             async let resumeApps: Void = run("ResumedApps", checkResumedApps)
             async let access: Void = run("AppAccess", checkUnreadableApp)
+            async let timers: Void = checkInterruptedTimers()
             _ = try await (growing, queued, resumed, paused, restricted, active,
-                           switched, archives, bundles, nested, resumeApps, access)
+                           switched, archives, bundles, nested, resumeApps, access, timers)
         } catch {
             print(error)
             exit(1)
@@ -30,6 +31,12 @@ struct ChangingPromptTests {
 
     private static func run(
         _ name: String, _ check: @MainActor (InstallStore, URL) async throws -> Void
+    ) async throws {
+        try await run(name) { store, inbox, _ in try await check(store, inbox) }
+    }
+
+    private static func run(
+        _ name: String, _ check: @MainActor (InstallStore, URL, UserDefaults) async throws -> Void
     ) async throws {
         let files = FileManager.default
         let suite = "PoppyChanging\(name)Tests-\(UUID())"
@@ -50,7 +57,7 @@ struct ChangingPromptTests {
             throw Failure(description: "Unexpected Trash operation")
         })
         defer { _ = store.cancelForTermination() }
-        try await check(store, inbox)
+        try await check(store, inbox, defaults)
         guard store.records.allSatisfy({ $0.result == .cancelled }), store.installingItems.isEmpty else {
             throw Failure(description: "A changed version inherited an approval")
         }
@@ -115,6 +122,65 @@ struct ChangingPromptTests {
         let counts = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }.count
         guard store.currentJob == nil, counts == 4 else {
             throw Failure(description: "An existing or declined installer prompted again")
+        }
+    }
+
+    private static func checkInterruptedTimers() async throws {
+        enum Case: CaseIterable { case archive, bundle, declined, optedOut, edited }
+        for scenario in Case.allCases {
+            try await run("Timer") { store, inbox, defaults in
+                defaults.set(true, forKey: AutoInstallDetectedApplications.storageKey)
+                let files = FileManager.default
+                let url: URL
+                if scenario == .archive {
+                    url = inbox.appendingPathComponent("Archive.dmg")
+                    try Data([1]).write(to: url)
+                } else {
+                    url = try makeApp(in: inbox)
+                }
+                store.start()
+                await store.folderScan?.value
+                guard let item = store.readyItems.first else { throw Failure(description: "Missing timer fixture") }
+                store.didDetectInstaller(item.url, inspected: item.snapshot, contents: item.bundleFingerprint)
+                guard let job = store.currentJob, case .autoInstall(let seconds) = job.approvalBehavior else {
+                    throw Failure(description: "Missing automatic prompt")
+                }
+
+                if scenario == .archive {
+                    try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: inbox.path)
+                } else {
+                    store.stop()
+                    if scenario == .edited { try Data([2]).write(to: url.appendingPathComponent("Contents/Edit")) }
+                    store.start()
+                }
+                defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+                // Expire the timer before the first inventory can verify the app,
+                // or while access to the watched archive is denied.
+                store.approveCurrentInstall(automatically: true)
+                guard store.currentJob == job else { throw Failure(description: "An unverified timer installed") }
+                if scenario == .declined { store.cancelCurrentInstall() }
+                if scenario == .optedOut { defaults.set(false, forKey: AutoInstallDetectedApplications.storageKey) }
+                try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+                store.reconcileWatcherAfterWake()
+                await store.folderScan?.value
+                switch scenario {
+                case .edited, .declined:
+                    guard store.currentJob == nil else { throw Failure(description: "Revived a discarded timer") }
+                case .optedOut:
+                    guard store.currentJob == job else { throw Failure(description: "Restarted after opting out") }
+                case .archive, .bundle:
+                    try await wait("Spent timer never recovered for \(scenario)") { store.currentJob?.id != job.id }
+                    guard let next = store.currentJob, next.state == .awaitingApproval,
+                          next.sourceVersion == job.sourceVersion, next.monitorsSourceChanges,
+                          next.approvalBehavior == .autoInstall(afterSeconds: seconds) else {
+                        throw Failure(description: "Recovery skipped the full countdown")
+                    }
+                    store.performNotificationAction(for: job) { $0.approveCurrentInstall(automatically: true) }
+                    store.setWatchedFolder(inbox)
+                    await store.folderScan?.value
+                    guard store.currentJob == next else { throw Failure(description: "Repeated or replayed a timer") }
+                }
+            }
         }
     }
 
