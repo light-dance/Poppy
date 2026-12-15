@@ -94,7 +94,7 @@ nonisolated struct DiskImageService: Sendable {
 
         // If hdiutil returned an incomplete response, recover only the matching
         // image. A failed or cancelled attach may still have created a mount.
-        let observed = await recoverImage(at: imageURL, interrupted: result == nil)
+        let observed = await recoverImage(at: imageURL, interrupted: result?.status != 0)
         if result?.status == 0, let observed, !observed.mountPoints.isEmpty {
             return Self.attachment(observed.mountPoints, root: root)
         }
@@ -127,15 +127,12 @@ nonisolated struct DiskImageService: Sendable {
 
     private func recoverImage(at url: URL, interrupted: Bool) async -> Image? {
         await Task {
-            do {
-                let initial = try await attachedImage(at: url)
-                guard interrupted, initial?.mountPoints.isEmpty ?? true else { return initial }
-                // Disk Arbitration may finish mounting just after hdiutil exits.
-                try await Task.sleep(for: .milliseconds(500))
-                return (try? await attachedImage(at: url)) ?? initial
-            } catch {
-                return nil
-            }
+            let initial = try? await attachedImage(at: url)
+            guard interrupted, initial?.mountPoints.isEmpty ?? true else { return initial }
+            // Disk Arbitration may finish mounting just after hdiutil exits.
+            // A failed first inventory check also needs this second chance.
+            try? await Task.sleep(for: .milliseconds(500))
+            return (try? await attachedImage(at: url)) ?? initial
         }.value
     }
 

@@ -2,6 +2,7 @@ import Foundation
 
 private nonisolated enum Scenario: CaseIterable, Sendable {
     case interrupted, lateMount, interruptedReuse, stalled, cleanupFailure, incompleteDetach
+    case lateFailedAttach, failedRecoveryCheck
     case cancelledCheck
     case fresh, existing, reused, unmounted, noVolume, staleDevice, malformed, failedAttach, noApp, cancelled, changed, busy
     case multiVolume, nested, uninstallerOnly
@@ -44,8 +45,9 @@ private actor ImageTool {
                 try Task.checkCancellation()
             }
             var images = [["image-path": "unrelated.dmg", "system-entities": entities(at: fixture)] as [String: Any]]
-            if scenario == .lateMount, commands == ["info", "attach", "info"] {
-                return try plist(["images": images])
+            if commands == ["info", "attach", "info"] {
+                if scenario == .failedRecoveryCheck { throw Shell.Failure.timedOut("hdiutil") }
+                if [.lateMount, .lateFailedAttach].contains(scenario) { return try plist(["images": images]) }
             }
             if scenario == .existing || scenario == .unmounted || commands.contains("attach") {
                 let mount = scenario == .existing ? fixture : point
@@ -97,7 +99,9 @@ private actor ImageTool {
             if scenario == .stalled { try await Task.sleep(for: .seconds(5)) }
             if scenario == .changed { try Data("a new download".utf8).write(to: image) }
             if scenario == .malformed { return ShellResult(status: 0, output: "invalid plist", error: "") }
-            if scenario == .failedAttach { return ShellResult(status: 1, output: "", error: "attach failed") }
+            if [.failedAttach, .lateFailedAttach, .failedRecoveryCheck].contains(scenario) {
+                return ShellResult(status: 1, output: "", error: "attach failed")
+            }
             return try plist(["system-entities": entities(at: point)])
         case "detach":
             guard arguments == ["detach", point?.path ?? device], point != fixture, !Task.isCancelled else {
@@ -191,7 +195,9 @@ struct DiskImageTests {
                 throw Failure(description: "Unexpected install result for \(scenario)")
             }
         } catch InstallServiceError.noMountPoint where [.unmounted, .noVolume, .staleDevice].contains(scenario) {
-        } catch InstallServiceError.attachFailed where scenario == .failedAttach {
+        } catch InstallServiceError.attachFailed(let message)
+            where [.failedAttach, .lateFailedAttach, .failedRecoveryCheck].contains(scenario) {
+            guard message == "attach failed" else { throw Failure(description: "Lost original attach error") }
         } catch InstallServiceError.noAppFound where scenario == .noApp {
         } catch InstallServiceError.cancelled where [.cancelledCheck, .cancelled, .stalled].contains(scenario) {
         } catch Shell.Failure.timedOut where [.interrupted, .lateMount, .interruptedReuse].contains(scenario) {
@@ -206,6 +212,10 @@ struct DiskImageTests {
         }
 
         let commands = await tool.commands
+        if [.lateMount, .lateFailedAttach, .failedRecoveryCheck].contains(scenario),
+           commands != ["info", "attach", "info", "info", "detach"] {
+            throw Failure(description: "Did not release a late mount for \(scenario), commands \(commands)")
+        }
         let detachCount = commands.filter { $0 == "detach" }.count
         let expected: Int
         switch scenario {
