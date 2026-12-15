@@ -1,0 +1,201 @@
+import Foundation
+
+private nonisolated enum Scenario: CaseIterable, Sendable {
+    case cancelledCheck
+    case fresh, existing, reused, unmounted, noVolume, staleDevice, malformed, failedAttach, noApp, cancelled, changed, busy
+    case multiVolume, nested, uninstallerOnly
+}
+
+private nonisolated struct Failure: Error, CustomStringConvertible {
+    let description: String
+}
+
+private nonisolated final class TestFiles: FileManager, @unchecked Sendable {
+    override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
+        try moveItem(at: url, to: url.appendingPathExtension("test-trash"))
+    }
+}
+
+// Simulate hdiutil with folders and plist output. No real mounts or device operations.
+private actor ImageTool {
+    let scenario: Scenario
+    let image: URL
+    let fixture: URL
+    private let device = "/dev/disk999999"
+    private var point: URL?
+    private var secondVolume: URL?
+    private(set) var commands: [String] = []
+
+    init(scenario: Scenario, image: URL, fixture: URL) {
+        self.scenario = scenario
+        self.image = image
+        self.fixture = fixture
+    }
+
+    func run(_ arguments: [String]) throws -> ShellResult {
+        let files = FileManager.default
+        guard let command = arguments.first else { throw Failure(description: "Missing image command") }
+        commands.append(command)
+        switch command {
+        case "info":
+            if scenario == .cancelledCheck {
+                withUnsafeCurrentTask { $0?.cancel() }
+                try Task.checkCancellation()
+            }
+            var images = [["image-path": "unrelated.dmg", "system-entities": entities(at: fixture)] as [String: Any]]
+            if scenario == .existing || scenario == .unmounted || commands.contains("attach") {
+                let mount = scenario == .existing ? fixture : point
+                let entries = scenario == .staleDevice ? [["dev-entry": "/dev/disk999998"]] : entities(at: mount)
+                images.append(["image-path": image.path, "system-entities": entries])
+            }
+            return try plist(["images": images])
+        case "attach":
+            guard arguments.last == image.path,
+                  arguments.contains("-readonly"),
+                  let index = arguments.firstIndex(of: "-mountrandom"), index + 1 < arguments.count else {
+                throw Failure(description: "Expected a read-only private mount")
+            }
+            let root = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+            let mount = root.appendingPathComponent("dmg.random", isDirectory: true)
+            if scenario == .reused {
+                point = fixture
+            } else if scenario != .noVolume, scenario != .staleDevice {
+                point = mount
+                if scenario == .noApp {
+                    try files.createDirectory(at: mount, withIntermediateDirectories: false)
+                } else if [.multiVolume, .nested, .uninstallerOnly].contains(scenario) {
+                    let sample = fixture.appendingPathComponent("Sample.app")
+                    let extras = mount.appendingPathComponent("Extras", isDirectory: true)
+                    try files.createDirectory(at: extras, withIntermediateDirectories: true)
+                    try files.copyItem(at: sample, to: mount.appendingPathComponent("Uninstall.app"))
+                    try files.createSymbolicLink(at: mount.appendingPathComponent("Applications"), withDestinationURL: fixture)
+                    try files.createSymbolicLink(at: mount.appendingPathComponent("Alias.app"), withDestinationURL: sample)
+                    if scenario != .uninstallerOnly {
+                        try files.copyItem(at: sample, to: extras.appendingPathComponent("Nested.app"))
+                    }
+                    if scenario == .multiVolume {
+                        let other = root.appendingPathComponent("dmg.other", isDirectory: true)
+                        try files.copyItem(at: fixture, to: other)
+                        secondVolume = other
+                    }
+                } else {
+                    try files.copyItem(at: fixture, to: mount)
+                }
+            }
+            // macOS can update the image's change date without changing its content.
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: image.path)
+            if scenario == .changed { try Data("a new download".utf8).write(to: image) }
+            if scenario == .malformed { return ShellResult(status: 0, output: "invalid plist", error: "") }
+            if scenario == .failedAttach { return ShellResult(status: 1, output: "", error: "attach failed") }
+            return try plist(["system-entities": entities(at: point)])
+        case "detach":
+            guard arguments == ["detach", point?.path ?? device], point != fixture, !Task.isCancelled else {
+                throw Failure(description: "Unexpected, forced or cancelled detach")
+            }
+            if scenario == .busy { return ShellResult(status: 1, output: "", error: "busy") }
+            if let point { try files.removeItem(at: point) }
+            if let secondVolume { try files.removeItem(at: secondVolume) }
+            return ShellResult(status: 0, output: "", error: "")
+        default:
+            throw Failure(description: "Unexpected image command \(command)")
+        }
+    }
+
+    private func entities(at mount: URL?) -> [[String: String]] {
+        var entries = [["dev-entry": device]]
+        if let mount { entries.append(["dev-entry": "\(device)s1", "mount-point": mount.path]) }
+        if let secondVolume { entries.append(["dev-entry": "\(device)s2", "mount-point": secondVolume.path]) }
+        return entries
+    }
+
+    private func plist(_ value: [String: Any]) throws -> ShellResult {
+        let data = try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0)
+        return ShellResult(status: 0, output: String(decoding: data, as: UTF8.self), error: "")
+    }
+}
+
+@main
+struct DiskImageTests {
+    static func main() async throws {
+        for scenario in Scenario.allCases { try await test(scenario) }
+    }
+
+    private static func test(_ scenario: Scenario) async throws {
+        let files = TestFiles()
+        let root = files.temporaryDirectory.appendingPathComponent("PoppyImageTests-\(UUID().uuidString)", isDirectory: true)
+        let volume = root.appendingPathComponent("Volume", isDirectory: true)
+        let app = volume.appendingPathComponent("Sample.app/Contents", isDirectory: true)
+        let bin = app.appendingPathComponent("MacOS", isDirectory: true)
+        try files.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let executable = bin.appendingPathComponent("Sample")
+        try Data("inert test fixture".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let info = ["CFBundleExecutable": "Sample", "CFBundlePackageType": "APPL"]
+        let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try data.write(to: app.appendingPathComponent("Info.plist"))
+        let image = root.appendingPathComponent("Installer.dmg")
+        try Data("fixture".utf8).write(to: image)
+        let tool = ImageTool(scenario: scenario, image: image, fixture: volume)
+        let service = InstallService(
+            fileManager: files,
+            diskImages: DiskImageService(temporaryDirectory: root) { try await tool.run($0) }
+        )
+
+        let task = Task {
+            try await service.install(
+                sourceURL: image, kind: .diskImage,
+                installDirectory: root.appendingPathComponent("Install", isDirectory: true),
+                deleteAfterInstall: true
+            ) { step in
+                if scenario == .cancelled, step == "Finding app bundle" { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        let shouldTrash = [Scenario.fresh, .malformed, .multiVolume, .nested, .uninstallerOnly].contains(scenario)
+        do {
+            let result = try await task.value
+            let expectedName: String
+            switch scenario {
+            case .nested: expectedName = "Nested.app"
+            case .uninstallerOnly: expectedName = "Uninstall.app"
+            default: expectedName = "Sample.app"
+            }
+            guard shouldTrash || [.existing, .reused, .busy].contains(scenario),
+                  result.sourceCleanup == (shouldTrash ? .trashed : .kept),
+                  result.warnings.isEmpty == (scenario != .busy),
+                  result.appURL.lastPathComponent == expectedName,
+                  files.fileExists(atPath: result.appURL.path) else {
+                throw Failure(description: "Unexpected install result for \(scenario)")
+            }
+        } catch InstallServiceError.noMountPoint where [.unmounted, .noVolume, .staleDevice].contains(scenario) {
+        } catch InstallServiceError.attachFailed where scenario == .failedAttach {
+        } catch InstallServiceError.noAppFound where scenario == .noApp {
+        } catch InstallServiceError.cancelled where [.cancelledCheck, .cancelled].contains(scenario) {
+        } catch InstallServiceError.missingFile where scenario == .changed {
+        }
+
+        let commands = await tool.commands
+        let detachCount = commands.filter { $0 == "detach" }.count
+        let expected: Int
+        switch scenario {
+        case .cancelledCheck:
+            guard commands == ["info"], files.fileExists(atPath: image.path) else {
+                throw Failure(description: "Continued after cancelled mount check")
+            }
+            return
+        case .existing, .unmounted, .reused, .staleDevice: expected = 0
+        case .busy: expected = 2
+        default: expected = 1
+        }
+        guard detachCount == expected,
+              commands.contains("attach") == (scenario != .existing && scenario != .unmounted),
+              files.fileExists(atPath: image.path) == !shouldTrash,
+              files.fileExists(atPath: executable.path) else {
+            throw Failure(description: "Wrong cleanup for \(scenario), commands \(commands)")
+        }
+        let leftovers = try files.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("Poppy-Mount-") }
+        guard leftovers.isEmpty == (scenario != .busy) else {
+            throw Failure(description: "Unexpected mount root state for \(scenario)")
+        }
+    }
+}

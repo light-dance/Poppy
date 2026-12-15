@@ -21,7 +21,11 @@ nonisolated enum InstallableKind: Equatable, Sendable {
     }
 
     init?(url: URL) {
-        switch url.pathExtension.lowercased() {
+        self.init(pathExtension: url.pathExtension)
+    }
+
+    init?(pathExtension: String) {
+        switch pathExtension.lowercased() {
         case "dmg":
             self = .diskImage
         case "app":
