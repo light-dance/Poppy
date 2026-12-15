@@ -21,7 +21,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     )
     private var aboutWindowController: NSWindowController?
     private var shortcutMonitor: Any?
-    fileprivate var openLogsWindow: (() -> Void)?
     private var watcherRecovery: AnyCancellable?
 
     @Published private(set) var launchAtLogin = false
@@ -158,12 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 unmodifiedKey: event.characters(byApplyingModifiers: []),
                 modifiers: event.modifierFlags,
                 isRepeat: event.isARepeat,
-                inDialog: NSApp.modalWindow != nil || Self.isDialog(event.window) || Self.isDialog(NSApp.keyWindow),
-                canOpenLogs: self.openLogsWindow != nil && UserDefaults.standard.bool(forKey: Self.showsDebugMenuKey)
+                inDialog: NSApp.modalWindow != nil || Self.isDialog(event.window) || Self.isDialog(NSApp.keyWindow)
             ) { shortcut in
                 switch shortcut {
                 case .toggleWatching: self.toggleWatching()
-                case .openLogs: self.openLogsWindow?()
                 case .toggleDebugMenu: self.toggleDebugMenu()
                 }
             }
@@ -190,7 +187,6 @@ struct PoppyApp: App {
     var body: some Scene {
         PoppyScenes(appDelegate: appDelegate, store: appDelegate.store)
             .onChange(of: scenePhase, initial: true) {
-                appDelegate.openLogsWindow = { [openWindow] in openWindow(id: "logs") }
                 appDelegate.lifecycle.setMainWindowOpener { [openWindow] in
                     openWindow(id: "main")
                 }

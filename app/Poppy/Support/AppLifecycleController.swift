@@ -240,12 +240,11 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
 /// repeats so AppKit cannot use a held shortcut for a different menu command.
 enum AppShortcut {
     case toggleWatching
-    case openLogs
     case toggleDebugMenu
 
     static func handle(
         unmodifiedKey: String?, modifiers: NSEvent.ModifierFlags, isRepeat: Bool,
-        inDialog: Bool, canOpenLogs: @autoclosure () -> Bool, perform: (Self) -> Void
+        inDialog: Bool, perform: (Self) -> Void
     ) -> Bool {
         guard !inDialog else { return false }
         let flags = modifiers.intersection([.command, .shift, .control, .option, .function])
@@ -253,8 +252,6 @@ enum AppShortcut {
         switch unmodifiedKey?.lowercased() {
         case "w" where flags == [.command, .option]:
             shortcut = .toggleWatching
-        case "l" where flags == [.command, .option] && canOpenLogs():
-            shortcut = .openLogs
         case "." where flags == [.command, .shift]:
             shortcut = .toggleDebugMenu
         default:
