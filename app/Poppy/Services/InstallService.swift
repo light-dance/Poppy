@@ -481,7 +481,18 @@ nonisolated final class InstallService: Sendable {
         try source.verify()
         var mountedSource = source
         var privateCopy: TemporaryDirectory?
-        defer { privateCopy?.remove(using: clearTemporaryDirectory, warnings: &cleanupWarnings) }
+        var unmountUnconfirmed = false
+        defer {
+            if unmountUnconfirmed, privateCopy != nil {
+                // An attached volume still needs its backing file, even if the
+                // original attach command failed and recovery found the mount.
+                cleanupWarnings.append(
+                    "Kept the private disk image at \(mountedSource.url.path). Eject the image before removing this copy."
+                )
+            } else {
+                privateCopy?.remove(using: clearTemporaryDirectory, warnings: &cleanupWarnings)
+            }
+        }
         let attachment: DiskImageService.Attachment
         do {
             let pathAlreadyMounted = try await diskImages.requiresPrivateCopy(of: source.url)
@@ -520,6 +531,7 @@ nonisolated final class InstallService: Sendable {
                 attachment = isolated
             }
         } catch let failure as InstallCleanupFailure {
+            unmountUnconfirmed = true
             throw failure
         } catch {
             if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
@@ -541,6 +553,7 @@ nonisolated final class InstallService: Sendable {
             )
         } catch {
             if let warning = await diskImages.detach(attachment) {
+                unmountUnconfirmed = true
                 throw InstallCleanupFailure(cause: error, warning: warning)
             }
             throw error
@@ -549,6 +562,7 @@ nonisolated final class InstallService: Sendable {
         // The app is installed at this point, so cleanup problems are reported as warnings.
         await progress("Unmounting disk image")
         if let warning = await diskImages.detach(attachment) {
+            unmountUnconfirmed = true
             result.warnings.append(warning)
             return (result, false)
         }
