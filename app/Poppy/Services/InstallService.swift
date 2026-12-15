@@ -503,7 +503,8 @@ nonisolated final class InstallService: Sendable {
 
     private func runTool(_ executable: String, arguments: [String]) async throws -> ShellResult {
         do {
-            let result = try await Shell.run(executable, arguments: arguments)
+            // Extracting a large app can take much longer than reading metadata.
+            let result = try await Shell.run(executable, arguments: arguments, timeout: .seconds(30 * 60))
             try checkCancellation()
             return result
         } catch is CancellationError {
