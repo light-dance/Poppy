@@ -524,13 +524,15 @@ nonisolated final class InstallService: Sendable {
         try checkCancellation()
         await progress("Inspecting ZIP archive")
         try source.verify()
-        let appEntry: String?
+        let appEntries: [String]
         do {
-            appEntry = try await ZipArchiveInspector.findAppEntry(in: source.url)
+            appEntries = try await ZipArchiveInspector.appEntries(
+                in: source.url, extractingTo: fileManager.temporaryDirectory
+            )
         } catch is CancellationError {
             throw InstallServiceError.cancelled
         }
-        guard let appEntry else {
+        guard let first = appEntries.first else {
             throw InstallServiceError.noAppFound
         }
         try checkCancellation()
@@ -539,7 +541,8 @@ nonisolated final class InstallService: Sendable {
             .appendingPathComponent("Poppy-\(UUID().uuidString)", isDirectory: true)
             .standardizedFileURL
 
-        await progress("Extracting \(URL(fileURLWithPath: appEntry).deletingPathExtension().lastPathComponent)")
+        let extracting = appEntries.count == 1 ? URL(fileURLWithPath: first) : source.url
+        await progress("Extracting \(extracting.deletingPathExtension().lastPathComponent)")
         try source.verify()
         try fileManager.createDirectory(
             at: extractionDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
@@ -548,11 +551,21 @@ nonisolated final class InstallService: Sendable {
         defer { extraction.remove(using: clearTemporaryDirectory, warnings: &cleanupWarnings) }
         try await extractArchive(source.url, to: extractionDirectory)
 
-        let sourceApp = extractionDirectory.appendingPathComponent(appEntry, isDirectory: true).standardizedFileURL
-        guard relationship(of: extractionDirectory, to: sourceApp) == .contains else {
-            throw InstallServiceError.archiveExtractFailed("The ZIP archive did not contain the expected app bundle.")
+        // Only consider outer apps listed in the approved archive. Do not
+        // recursively search the extracted files for helpers or resources.
+        var selected: URL?
+        for entry in appEntries {
+            try checkCancellation()
+            let candidate = extractionDirectory.appendingPathComponent(entry, isDirectory: true).standardizedFileURL
+            guard relationship(of: extractionDirectory, to: candidate) == .contains else {
+                throw InstallServiceError.archiveExtractFailed("The ZIP archive did not contain the expected app bundle.")
+            }
+            if isApplicationBundle(candidate) {
+                selected = candidate
+                break
+            }
         }
-        guard isApplicationBundle(sourceApp) else { throw InstallServiceError.noAppFound }
+        guard let sourceApp = selected else { throw InstallServiceError.noAppFound }
 
         try checkCancellation()
         await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")

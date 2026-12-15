@@ -73,6 +73,7 @@ struct InstallServiceTests {
         try await testMidCopyCancellation(in: root)
         try await testInvalidBundles(in: root)
         try await testZip(in: root)
+        try await testZipCandidates(in: root)
         try await testOverlappingFolders(in: root)
         try await testReplacement(in: root)
         try await testSourceIdentity(in: root)
@@ -268,6 +269,37 @@ struct InstallServiceTests {
         }
         try expect(changed.sourceCleanup == .failed, "In-place ZIP changes should prevent cleanup")
         try expect(try Data(contentsOf: zip) == replacement, "Lost the updated ZIP")
+    }
+
+    private static func testZipCandidates(in root: URL) async throws {
+        let contents = root.appendingPathComponent("Candidates", isDirectory: true)
+        let destination = root.appendingPathComponent("CandidatesInstalled", isDirectory: true)
+        let placeholder = try makeApp(named: "APlaceholder", in: contents)
+        try files.removeItem(at: placeholder.appendingPathComponent("Contents/MacOS/APlaceholder"))
+        _ = try makeApp(named: "Helper", in: placeholder.appendingPathComponent("Contents/Helpers"))
+        _ = try makeApp(named: "Uninstall", in: contents)
+
+        func installArchive(_ name: String) async throws -> InstallResult {
+            let zip = root.appendingPathComponent(name)
+            let archive = try await Shell.run("/usr/bin/ditto", arguments: ["-c", "-k", contents.path, zip.path])
+            try expect(archive.status == 0, "Could not create the multi-app ZIP")
+            return try await InstallService(fileManager: files).install(
+                sourceURL: zip, kind: .zipArchive, installDirectory: destination, deleteAfterInstall: false
+            ) { _ in }
+        }
+
+        do {
+            _ = try await installArchive("Incomplete.zip")
+            throw Failure(description: "An invalid main app caused a helper or uninstaller to be installed")
+        } catch InstallServiceError.noAppFound {}
+
+        _ = try makeApp(named: "Valid", in: contents.appendingPathComponent("Apps"))
+        _ = try makeApp(named: "Another", in: contents.appendingPathComponent("Apps/Extras"))
+        let result = try await installArchive("Multiple.zip")
+        try expect(result.appURL.lastPathComponent == "Valid.app", "Expected the shallowest valid application")
+        try expect(result.bundleIdentifier == "test.poppy.Valid", "Recorded the placeholder's identifier")
+        try expect(try files.contentsOfDirectory(atPath: destination.path) == ["Valid.app"], "Installed an extra app")
+        try expect(files.fileExists(atPath: root.appendingPathComponent("Multiple.zip").path), "Lost the archive")
     }
 
     private static func testOverlappingFolders(in root: URL) async throws {
