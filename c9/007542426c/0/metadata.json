@@ -1,0 +1,47 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "c9007542426c",
+  "session_id": "01a27683-75c0-73a0-8777-9c7770abf1a6",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T02:41:31.976828Z",
+  "branch": "feat/load-visible-installer-rows",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Models/AppItem.swift",
+    "app/tests/InstallerRowActionTests.swift"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "29c11910fdc0",
+  "checkpoint_transcript_start": 14832,
+  "transcript_lines_at_start": 14832,
+  "compact_transcript_start": 3129,
+  "token_usage": {
+    "input_tokens": 44672,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1814897,
+    "output_tokens": 9441,
+    "api_call_count": 36
+  },
+  "session_token_usage": {
+    "input_tokens": 1281754,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 243092650,
+    "output_tokens": 258187,
+    "api_call_count": 1665
+  },
+  "redaction": {
+    "replacements": 4392,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 4392,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
