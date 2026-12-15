@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainWindowView: View {
     @ObservedObject var store: InstallStore
+    @Environment(\.scenePhase) private var scenePhase
     let openSettings: () -> Void
     @AppStorage(HiddenItemsVisibility.storageKey) private var showsHiddenItems = false
     @State private var isHoveringHiddenToggle = false
@@ -36,6 +37,9 @@ struct MainWindowView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.clear)
+        .onChange(of: scenePhase, initial: true) {
+            if scenePhase == .active { store.refreshInstalledApplications() }
+        }
     }
 
     private var installingAppItems: [AppItem] {
@@ -55,12 +59,7 @@ struct MainWindowView: View {
 
     private var installedAppItems: [AppItem] {
         let watchedFolderInstalledItems = store.installedItems.map { AppItem(installableItem: $0) }
-        let watchedFolderInstalledSourceNames = Set(watchedFolderInstalledItems.map(\.fileName))
-        let recordInstalledItems = store.records
-            .filter { $0.result == .success && $0.appURL != nil && !watchedFolderInstalledSourceNames.contains($0.sourceName) }
-            .map { AppItem(installRecord: $0) }
-
-        return sortNewestFirst(watchedFolderInstalledItems + recordInstalledItems + debugItems { $0.isInstalled })
+        return sortNewestFirst(watchedFolderInstalledItems + store.installedRecordItems + debugItems { $0.isInstalled })
     }
 
     private var hiddenAppItems: [AppItem] {
@@ -394,7 +393,7 @@ struct MainWindowView: View {
     private func openApp(for item: AppItem) {
         guard item.canOpen else { return }
         if let appURL = item.appURL {
-            NSWorkspace.shared.open(appURL)
+            store.openApp(at: appURL)
         } else if let installableItem = installableItem(for: item) {
             store.openApp(installableItem)
         }

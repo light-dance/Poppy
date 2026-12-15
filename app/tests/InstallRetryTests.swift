@@ -3,7 +3,7 @@ import Synchronization
 
 private nonisolated enum Scenario: CaseIterable {
     case corruptZip, stableFailure, changesDuringAttempt, neverSettles, settles, replaced, cancelled
-    case lateWake, slowFailure, slowSuccess
+    case lateWake, slowFailure, slowSuccess, missing, inaccessibleThenReadable
 }
 
 private nonisolated struct Failure: Error, CustomStringConvertible {
@@ -51,6 +51,13 @@ private nonisolated final class RetryFixture: Clock, Sendable {
             }
         case .replaced:
             try Data("replacement".utf8).write(to: file, options: .atomic)
+        case .missing:
+            try FileManager.default.removeItem(at: file)
+        case .inaccessibleThenReadable:
+            try FileManager.default.setAttributes(
+                [.posixPermissions: count == 1 ? 0o000 : 0o700],
+                ofItemAtPath: file.deletingLastPathComponent().path
+            )
         case .cancelled:
             // The test calls the same cancel method used by the notification.
             try await Task.sleep(for: .seconds(10))
@@ -80,7 +87,7 @@ private nonisolated final class RetryFixture: Clock, Sendable {
         guard command == "info" else { throw Failure(description: "Unexpected image command") }
         if scenario == .changesDuringAttempt {
             try Data(repeating: 1, count: attempt + 1).write(to: file)
-        } else if scenario == .settles, attempt > 1 {
+        } else if [.settles, .inaccessibleThenReadable].contains(scenario), attempt > 1 {
             return try plist(["images": [["image-path": file.path, "system-entities": entities]]])
         }
         throw InstallServiceError.attachFailed("synthetic failure \(attempt)")
@@ -109,11 +116,14 @@ struct InstallRetryTests {
         let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
         let destination = root.appendingPathComponent("Install", isDirectory: true)
         try files.createDirectory(at: downloads, withIntermediateDirectories: true)
-        defer { try? files.removeItem(at: root) }
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: downloads.path)
+            try? files.removeItem(at: root)
+        }
         let file = downloads.appendingPathComponent(scenario == .corruptZip ? "Sample.zip" : "Sample.dmg")
         try Data([1]).write(to: file)
         let volume = root.appendingPathComponent("Volume", isDirectory: true)
-        if scenario == .slowSuccess || scenario == .settles {
+        if [.slowSuccess, .settles, .inaccessibleThenReadable].contains(scenario) {
             let contents = volume.appendingPathComponent("Sample.app/Contents", isDirectory: true)
             let executable = contents.appendingPathComponent("MacOS/Sample")
             try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -163,9 +173,12 @@ struct InstallRetryTests {
         case .cancelled:
             expected = .cancelled
             correct = fixture.attempts == 1 && fixture.sleeps == 1
-        case .replaced:
+        case .replaced, .missing:
             expected = .failed
-            correct = fixture.attempts == 1 && fixture.sleeps == 1 && detail.contains("no longer")
+            correct = fixture.attempts == 1 && fixture.sleeps == 1 && detail.contains("changed or moved")
+        case .inaccessibleThenReadable:
+            expected = .success
+            correct = fixture.attempts == 2 && fixture.sleeps == 3
         case .lateWake:
             expected = .failed
             correct = fixture.attempts == 1 && fixture.sleeps == 1 && detail.contains("synthetic failure 1")
@@ -177,8 +190,13 @@ struct InstallRetryTests {
             correct = fixture.attempts == 1 && fixture.sleeps == 0
         }
         guard correct, store.records.count == 1, store.records.first?.result == expected,
-              files.fileExists(atPath: file.path) else {
+              files.fileExists(atPath: file.path) == (scenario != .missing) else {
             throw Failure(description: "\(scenario) had \(fixture.attempts) attempts, \(fixture.sleeps) waits, \(detail)")
+        }
+        if [.neverSettles, .slowFailure, .lateWake].contains(scenario) {
+            guard store.diagnosticLogEntries.contains(where: { $0.message.contains("retry window expired") }) else {
+                throw Failure(description: "Did not report the expired retry window for \(scenario)")
+            }
         }
     }
 }

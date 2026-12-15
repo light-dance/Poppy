@@ -17,6 +17,7 @@ final class InstallStore: ObservableObject {
     @Published private(set) var simulatedJob: InstallJob?
     @Published private(set) var installableItems: [InstallableItem] = []
     @Published private(set) var hiddenInstallableItems: [InstallableItem] = []
+    @Published private(set) var installedRecordItems: [AppItem] = []
     @Published private(set) var debugAppItems: [AppItem] = []
     @Published private(set) var diagnosticLogEntries: [DiagnosticLogEntry] = []
     @Published var records: [InstallRecord] = []
@@ -35,6 +36,8 @@ final class InstallStore: ObservableObject {
     private var zipInspections = [URL: ZipInspection]()
     private var metadataRefreshTask: Task<Void, Never>?
     private(set) var folderScan: Task<Void, Never>?
+    private(set) var applicationScan: Task<Void, Never>?
+    private var applicationIdentities = [String: InstallerFileSnapshot.Identity]()
     private var needsFolderScan = false
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
@@ -103,8 +106,8 @@ final class InstallStore: ObservableObject {
         scanWatchedFolder()
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
-            onDetected: { [weak self] sourceURL, snapshot in
-                self?.didDetectInstaller(sourceURL, inspected: snapshot)
+            onDetected: { [weak self] sourceURL, version in
+                self?.didDetectInstaller(sourceURL, inspected: version.file, contents: version.contents)
             },
             onChanged: { [weak self] in
                 self?.removeJobsForMissingInstallers()
@@ -281,7 +284,7 @@ final class InstallStore: ObservableObject {
 
     func approveCurrentInstall() {
         guard let job = currentJob, job.state == .awaitingApproval, activeInstallJobID == nil else { return }
-        guard job.hasCurrentSource else {
+        guard job.hasCurrentVersion else {
             advanceToNextJob()
             scanWatchedFolder()
             return
@@ -303,7 +306,7 @@ final class InstallStore: ObservableObject {
         queuedJobs.removeAll { $0.sourceURL == sourceURL }
         let job = InstallJob(
             sourceURL: sourceURL,
-            sourceIdentity: item.snapshot.identity,
+            sourceVersion: InstallerVersion(file: item.snapshot, contents: item.bundleFingerprint),
             appName: nil,
             state: .awaitingApproval,
             approvalBehavior: .startImmediately
@@ -376,14 +379,38 @@ final class InstallStore: ObservableObject {
 
     func openApp(_ item: InstallableItem) {
         guard case .installed(let appURL, _) = item.status else { return }
-        NSWorkspace.shared.open(appURL)
+        openApp(at: appURL)
+    }
+
+    @discardableResult
+    func openApp(
+        at url: URL,
+        launch: @escaping @MainActor (URL) async throws -> Void = { url in
+            _ = try await NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        }
+    ) -> Task<Void, Never> {
+        let expected = applicationIdentities[url.path]
+        return Task { [weak self] in
+            let app = await InstallerInventory.openableApplication(at: url, matching: expected)
+            guard let self, !self.isTerminating, !Task.isCancelled else { return }
+            do {
+                if let app {
+                    try await launch(app)
+                    return
+                }
+                self.addDiagnosticLog("Installed app is no longer available: \(url.lastPathComponent)")
+            } catch {
+                self.addDiagnosticLog("Could not open \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+            self.refreshInstalledApplications()
+        }
     }
 
     func simulateNotification(_ state: InstallJob.State) {
         guard !isTerminating, currentJob == nil, activeInstallJobID == nil else { return }
         simulatedJob = InstallJob(
             sourceURL: watchedFolderURL.appendingPathComponent("ExampleApp-2.4.1.dmg"),
-            sourceIdentity: nil,
+            sourceVersion: nil,
             appName: simulatedAppName(for: state),
             state: state
         )
@@ -454,6 +481,8 @@ final class InstallStore: ObservableObject {
                     deleteAfterInstall: deleteAfterInstall,
                     clock: readinessClock
                 )
+                // A successful update replaces the destination directory we last inspected.
+                applicationIdentities[result.appURL.path] = nil
                 let appName = result.appURL.deletingPathExtension().lastPathComponent
                 addDiagnosticLog("Installed \(appName)")
                 for warning in result.warnings {
@@ -472,6 +501,7 @@ final class InstallStore: ObservableObject {
                     result: .success,
                     detail: (["Installed into \(installDirectory.path)"] + result.warnings).joined(separator: " ")
                 )
+                refreshInstalledApplications()
             } catch where Self.isCancellation(error) {
                 finishProgress(for: job)
                 addDiagnosticLog("Install cancelled for \(job.sourceURL.lastPathComponent)")
@@ -531,27 +561,36 @@ final class InstallStore: ObservableObject {
         return false
     }
 
-    private func installWithReadinessRetries(
+    private func installWithReadinessRetries<C: Clock<Duration>>(
         job: InstallJob,
         installDirectory: URL,
         deleteAfterInstall: Bool,
-        clock: some Clock<Duration>
+        clock: C
     ) async throws -> InstallResult {
         // Bound the start of another attempt, never an install already in progress.
         // The first attempt counts toward the window, including time spent mounting.
         let retryDeadline = clock.now.advanced(by: .seconds(60))
         var retriesRemaining = maxInstallReadinessStableRetries
+        var expectedVersion = job.sourceVersion
+
+        func checkDeadline(_ instant: C.Instant, cause: Error) throws {
+            if instant >= retryDeadline {
+                addDiagnosticLog("Install retry window expired for \(job.sourceURL.lastPathComponent)")
+                throw cause
+            }
+        }
 
         while true {
             do {
                 try checkCancellation()
-                guard job.hasCurrentSource else { throw InstallServiceError.missingFile(job.sourceURL) }
+                _ = try currentSnapshot(for: job)
                 return try await installer.install(
                     sourceURL: job.sourceURL,
                     kind: job.kind,
                     installDirectory: installDirectory,
                     deleteAfterInstall: deleteAfterInstall,
-                    expectedSourceIdentity: job.sourceIdentity
+                    expectedSourceIdentity: job.sourceIdentity,
+                    expectedVersion: expectedVersion
                 ) { [weak self] message in
                     guard !Task.isCancelled else { return }
                     self?.updateJob(job.id, state: .installing(message))
@@ -561,12 +600,29 @@ final class InstallStore: ObservableObject {
                     throw error
                 }
 
+                // After a real read attempt an incomplete download can grow.
+                // Every subsequent attempt must still have the original identity.
                 try checkCancellation()
-                guard retriesRemaining > 0, clock.now < retryDeadline else {
+                guard retriesRemaining > 0 else {
                     addDiagnosticLog("Install retry limit reached for \(job.sourceURL.lastPathComponent)")
                     throw error
                 }
-                var previous = try currentSnapshot(for: job)
+                try checkDeadline(clock.now, cause: error)
+                var unreadable = 0
+                func sample() throws -> InstallerFileSnapshot? {
+                    do {
+                        let snapshot = try currentSnapshot(for: job)
+                        unreadable = 0
+                        return snapshot
+                    } catch let issue as POSIXError {
+                        // A permissions or I/O error cannot establish that the file went away.
+                        unreadable += 1
+                        guard unreadable <= maxInstallReadinessStableRetries else { throw issue }
+                        addDiagnosticLog("Cannot read \(job.sourceURL.lastPathComponent): \(issue.localizedDescription)")
+                        return nil
+                    }
+                }
+                var previous = try sample()
                 addDiagnosticLog("Install read failed for \(job.sourceURL.lastPathComponent): \(error.localizedDescription)")
                 updateJob(job.id, state: .installing("Installer may still be downloading. Retrying in 1s"))
 
@@ -575,12 +631,18 @@ final class InstallStore: ObservableObject {
                 var reportedChange = false
                 while true {
                     let wake = clock.now.advanced(by: .seconds(1))
-                    guard wake < retryDeadline else { throw error }
+                    try checkDeadline(wake, cause: error)
                     try await clock.sleep(until: wake, tolerance: nil)
                     try checkCancellation()
-                    let current = try currentSnapshot(for: job)
-                    guard clock.now < retryDeadline else { throw error }
-                    if current == previous { break }
+                    try checkDeadline(clock.now, cause: error)
+                    guard let current = try sample() else {
+                        previous = nil
+                        continue
+                    }
+                    if current == previous {
+                        expectedVersion = InstallerVersion(file: current, contents: nil)
+                        break
+                    }
                     previous = current
                     if !reportedChange {
                         reportedChange = true
@@ -617,11 +679,13 @@ final class InstallStore: ObservableObject {
 
     func openInstalledApp() {
         guard case .installed(let appURL, _) = currentJob?.state else { return }
-        NSWorkspace.shared.open(appURL)
+        openApp(at: appURL)
         advanceToNextJob()
     }
 
-    func didDetectInstaller(_ sourceURL: URL, inspected: InstallerFileSnapshot? = nil) {
+    func didDetectInstaller(
+        _ sourceURL: URL, inspected: InstallerFileSnapshot? = nil, contents: AppBundleFingerprint? = nil
+    ) {
         guard watcher != nil else { return }
         // A quick manual install can finish and be dismissed before the watcher
         // confirms readiness. Consume only the event for that exact download.
@@ -631,12 +695,15 @@ final class InstallStore: ObservableObject {
             manualSelections.removeValue(forKey: sourceURL)
             if current?.identity == selected { return }
         }
-        handleDetectedInstallable(sourceURL, inspected: inspected, approvalBehavior: detectedInstallApprovalBehavior)
+        handleDetectedInstallable(
+            sourceURL, inspected: inspected, contents: contents, approvalBehavior: detectedInstallApprovalBehavior
+        )
     }
 
     func handleDetectedInstallable(
         _ sourceURL: URL,
         inspected: InstallerFileSnapshot? = nil,
+        contents: AppBundleFingerprint? = nil,
         approvalBehavior: InstallJob.ApprovalBehavior = .manual
     ) {
         guard !isHiddenInstallable(sourceURL),
@@ -656,9 +723,17 @@ final class InstallStore: ObservableObject {
         if kind == .appBundle || !installableItems.contains(where: { $0.url == sourceURL && $0.snapshot == snapshot }) {
             scheduleMetadataRefresh()
         }
-        queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
+        // The watcher supplies a settled tree. Other prompt requests may use
+        // the matching background inventory, never just the app directory.
+        var bundle = contents
+        if kind == .appBundle, bundle == nil {
+            bundle = installableItems.first { $0.url == sourceURL && $0.snapshot == snapshot }?.bundleFingerprint
+            guard bundle != nil else { return }
+        }
+        let version = InstallerVersion(file: snapshot, contents: bundle)
+        queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceVersion != version }
         if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
-           currentJob.sourceIdentity != snapshot.identity {
+           currentJob.sourceVersion != version {
             advanceToNextJob()
         }
         guard !isPendingOrInstalling(sourceURL, identity: snapshot.identity) else {
@@ -668,7 +743,7 @@ final class InstallStore: ObservableObject {
         addDiagnosticLog("Queuing detected installer: \(sourceURL.lastPathComponent)")
         let job = InstallJob(
             sourceURL: sourceURL,
-            sourceIdentity: snapshot.identity,
+            sourceVersion: version,
             appName: nil,
             state: .awaitingApproval,
             approvalBehavior: approvalBehavior
@@ -724,17 +799,17 @@ final class InstallStore: ObservableObject {
     }
 
     private func discardStaleQueueHead() {
-        while let next = queuedJobs.first, !next.hasCurrentSource {
+        while let next = queuedJobs.first, !next.hasCurrentVersion {
             queuedJobs.removeFirst()
         }
     }
 
     /// A replacement at the same path needs its own approval, even when its size is unchanged.
     private func removeJobsForMissingInstallers() {
-        queuedJobs.removeAll { !$0.hasCurrentSource }
+        queuedJobs.removeAll { !$0.hasCurrentVersion }
         if let currentJob,
            currentJob.state == .awaitingApproval,
-           !currentJob.hasCurrentSource {
+           !currentJob.hasCurrentVersion {
             addDiagnosticLog("Installer moved or replaced before approval: \(currentJob.sourceURL.lastPathComponent)")
             advanceToNextJob()
         }
@@ -806,7 +881,7 @@ final class InstallStore: ObservableObject {
 
         switch installError {
         case .missingFile:
-            return "Installer moved or deleted."
+            return "Installer changed or moved."
         case .cancelled:
             return "Install cancelled."
         case .attachFailed, .archiveReadFailed, .archiveExtractFailed:
@@ -842,7 +917,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func currentSnapshot(for job: InstallJob) throws -> InstallerFileSnapshot {
-        guard let file = InstallerFileSnapshot.read(at: job.sourceURL),
+        guard let file = try InstallerFileSnapshot.readIfPresent(at: job.sourceURL),
               file.identity == job.sourceIdentity, job.kind.accepts(file) else {
             throw InstallServiceError.missingFile(job.sourceURL)
         }
@@ -940,7 +1015,59 @@ final class InstallStore: ObservableObject {
         defaults.set(hiddenInstallablePaths.sorted(), forKey: Self.hiddenInstallablePathsKey)
     }
 
+    private var successfulInstallations: [InstallerInventory.Installation] {
+        records.compactMap { record in
+            guard record.result == .success, let path = record.appURLString else { return nil }
+            return .init(id: record.id, name: record.sourceName, key: record.sourceKey, date: record.date, path: path)
+        }
+    }
+
+    private var installedApplicationURLs: [URL] {
+        installableItems.compactMap { item in
+            guard case .installed(let url, _) = item.status else { return nil }
+            return url
+        }
+    }
+
+    /// Applications can change independently of Downloads, including while
+    /// watching is paused. This check never starts a watcher or enumerates Downloads.
+    func refreshInstalledApplications() {
+        guard !isTerminating else { return }
+        applicationScan?.cancel()
+        let history = successfulInstallations
+        let watched = installedApplicationURLs
+        if history.isEmpty && watched.isEmpty {
+            applicationScan = nil
+            applicationIdentities.removeAll()
+            if !installedRecordItems.isEmpty { installedRecordItems = [] }
+            return
+        }
+        applicationScan = Task { [weak self] in
+            let applications = await InstallerInventory.applications(installations: history, watched: watched)
+            guard let self, !Task.isCancelled else { return }
+            self.applicationScan = nil
+            self.applicationIdentities = applications.identities
+            let rows = self.records.compactMap { record -> AppItem? in
+                guard applications.recordIDs.contains(record.id) else { return nil }
+                return AppItem(installRecord: record)
+            }
+            if self.installedRecordItems != rows { self.installedRecordItems = rows }
+
+            let missing = Set(watched.filter { applications.identities[$0.path] == nil })
+            guard !missing.isEmpty else { return }
+            var items = self.installableItems
+            for index in items.indices {
+                if case .installed(let url, _) = items[index].status, missing.contains(url) {
+                    items[index].status = .ready
+                }
+            }
+            if items != self.installableItems { self.installableItems = items }
+        }
+    }
+
     private func cancelFolderScan() {
+        applicationScan?.cancel()
+        applicationScan = nil
         needsFolderScan = false
         folderScan?.cancel()
         folderScan = nil
@@ -961,12 +1088,9 @@ final class InstallStore: ObservableObject {
             while let self, self.needsFolderScan, !Task.isCancelled {
                 self.needsFolderScan = false
                 self.discardCurrentRead = false
-                let history = self.records.compactMap { record -> InstallerInventory.Installation? in
-                    guard record.result == .success, let path = record.appURLString else { return nil }
-                    return .init(name: record.sourceName, key: record.sourceKey, date: record.date, path: path)
-                }
                 let inventory = await InstallerInventory.read(
-                    folder: self.watchedFolderURL, destination: self.installFolderURL, installations: history
+                    folder: self.watchedFolderURL, destination: self.installFolderURL,
+                    installations: self.successfulInstallations
                 )
                 guard !Task.isCancelled else { return }
                 if !self.discardCurrentRead {
@@ -978,6 +1102,14 @@ final class InstallStore: ObservableObject {
     }
 
     private func apply(_ inventory: InstallerInventory?) {
+        // Repeated folder changes must not starve an in-flight validation
+        // pass when the visible cleanup destinations haven't changed.
+        let previous = installedApplicationURLs
+        defer {
+            if applicationScan == nil || previous != installedApplicationURLs {
+                refreshInstalledApplications()
+            }
+        }
         guard let inventory else {
             guard !needsFolderScan else { return }
             discardMissingZipInspections(keeping: [])
