@@ -133,6 +133,11 @@ struct InstallStoreTests {
         await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
         try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        var finishedBeforeRefresh = false
+        let progress = store.$records.dropFirst().sink { _ in
+            finishedBeforeRefresh = store.installingItems.isEmpty && store.installedItems.count == 1
+        }
+        defer { progress.cancel() }
         store.installNow(item)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while store.records.isEmpty && .now < deadline {
@@ -141,6 +146,7 @@ struct InstallStoreTests {
         guard case .installed(let url, .kept) = store.currentJob?.state else {
             throw Failure(description: "The success notification did not report the retained installer")
         }
+        try expect(finishedBeforeRefresh, "A completed install kept spinning until the next folder scan")
         try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
                    "Expected both the download and installed copy")
         let reloaded = InstallStore(defaults: defaults, modelContext: ModelContext(database))
