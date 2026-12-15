@@ -239,7 +239,10 @@ struct InstallStoreTests {
                 try files.moveItem(at: source, to: root.appendingPathComponent("Old.app"))
                 _ = try makeApp(in: folder)
             }
-            store.didDetectInstaller(item.url)
+            store.didDetectInstaller(
+                item.url, inspected: InstallerFileSnapshot.read(at: item.url),
+                contents: try AppBundleFingerprint.read(at: item.url)
+            )
             if replace {
                 try expect(store.currentJob?.state == .awaitingApproval && store.currentJob?.hasCurrentSource == true,
                            "A fresh same-name download was suppressed")

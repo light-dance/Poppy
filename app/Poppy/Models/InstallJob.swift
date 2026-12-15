@@ -1,5 +1,11 @@
 import Foundation
 
+/// Exactly the file the user selected or the watcher finished inspecting.
+nonisolated struct InstallerVersion: Equatable, Sendable {
+    let file: InstallerFileSnapshot
+    let contents: AppBundleFingerprint?
+}
+
 struct InstallJob: Identifiable, Equatable {
     enum State: Equatable {
         case awaitingApproval
@@ -17,7 +23,8 @@ struct InstallJob: Identifiable, Equatable {
 
     let id = UUID()
     let sourceURL: URL
-    let sourceIdentity: InstallerFileSnapshot.Identity?
+    let sourceVersion: InstallerVersion?
+    var sourceIdentity: InstallerFileSnapshot.Identity? { sourceVersion?.file.identity }
     let kind: InstallableKind
     var appName: String?
     var state: State
@@ -26,7 +33,7 @@ struct InstallJob: Identifiable, Equatable {
 
     init(
         sourceURL: URL,
-        sourceIdentity: InstallerFileSnapshot.Identity?,
+        sourceVersion: InstallerVersion?,
         kind: InstallableKind? = nil,
         appName: String?,
         state: State,
@@ -34,7 +41,7 @@ struct InstallJob: Identifiable, Equatable {
         startedAt: Date? = nil
     ) {
         self.sourceURL = sourceURL
-        self.sourceIdentity = sourceIdentity
+        self.sourceVersion = sourceVersion
         self.kind = kind ?? InstallableKind(url: sourceURL) ?? .diskImage
         self.appName = appName
         self.state = state
@@ -49,5 +56,12 @@ struct InstallJob: Identifiable, Equatable {
     var hasCurrentSource: Bool {
         guard let sourceIdentity else { return false }
         return InstallerFileSnapshot.read(at: sourceURL)?.identity == sourceIdentity
+    }
+
+    // Only a metadata read on the main actor. Nested entries are compared
+    // on the installer worker before it can create or replace anything.
+    var hasCurrentVersion: Bool {
+        guard let sourceVersion else { return false }
+        return InstallerFileSnapshot.read(at: sourceURL) == sourceVersion.file
     }
 }
