@@ -32,6 +32,7 @@ struct ShellTests {
         try await testPipes()
         try await testInheritedPipes(in: root)
         try await testTimeout(in: root)
+        try await testProcessGroup(in: root)
         try await testInput(in: root)
         try await testCancellation(in: root)
     }
@@ -51,8 +52,23 @@ struct ShellTests {
                 try FileHandle.standardOutput.close()
                 try FileHandle.standardError.close()
             }
-            try Data().write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+            let marker = URL(fileURLWithPath: CommandLine.arguments[2])
+            try Data(String(getpid()).utf8).write(to: marker, options: .atomic)
             try await Task.sleep(for: .seconds(10))
+        case "grouped", "independent":
+            if CommandLine.arguments[1] == "independent" {
+                guard setsid() > 0 else { throw Failure(description: "Could not detach test helper") }
+            } else {
+                signal(SIGTERM, SIG_IGN)
+            }
+            let marker = URL(fileURLWithPath: CommandLine.arguments[2])
+            try Data(String(getpid()).utf8).write(to: marker, options: .atomic)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while !FileManager.default.fileExists(atPath: CommandLine.arguments[3]), .now < deadline {
+                guard FileManager.default.fileExists(atPath: marker.path) else { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try Data().write(to: marker.appendingPathExtension("done"))
         case "inherit":
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -129,6 +145,61 @@ struct ShellTests {
         } catch Shell.Failure.timedOut {}
         guard .now < deadline, FileManager.default.fileExists(atPath: marker.path) else {
             throw Failure(description: "Timeout did not stop a running command")
+        }
+        try await expectExit(of: fixturePID(at: marker))
+    }
+
+    private static func fixturePID(at marker: URL) async throws -> pid_t {
+        // An atomic write may briefly expose an empty placeholder. Wait for
+        // the child's actual PID instead of just observing the filename.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while .now < deadline {
+            if let text = try? String(contentsOf: marker, encoding: .utf8), let pid = pid_t(text), pid > 1 {
+                return pid
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw Failure(description: "Missing fixture PID")
+    }
+
+    private static func expectExit(of pid: pid_t) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while kill(pid, 0) == 0 || errno != ESRCH {
+            guard .now < deadline else { throw Failure(description: "Fixture process remained alive") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private static func testProcessGroup(in root: URL) async throws {
+        let grouped = root.appendingPathComponent("grouped")
+        let independent = root.appendingPathComponent("independent")
+        let release = root.appendingPathComponent("release-group")
+        // The shell exits on SIGTERM. One child ignores it and another starts a
+        // separate session, like system services that outlive the caller.
+        let script = #""$1" grouped "$2" "$4" & "$1" independent "$3" "$4" & wait"#
+        let tool = Task {
+            try await Shell.run("/bin/sh", arguments: [
+                "-c", script, "fixture", CommandLine.arguments[0], grouped.path, independent.path, release.path
+            ])
+        }
+        defer {
+            tool.cancel()
+            try? Data().write(to: release)
+        }
+        let owned = try await fixturePID(at: grouped)
+        let detached = try await fixturePID(at: independent)
+        let group = getpgid(owned)
+        guard group > 1, group != getpgrp(), getpgid(detached) == detached else {
+            throw Failure(description: "Command did not isolate its process group")
+        }
+        tool.cancel()
+        try await expectCancellation(tool)
+        try await expectExit(of: owned)
+        guard kill(detached, 0) == 0 else { throw Failure(description: "Stopped a detached helper") }
+        try Data().write(to: release)
+        try await expectExit(of: detached)
+        guard FileManager.default.fileExists(atPath: independent.appendingPathExtension("done").path) else {
+            throw Failure(description: "Detached helper never acknowledged release")
         }
     }
 
