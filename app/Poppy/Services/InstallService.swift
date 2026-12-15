@@ -346,7 +346,10 @@ nonisolated final class InstallService: Sendable {
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
-                return InstallResult(appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind))
+                return InstallResult(
+                    appURL: sourceURL, warnings: [],
+                    sourceKey: source.snapshot.historyKey(for: kind, contents: source.appContents)
+                )
             }
 
             // Check the nearest existing parent before ensureWritable creates anything
@@ -389,7 +392,7 @@ nonisolated final class InstallService: Sendable {
         }
 
         result.warnings.append(contentsOf: cleanupWarnings)
-        result.sourceKey = source.snapshot.historyKey(for: kind)
+        result.sourceKey = source.snapshot.historyKey(for: kind, contents: source.appContents)
         if shouldCleanUp, !Task.isCancelled { await progress("Cleaning up download") }
         if shouldCleanUp || result.previousVersion != nil {
             finishCleanup(&result, source: source, removeDownload: shouldCleanUp)

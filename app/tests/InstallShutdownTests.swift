@@ -81,10 +81,13 @@ struct InstallShutdownTests {
 
         let idle = InstallStore(defaults: defaults, modelContext: nil)
         idle.start()
+        let initialScan = idle.folderScan
         idle.didDetectInstaller(first)
         precondition(idle.currentJob?.state == .awaitingApproval)
         let immediate = InstallTerminationController { preconditionFailure("Idle quit must not reply later") }
         precondition(immediate.requestTermination(of: idle) == .terminateNow)
+        await initialScan?.value
+        precondition(initialScan?.isCancelled == true && idle.folderScan == nil && idle.readyItems.isEmpty)
         precondition(idle.currentJob == nil && !idle.isWatching)
         idle.start()
         idle.didDetectInstaller(next)
@@ -95,6 +98,7 @@ struct InstallShutdownTests {
         // A quit immediately after clicking Install can precede the first worker turn.
         let starting = InstallStore(defaults: defaults, modelContext: nil)
         starting.start()
+        await starting.folderScan?.value
         starting.readyItems.forEach { starting.installNow($0) }
         guard let pending = starting.cancelForTermination() else {
             preconditionFailure("A scheduled install must also be cancelled")
@@ -113,6 +117,7 @@ struct InstallShutdownTests {
                 preconditionFailure("A stale menu must not delete an installer during shutdown")
             }
             store.start()
+            await store.folderScan?.value
             let items = store.readyItems.sorted { $0.url.path < $1.url.path }
             precondition(items.count == 2)
             store.installNow(items[0])
