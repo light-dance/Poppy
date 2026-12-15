@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "acdec6639339",
+  "strategy": "manual-commit",
+  "branch": "feat/responsive-login-watch",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/DownloadsWatcher.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/ac/dec6639339/0/metadata.json",
+      "transcript": "/ac/dec6639339/0/full.jsonl",
+      "compact_transcript": "/ac/dec6639339/0/transcript.jsonl",
+      "content_hash": "/ac/dec6639339/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 6065,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2884631,
+    "output_tokens": 2154,
+    "api_call_count": 13
+  },
+  "redaction": {
+    "replacements": 5285,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 5285,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
