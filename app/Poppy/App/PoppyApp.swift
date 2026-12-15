@@ -11,6 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let store = InstallStore()
     private let loginItemSettings = LoginItemSettings()
     private let panelController = FloatingInstallPanelController()
+    private let termination = InstallTerminationController {
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true,
         updaterDelegate: nil,
@@ -84,6 +87,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         lifecycle.applicationShouldHandleReopen(hasVisibleWindows: flag)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        termination.requestTermination(of: store)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -384,7 +391,11 @@ private struct PoppyScenes: Scene {
             .keyboardShortcut(",")
 
             Button {
-                NSApp.terminate(nil)
+                // Leave the menu callback before AppKit enters a modal termination
+                // loop, so the main actor can still finish a cancelled install.
+                RunLoop.main.perform {
+                    MainActor.assumeIsolated { NSApp.terminate(nil) }
+                }
             } label: {
                 Label("Quit", systemImage: "xmark.rectangle")
             }
