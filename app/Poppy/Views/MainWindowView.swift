@@ -327,6 +327,7 @@ struct MainWindowView: View {
 
     private func totalSizeText(for items: [AppItem]) -> String {
         let totalSize = items.compactMap(\.sizeBytes).reduce(Int64(0), +)
+        guard totalSize > 0 else { return "0B" }
         return ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file)
             .replacingOccurrences(of: " ", with: "")
     }
