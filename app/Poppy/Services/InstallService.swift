@@ -45,7 +45,7 @@ nonisolated enum InstallServiceError: LocalizedError {
 
 nonisolated struct InstallResult: Sendable {
     enum SourceCleanup: Sendable, Equatable {
-        /// Cleanup was disabled, unnecessary, or cancelled after installation.
+        /// Cleanup was disabled, unnecessary, cancelled or skipped to preserve a mounted image.
         case kept
         case trashed
         /// Requested cleanup could not finish, including when the original changed
@@ -120,15 +120,18 @@ nonisolated final class InstallService: Sendable {
 
     private let fileManagerOverride: (FileManager & Sendable)?
     private var fileManager: FileManager { fileManagerOverride ?? .default }
+    private let diskImages: DiskImageService
     private let runningAppURLs: @MainActor @Sendable () -> [URL]
 
     init(
         fileManager: (FileManager & Sendable)? = nil,
+        diskImages: DiskImageService = DiskImageService(),
         runningAppURLs: @MainActor @Sendable @escaping () -> [URL] = {
             NSWorkspace.shared.runningApplications.compactMap(\.bundleURL)
         }
     ) {
         fileManagerOverride = fileManager
+        self.diskImages = diskImages
         self.runningAppURLs = runningAppURLs
     }
 
@@ -164,7 +167,10 @@ nonisolated final class InstallService: Sendable {
         var result: InstallResult
         switch kind {
         case .diskImage:
-            result = try await installDiskImage(source, installDirectory: installDirectory, progress: progress)
+            let image = try await installDiskImage(source, installDirectory: installDirectory, progress: progress)
+            // Never move the file behind a user's mount or one that is still in use.
+            guard image.detached else { return image.result }
+            result = image.result
         case .appBundle:
             await progress("Copying \(sourceURL.deletingPathExtension().lastPathComponent)")
             result = try await placeApp(sourceURL, from: source, in: installDirectory, moveSource: false)
@@ -196,15 +202,22 @@ nonisolated final class InstallService: Sendable {
         _ source: Source,
         installDirectory: URL,
         progress: @MainActor @Sendable @escaping (String) -> Void
-    ) async throws -> InstallResult {
+    ) async throws -> (result: InstallResult, detached: Bool) {
         try checkCancellation()
         await progress("Mounting disk image")
         try source.verify()
-        let mountPoint = try await attach(dmgURL: source.url)
+        let attachment: DiskImageService.Attachment
+        do {
+            attachment = try await diskImages.attach(source.url)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
+            throw error
+        }
 
         var result: InstallResult
         do {
-            try checkCancellation()
+            try source.verify()
+            guard let mountPoint = attachment.mountPoints.first else { throw InstallServiceError.noMountPoint }
             await progress("Finding app bundle")
             let sourceApp = try findApp(in: mountPoint)
 
@@ -212,16 +225,18 @@ nonisolated final class InstallService: Sendable {
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
             result = try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: false)
         } catch {
-            await detachIgnoringCancellation(mountPoint: mountPoint)
+            await diskImages.detach(attachment)
             throw error
         }
 
         // The app is installed at this point, so cleanup problems are reported as warnings.
+        guard attachment.isOwned else { return (result, false) }
         await progress("Unmounting disk image")
-        if let warning = await detachIgnoringCancellation(mountPoint: mountPoint) {
+        if let warning = await diskImages.detach(attachment) {
             result.warnings.append(warning)
+            return (result, false)
         }
-        return result
+        return (result, true)
     }
 
     private func installZipArchive(
@@ -452,68 +467,6 @@ nonisolated final class InstallService: Sendable {
         } catch is CancellationError {
             throw InstallServiceError.cancelled
         }
-    }
-
-    private func attach(dmgURL: URL) async throws -> URL {
-        // Not cancellable: killing hdiutil mid-attach can leave an orphaned mount that finishes after it exits.
-        // Instead the mount completes and is detached below if the install was cancelled meanwhile.
-        let result = try await Task {
-            try await Shell.run("/usr/bin/hdiutil", arguments: [
-                "attach",
-                "-plist",
-                "-nobrowse",
-                "-noautoopen",
-                "-readonly",
-                dmgURL.path
-            ])
-        }.value
-
-        guard result.status == 0 else {
-            try checkCancellation()
-            throw InstallServiceError.attachFailed(combinedMessage(result))
-        }
-
-        guard
-            let data = result.output.data(using: .utf8),
-            let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-            let entities = plist["system-entities"] as? [[String: Any]]
-        else {
-            throw InstallServiceError.noMountPoint
-        }
-
-        guard let mountPath = entities.lazy.compactMap({ $0["mount-point"] as? String }).first else {
-            throw InstallServiceError.noMountPoint
-        }
-
-        let mountPoint = URL(fileURLWithPath: mountPath, isDirectory: true)
-        // hdiutil can finish mounting before a cancel terminates it; don't leave the volume behind.
-        if Task.isCancelled {
-            await detachIgnoringCancellation(mountPoint: mountPoint)
-            throw InstallServiceError.cancelled
-        }
-        return mountPoint
-    }
-
-    /// Unmounts even if the install task was cancelled, retrying once if the volume is briefly busy.
-    /// Never forces: the image may also be mounted and in use by the user. Returns a warning if it stays mounted.
-    @discardableResult
-    private func detachIgnoringCancellation(mountPoint: URL) async -> String? {
-        await Task {
-            var lastError = ""
-            for _ in 0..<2 {
-                do {
-                    let result = try await Shell.run("/usr/bin/hdiutil", arguments: ["detach", mountPoint.path])
-                    if result.status == 0 {
-                        return nil
-                    }
-                    lastError = combinedMessage(result)
-                } catch {
-                    lastError = error.localizedDescription
-                }
-                try? await Task.sleep(for: .seconds(1))
-            }
-            return "The disk image could not be unmounted. \(lastError)"
-        }.value
     }
 
     private func extractArchive(_ zipURL: URL, to destinationDirectory: URL) async throws {
