@@ -21,6 +21,8 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
 
     // Persist the file's identity and version, never a process-randomized hash.
     // Attaching a disk image can update ctime without changing its contents.
+    // Elsewhere, favor showing a tagged download as Ready over offering to
+    // clean up a file rewritten in place with its original mtime restored.
     func historyKey(for kind: InstallableKind) -> String {
         let birth = identity.creationDate.timeIntervalSinceReferenceDate.bitPattern
         let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern

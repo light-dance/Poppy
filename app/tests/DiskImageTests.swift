@@ -161,6 +161,7 @@ struct DiskImageTests {
             default: expectedName = "Sample.app"
             }
             guard shouldTrash || [.existing, .reused, .busy].contains(scenario),
+                  result.sourceKey != nil,
                   result.sourceCleanup == (shouldTrash ? .trashed : .kept),
                   result.warnings.isEmpty == (scenario != .busy),
                   result.appURL.lastPathComponent == expectedName,

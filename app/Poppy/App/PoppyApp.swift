@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     let lifecycle = AppLifecycleController()
     let store = InstallStore()
-    private let loginItemController = LoginItemController()
+    private let loginItemSettings = LoginItemSettings()
     private let panelController = FloatingInstallPanelController()
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true,
@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
 
+    @Published private(set) var launchAtLogin = false
     @Published private(set) var canCheckForUpdates = false
     @Published private(set) var automaticallyChecksForUpdates = false
 
@@ -41,9 +42,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         // The main window may be restored late or recreated while watching is paused.
         let defaults = UserDefaults.standard
         let loginKey = LoginItemController.launchAtLoginKey
-        configureLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
+        updateLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
         panelController.bind(to: store)
         store.start()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The user can revoke or approve launch access in System Settings.
+        updateLaunchAtLogin()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -52,17 +58,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    @discardableResult
-    func configureLaunchAtLogin(_ isEnabled: Bool, showsAlert: Bool = false) -> Bool {
-        do {
-            try loginItemController.configureLaunchAtLogin(isEnabled)
-            return true
-        } catch {
-            NSLog("Failed to update launch at login: \(error.localizedDescription)")
-            if showsAlert {
-                showLaunchAtLoginError(error)
+    func updateLaunchAtLogin(_ requested: Bool? = nil, fromSettings: Bool = false) {
+        loginItemSettings.update(requested, fromSettings: fromSettings) { [weak self] enabled, error in
+            guard let self else { return }
+            if fromSettings || launchAtLogin != enabled {
+                launchAtLogin = enabled
             }
-            return false
+            if let error {
+                NSLog("Failed to update launch at login: \(error.localizedDescription)")
+                if fromSettings {
+                    showLaunchAtLoginError(error)
+                }
+            }
         }
     }
 
@@ -168,7 +175,6 @@ private struct PoppyScenes: Scene {
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppLifecycleController.hideInDockKey) private var hideInDock = true
     @AppStorage(AppLifecycleController.hideInMenuBarKey) private var hideInMenuBar = false
-    @AppStorage(LoginItemController.launchAtLoginKey) private var launchAtLogin = true
     @AppStorage(DeleteAfterInstall.storageKey) private var deleteAfterInstall = true
     @AppStorage(AutoInstallDetectedApplications.storageKey) private var automaticallyInstallDetectedApplications = false
     @AppStorage(NotificationPosition.storageKey) private var notificationPositionValue = NotificationPosition.topRight.rawValue
@@ -403,14 +409,8 @@ private struct PoppyScenes: Scene {
                     }
                 ),
                 launchAtLogin: Binding(
-                    get: { launchAtLogin },
-                    set: { newValue in
-                        let previousValue = launchAtLogin
-                        launchAtLogin = newValue
-                        if !appDelegate.configureLaunchAtLogin(newValue, showsAlert: true) {
-                            launchAtLogin = previousValue
-                        }
-                    }
+                    get: { appDelegate.launchAtLogin },
+                    set: { appDelegate.updateLaunchAtLogin($0, fromSettings: true) }
                 ),
                 deleteAfterInstall: $deleteAfterInstall,
                 automaticallyInstallDetectedApplications: $automaticallyInstallDetectedApplications,
