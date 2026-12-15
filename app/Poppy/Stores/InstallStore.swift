@@ -365,11 +365,6 @@ final class InstallStore: ObservableObject {
               !queuedJobs.contains(where: {
                   $0.sourceURL == item.url && $0.sourceIdentity == item.snapshot.identity
               }) else { return nil }
-        // A menu may have been left open while this path was overwritten in place.
-        guard InstallerFileSnapshot.read(at: item.url) == item.snapshot else {
-            scanWatchedFolder()
-            return nil
-        }
         guard item.kind != .appBundle || item.bundleFingerprint != nil else { return nil }
         if case .installed(let appURL, _) = item.status {
             // Open can follow updates with the same bundle ID. Cleanup must
@@ -883,11 +878,19 @@ final class InstallStore: ObservableObject {
         }
     }
 
+    // The menu bar can keep tracking a Ready item while the main window
+    // hides it, installs it, or refreshes the download in place.
+    func performReadyMenuAction(for item: InstallableItem, _ action: (InstallableItem) -> Void) {
+        guard item.status == .ready, installableItems.contains(item),
+              !isHiddenInstallable(item.url), isCurrentItem(item) else { return }
+        action(item)
+    }
+
     private func isCurrentItem(_ item: InstallableItem) -> Bool {
         guard !isTerminating else { return false }
         guard item.kind != .appBundle || !watchesInstallFolder,
               item.url.deletingLastPathComponent().resolvingSymlinksInPath() == watchedFolderURL.resolvingSymlinksInPath(),
-              InstallerFileSnapshot.read(at: item.url)?.identity == item.snapshot.identity else {
+              InstallerFileSnapshot.read(at: item.url) == item.snapshot else {
             removeJobsForMissingInstallers()
             scanWatchedFolder()
             return false
