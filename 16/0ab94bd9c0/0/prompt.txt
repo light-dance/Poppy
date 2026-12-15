@@ -1,0 +1,7 @@
+<send_user_message_question_reply>
+[{"questionItemId":"[\"request_user_input_async\",\"call_945593eaccd54d5488ce1febe42d7d9c\",0]","question":"Automatic approval review blocked restoring Entire’s previous sync setting because the next Git push could publish 202 local checkpoints, including session content, to public light-dance/Poppy. Entire is still recording. Do you authorize restoring automatic uploads to this public repo for future pushes?","answer":"Restore automatic uploads to public light-dance/Poppy"}]
+</send_user_message_question_reply>
+
+---
+
+also start working on this, the show hide hidden button on the row with the text "Available" you can only click the icon, the words that appear are not included in the button hitbox.
