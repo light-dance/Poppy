@@ -3,7 +3,7 @@ import Synchronization
 
 private nonisolated enum Scenario: CaseIterable {
     case corruptZip, stableFailure, changesDuringAttempt, neverSettles, settles, replaced, cancelled
-    case lateWake, slowFailure, slowSuccess, missing, inaccessibleThenReadable
+    case lateWake, slowFailure, slowSuccess, missing, inaccessibleThenReadable, unverifiedMount
 }
 
 private nonisolated struct Failure: Error, CustomStringConvertible {
@@ -70,7 +70,18 @@ private nonisolated final class RetryFixture: Clock, Sendable {
 
     func run(_ arguments: [String], timeout: Duration) throws -> ShellResult {
         guard let command = arguments.first else { throw Failure(description: "Missing image command") }
+        if command == "detach" {
+            guard let path = arguments.last, path.hasPrefix(volume.deletingLastPathComponent().path + "/Poppy-Mount-"),
+                  URL(fileURLWithPath: path).lastPathComponent == "Fixture" else {
+                throw Failure(description: "Tried to detach an external volume")
+            }
+            try FileManager.default.moveItem(at: URL(fileURLWithPath: path), to: volume)
+            return ShellResult(status: 0, output: "", error: "")
+        }
         if command == "attach", [.settles, .inaccessibleThenReadable].contains(scenario) {
+            return try mountFixture(arguments)
+        }
+        if command == "attach", scenario == .unverifiedMount {
             return try plist(["system-entities": [["mount-point": volume.path]]])
         }
         if command == "info", [.slowFailure, .slowSuccess].contains(scenario) {
@@ -84,16 +95,26 @@ private nonisolated final class RetryFixture: Clock, Sendable {
         if command == "attach", [.slowFailure, .slowSuccess].contains(scenario) {
             guard timeout == .seconds(300) else { throw Failure(description: "Shortened the attach timeout") }
             state.withLock { $0.now = $0.now.advanced(by: .seconds(299)) }
-            if scenario == .slowSuccess { return try plist(["system-entities": entities]) }
+            if scenario == .slowSuccess { return try mountFixture(arguments) }
             return ShellResult(status: 1, output: "", error: "slow image failure")
         }
         guard command == "info" else { throw Failure(description: "Unexpected image command") }
         if scenario == .changesDuringAttempt {
             try Data(repeating: 1, count: attempt + 1).write(to: file)
-        } else if [.settles, .inaccessibleThenReadable].contains(scenario), attempt > 1 {
+        } else if scenario == .unverifiedMount || ([.settles, .inaccessibleThenReadable].contains(scenario) && attempt > 1) {
             return try plist(["images": [["image-path": file.path, "system-entities": entities]]])
         }
         throw InstallServiceError.attachFailed("synthetic failure \(attempt)")
+    }
+
+    private func mountFixture(_ arguments: [String]) throws -> ShellResult {
+        guard let index = arguments.firstIndex(of: "-mountrandom"), index + 1 < arguments.count,
+              arguments[index + 1].hasPrefix(volume.deletingLastPathComponent().path + "/Poppy-Mount-") else {
+            throw Failure(description: "Missing private mount folder")
+        }
+        let mount = URL(fileURLWithPath: arguments[index + 1]).appendingPathComponent("Fixture")
+        try FileManager.default.moveItem(at: volume, to: mount)
+        return try plist(["system-entities": [["mount-point": mount.path]]])
     }
 
     private func plist(_ info: [String: Any]) throws -> ShellResult {
@@ -126,7 +147,7 @@ struct InstallRetryTests {
         let file = downloads.appendingPathComponent(scenario == .corruptZip ? "Sample.zip" : "Sample.dmg")
         try Data([1]).write(to: file)
         let volume = root.appendingPathComponent("Volume", isDirectory: true)
-        if [.slowSuccess, .settles, .inaccessibleThenReadable].contains(scenario) {
+        if [.slowSuccess, .settles, .inaccessibleThenReadable, .unverifiedMount].contains(scenario) {
             let contents = volume.appendingPathComponent("Sample.app/Contents", isDirectory: true)
             let executable = contents.appendingPathComponent("MacOS/Sample")
             try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -191,6 +212,10 @@ struct InstallRetryTests {
         case .slowSuccess:
             expected = .success
             correct = fixture.attempts == 1 && fixture.sleeps == 0
+        case .unverifiedMount:
+            expected = .failed
+            correct = fixture.attempts == 1 && fixture.sleeps == 0 && detail.contains("private mount")
+                && files.fileExists(atPath: volume.path)
         }
         guard correct, store.records.count == 1, store.records.first?.result == expected,
               files.fileExists(atPath: file.path) == (scenario != .missing) else {

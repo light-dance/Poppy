@@ -1003,7 +1003,7 @@ final class InstallStore: ObservableObject {
             return "Install cancelled."
         case .attachFailed, .archiveReadFailed, .archiveExtractFailed:
             return "Could not read the installer."
-        case .noMountPoint:
+        case .noMountPoint, .unverifiedMount:
             return "Could not open the disk image."
         case .noAppFound:
             return "No app was found."
@@ -1028,7 +1028,8 @@ final class InstallStore: ObservableObject {
         switch installError {
         case .attachFailed, .archiveReadFailed, .archiveExtractFailed, .noMountPoint:
             return true
-        case .missingFile, .cancelled, .noAppFound, .installFolderNotWritable, .appRunning, .replaceFailed, .copyFailed:
+        case .missingFile, .cancelled, .unverifiedMount, .noAppFound, .installFolderNotWritable,
+             .appRunning, .replaceFailed, .copyFailed:
             return false
         }
     }

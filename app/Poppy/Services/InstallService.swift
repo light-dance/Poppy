@@ -28,6 +28,7 @@ nonisolated enum InstallServiceError: LocalizedError {
     case archiveReadFailed(String)
     case archiveExtractFailed(String)
     case noMountPoint
+    case unverifiedMount
     case noAppFound
     case installFolderNotWritable(URL)
     case appRunning(String)
@@ -48,6 +49,8 @@ nonisolated enum InstallServiceError: LocalizedError {
             "Could not extract the app from the ZIP archive. \(message)"
         case .noMountPoint:
             "The disk image mounted, but macOS did not report a mount point."
+        case .unverifiedMount:
+            "Could not verify a private mount of the disk image. Eject other copies and try again."
         case .noAppFound:
             "No .app bundle was found."
         case .installFolderNotWritable(let url):
@@ -474,32 +477,48 @@ nonisolated final class InstallService: Sendable {
     ) async throws -> (result: InstallResult, detached: Bool) {
         try checkCancellation()
         await progress("Mounting disk image")
-        let observation = ImageWriteObservation(source.url)
+        var observation = ImageWriteObservation(source.url)
         try source.verify()
+        var mountedSource = source
         var privateCopy: TemporaryDirectory?
         defer { privateCopy?.remove(using: clearTemporaryDirectory, warnings: &cleanupWarnings) }
         let attachment: DiskImageService.Attachment
         do {
-            var imageURL = source.url
             let pathAlreadyMounted = try await diskImages.requiresPrivateCopy(of: source.url)
             try source.verify()
-            if pathAlreadyMounted {
+            if !pathAlreadyMounted, let direct = try await diskImages.attach(source.url) {
+                attachment = direct
+            } else {
                 // An existing mount can refer to an older download with this name.
-                // Mount the selected file independently, leaving that mount and
-                // the original download alone. Prefer a cheap APFS clone.
+                // If attach unexpectedly reused it, recheck the file before
+                // making one independent copy. Never use or detach that mount.
+                if !pathAlreadyMounted {
+                    try source.recordMount(observation: observation)
+                    try source.verify()
+                }
                 let folder = diskImages.temporaryDirectory
                     .appendingPathComponent("Poppy-Image-\(UUID())", isDirectory: true)
                 try fileManager.createDirectory(
                     at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
                 )
                 privateCopy = try TemporaryDirectory(folder)
-                imageURL = folder.appendingPathComponent("Installer.dmg", isDirectory: false)
+                let imageURL = folder.appendingPathComponent("Installer.dmg", isDirectory: false)
+                try source.verify()
                 try Self.copyItem(at: source.url, to: imageURL, recursive: false)
                 try source.verify()
-                guard let copy = InstallerFileSnapshot.read(at: imageURL), copy.isRegularFile,
-                      copy.size == source.snapshot.size else { throw InstallServiceError.missingFile(source.url) }
+                observation = ImageWriteObservation(imageURL)
+                mountedSource = try Source(
+                    url: imageURL, kind: .diskImage, cleanupRequested: false, expectedIdentity: nil
+                )
+                guard mountedSource.snapshot.size == source.snapshot.size,
+                      mountedSource.snapshot.identity != source.snapshot.identity else {
+                    throw InstallServiceError.missingFile(source.url)
+                }
+                guard let isolated = try await diskImages.attach(imageURL) else {
+                    throw InstallServiceError.unverifiedMount
+                }
+                attachment = isolated
             }
-            attachment = try await diskImages.attach(imageURL)
         } catch let failure as InstallCleanupFailure {
             throw failure
         } catch {
@@ -509,7 +528,8 @@ nonisolated final class InstallService: Sendable {
 
         var result: InstallResult
         do {
-            try source.recordMount(observation: observation)
+            try mountedSource.recordMount(observation: observation)
+            if privateCopy == nil { source = mountedSource }
             try source.verify()
             await progress("Finding app bundle")
             let sourceApp = try findApp(in: attachment.mountPoints)
@@ -527,7 +547,6 @@ nonisolated final class InstallService: Sendable {
         }
 
         // The app is installed at this point, so cleanup problems are reported as warnings.
-        guard attachment.isOwned else { return (result, false) }
         await progress("Unmounting disk image")
         if let warning = await diskImages.detach(attachment) {
             result.warnings.append(warning)
