@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftData
+import Synchronization
 
 @MainActor
 final class InstallStore: ObservableObject {
@@ -361,7 +362,7 @@ final class InstallStore: ObservableObject {
         }
 
         if let check = cleanupChecks[item.url] {
-            if check.item == item { return check.task }
+            if check.item == item, !check.task.isCancelled { return check.task }
             check.task.cancel()
         }
         // Compare and move within one coordinated write, without a trip
@@ -1301,42 +1302,77 @@ private struct ZipInspection {
 
 // Bulk cleanup must not run an unbounded number of filesystem walks in parallel.
 private actor CleanupVerifier {
+    // Only cancel() is safe to call on a coordinator from another thread.
+    // A deadline may interrupt the wait, never a granted write or the move.
+    private nonisolated final class Write: @unchecked Sendable {
+        enum Phase { case waiting, writing, cancelled, timedOut }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let phase = Mutex(Phase.waiting)
+
+        func claim(_ next: Phase) -> Bool {
+            phase.withLock { current in
+                guard current == .waiting else { return false }
+                current = next
+                return true
+            }
+        }
+
+        func cancel(timedOut: Bool = false) {
+            if claim(timedOut ? .timedOut : .cancelled) { coordinator.cancel() }
+        }
+    }
+
     func remove(
         _ item: InstallableItem, installedIdentity: InstallerFileSnapshot.Identity?,
         using trash: @Sendable (URL) throws -> Void
-    ) -> Result<Void, Error>? {
+    ) async -> Result<Void, Error>? {
         guard !Task.isCancelled else { return nil }
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        var error: NSError?
-        var result: Result<Void, Error>?
-        func removeIfUnchanged(_ url: URL) -> Result<Void, Error>? {
-            guard !Task.isCancelled, InstallerFileSnapshot.read(at: url) == item.snapshot else { return nil }
-            if let fingerprint = item.bundleFingerprint {
-                guard (try? AppBundleFingerprint.read(at: url)) == fingerprint else { return nil }
+        let write = Write()
+        return await withTaskCancellationHandler {
+            let deadline = DispatchWorkItem { write.cancel(timedOut: true) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: deadline)
+            defer { deadline.cancel() }
+            var error: NSError?
+            var result: Result<Void, Error>?
+            func removeIfUnchanged(_ url: URL) -> Result<Void, Error>? {
+                guard write.claim(.writing), !Task.isCancelled,
+                      InstallerFileSnapshot.read(at: url) == item.snapshot else { return nil }
+                if let fingerprint = item.bundleFingerprint {
+                    guard (try? AppBundleFingerprint.read(at: url)) == fingerprint else { return nil }
+                }
+                if case .installed(let app, _) = item.status {
+                    guard let installedIdentity,
+                          InstallerInventory.validApplication(
+                              at: app, expectedBundleIdentifier: item.installedBundleIdentifier
+                          ) == installedIdentity else { return nil }
+                }
+                guard InstallerFileSnapshot.read(at: item.url) == item.snapshot,
+                      !Task.isCancelled else { return nil }
+                return Result { try trash(item.url) }
             }
             if case .installed(let app, _) = item.status {
-                guard let installedIdentity,
-                      InstallerInventory.validApplication(
-                          at: app, expectedBundleIdentifier: item.installedBundleIdentifier
-                      ) == installedIdentity else { return nil }
+                // Cleanup depends on the installed copy still being usable.
+                write.coordinator.coordinate(
+                    readingItemAt: app, options: .withoutChanges,
+                    writingItemAt: item.url, options: .forDeleting, error: &error
+                ) { _, url in result = removeIfUnchanged(url) }
+            } else {
+                write.coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
+                    result = removeIfUnchanged(url)
+                }
             }
-            guard InstallerFileSnapshot.read(at: item.url) == item.snapshot,
-                  !Task.isCancelled else { return nil }
-            return Result { try trash(item.url) }
-        }
-        if case .installed(let app, _) = item.status {
-            // Cleanup depends on the installed copy still being usable.
-            coordinator.coordinate(
-                readingItemAt: app, options: .withoutChanges,
-                writingItemAt: item.url, options: .forDeleting, error: &error
-            ) { _, url in result = removeIfUnchanged(url) }
-        } else {
-            coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
-                result = removeIfUnchanged(url)
+            if let result { return result }
+            guard !Task.isCancelled else { return nil }
+            if write.phase.withLock({ $0 == .timedOut }) {
+                return .failure(CocoaError(.fileWriteUnknown, userInfo: [
+                    NSLocalizedDescriptionKey: "The installer is busy. Try cleanup again."
+                ]))
             }
+            if let error { return .failure(error) }
+            return nil
+        } onCancel: {
+            write.cancel()
         }
-        if let error { return .failure(error) }
-        return result
     }
 }
 
