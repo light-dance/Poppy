@@ -217,9 +217,8 @@ nonisolated final class InstallService: Sendable {
         var result: InstallResult
         do {
             try source.verify()
-            guard let mountPoint = attachment.mountPoints.first else { throw InstallServiceError.noMountPoint }
             await progress("Finding app bundle")
-            let sourceApp = try findApp(in: mountPoint)
+            let sourceApp = try findApp(in: attachment.mountPoints)
 
             try checkCancellation()
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
@@ -490,33 +489,46 @@ nonisolated final class InstallService: Sendable {
             .joined(separator: "\n")
     }
 
-    /// Picks the shallowest valid app, skipping uninstallers unless nothing else is available.
-    private func findApp(in mountPoint: URL) throws -> URL {
-        guard let enumerator = fileManager.enumerator(
-            at: mountPoint,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else {
-            throw InstallServiceError.noAppFound
-        }
-
-        var apps: [(url: URL, depth: Int)] = []
-        for case let url as URL in enumerator where isApplicationBundle(url) {
-            apps.append((url, enumerator.level))
-        }
-
-        let installableApps = apps.filter { !$0.url.lastPathComponent.localizedCaseInsensitiveContains("uninstall") }
-        let candidates = installableApps.isEmpty ? apps : installableApps
-        let app = candidates.min {
-            if $0.depth != $1.depth {
-                return $0.depth < $1.depth
+    /// Search all volumes at the same depth before inspecting nested folders. Most
+    /// images have an app at the root, so their documentation never needs a walk.
+    private func findApp(in mountPoints: [URL]) throws -> URL {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
+        var directories = mountPoints
+        var fallback: URL?
+        while !directories.isEmpty {
+            var nested: [URL] = []
+            var apps: [URL] = []
+            var uninstallers: [URL] = []
+            for directory in directories {
+                try checkCancellation()
+                guard let entries = try? fileManager.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+                ) else { continue }
+                for entry in entries {
+                    try checkCancellation()
+                    if entry.pathExtension.lowercased() == "app" {
+                        guard isApplicationBundle(entry) else { continue }
+                        if entry.lastPathComponent.localizedCaseInsensitiveContains("uninstall") {
+                            uninstallers.append(entry)
+                        } else {
+                            apps.append(entry)
+                        }
+                    } else if apps.isEmpty,
+                              let values = try? entry.resourceValues(forKeys: keys),
+                              values.isDirectory == true, values.isSymbolicLink == false, values.isPackage != true {
+                        nested.append(entry)
+                    }
+                }
             }
-            return $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
+            if let app = apps.min(by: orderedByName) { return app }
+            fallback = fallback ?? uninstallers.min(by: orderedByName)
+            directories = nested
         }
+        guard let fallback else { throw InstallServiceError.noAppFound }
+        return fallback
+    }
 
-        guard let app else {
-            throw InstallServiceError.noAppFound
-        }
-        return app.url
+    private func orderedByName(_ lhs: URL, _ rhs: URL) -> Bool {
+        lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
     }
 }
