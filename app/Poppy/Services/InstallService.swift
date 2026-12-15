@@ -515,7 +515,7 @@ nonisolated final class InstallService: Sendable {
                         }
                     } else if apps.isEmpty,
                               let values = try? entry.resourceValues(forKeys: keys),
-                              values.isDirectory == true, values.isSymbolicLink == false, values.isPackage == false {
+                              values.isDirectory == true, values.isSymbolicLink == false, values.isPackage != true {
                         nested.append(entry)
                     }
                 }
