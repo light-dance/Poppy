@@ -24,6 +24,7 @@ struct DownloadsWatcherTests {
         try checkFileSnapshots(in: root)
         checkStalledSchedule()
         try await checkStartupAndBatch(in: root)
+        try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
 
@@ -183,6 +184,44 @@ struct DownloadsWatcherTests {
         }
         // Allow a registration scan plus one coalesced event batch. Each ignored ZIP must stay quiet.
         precondition((1...2).contains(changes), "The startup batch caused excessive list refreshes")
+    }
+
+    private static func checkLinkedExecutable(in root: URL) async throws {
+        let files = FileManager.default
+        let app = root.appendingPathComponent("Linked.app", isDirectory: true)
+        let binaries = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Link", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let link = binaries.appendingPathComponent("Link")
+        let target = binaries.appendingPathComponent("Actual")
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: target.lastPathComponent)
+        let dangling = await DownloadsWatcher.PendingComponent.observe(in: app)
+        try Data().write(to: target)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        precondition(dangling.contains { $0.changed(in: app) })
+
+        let pending = await DownloadsWatcher.PendingComponent.observe(in: app)
+        let originalLink = InstallerFileSnapshot.read(at: link)
+        precondition(!pending.contains { $0.changed(in: app) } && AppBundleMetadata.executableURL(in: app) == nil)
+        let writer = try FileHandle(forWritingTo: target)
+        try writer.write(contentsOf: Data([1]))
+        try writer.close()
+        precondition(InstallerFileSnapshot.read(at: link) == originalLink)
+        precondition(pending.contains { $0.changed(in: app) }, "A write through an executable link was missed")
+        precondition(AppBundleMetadata.executableURL(in: app) == target.resolvingSymlinksInPath())
+
+        // An external target must neither resume the download nor make the bundle installable.
+        let external = root.appendingPathComponent("External")
+        let complete = await DownloadsWatcher.PendingComponent.observe(in: app)
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: external)
+        precondition(complete.contains { $0.changed(in: app) })
+        let outside = await DownloadsWatcher.PendingComponent.observe(in: app)
+        try files.copyItem(at: target, to: external)
+        try Data([2, 3]).write(to: external)
+        precondition(!outside.contains { $0.changed(in: app) } && AppBundleMetadata.executableURL(in: app) == nil)
     }
 
     private static func checkReadiness(in root: URL) async throws {
