@@ -3,10 +3,69 @@ import Foundation
 /// A directory read never owns a SwiftData model or reads mutable view state.
 nonisolated struct InstallerInventory: Sendable {
     struct Installation: Sendable {
+        let id: UUID
         let name: String
         let key: String?
         let date: Date
         let path: String
+    }
+
+    struct Applications: Sendable {
+        var identities = [String: InstallerFileSnapshot.Identity]()
+        var recordIDs = Set<UUID>()
+    }
+
+    /// The final path component must itself be a bundle directory, even if
+    /// its parent is an alias of another install folder.
+    static func validApplication(at url: URL) -> InstallerFileSnapshot.Identity? {
+        guard url.isFileURL, url.baseURL == nil, (url.host ?? "").isEmpty, url.path.hasPrefix("/"),
+              url.pathExtension.lowercased() == "app",
+              let bundle = InstallerFileSnapshot.read(at: url), bundle.isDirectory,
+              AppBundleMetadata.executableURL(in: url) != nil,
+              InstallerFileSnapshot.read(at: url)?.identity == bundle.identity else { return nil }
+        return bundle.identity
+    }
+
+    @concurrent
+    static func openableApplication(
+        at url: URL, matching expected: InstallerFileSnapshot.Identity?
+    ) async -> URL? {
+        guard !Task.isCancelled, let identity = validApplication(at: url),
+              expected == nil || identity == expected else { return nil }
+        let resolved = url.resolvingSymlinksInPath()
+        guard InstallerFileSnapshot.read(at: resolved)?.identity == identity else { return nil }
+        return resolved
+    }
+
+    /// Keep all visible cleanup actions. History contributes at most one more
+    /// row per actual app, regardless of installer name or install-folder alias.
+    @concurrent
+    static func applications(
+        installations: [Installation], watched: [URL]
+    ) async -> Applications {
+        var result = Applications()
+        var checked = Set<String>()
+        var represented = Set<InstallerFileSnapshot.Identity>()
+        func identity(at path: String) -> InstallerFileSnapshot.Identity? {
+            guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            if checked.insert(url.path).inserted {
+                result.identities[url.path] = validApplication(at: url)
+            }
+            return result.identities[url.path]
+        }
+
+        for url in watched {
+            guard !Task.isCancelled else { return result }
+            if let id = identity(at: url.path) { represented.insert(id) }
+        }
+        for record in installations.sorted(by: { $0.date > $1.date }) {
+            guard !Task.isCancelled else { return result }
+            if let id = identity(at: record.path), represented.insert(id).inserted {
+                result.recordIDs.insert(record.id)
+            }
+        }
+        return result
     }
 
     let items: [InstallableItem]
@@ -76,8 +135,9 @@ nonisolated struct InstallerInventory: Sendable {
             let key = snapshot.historyKey(for: kind, contents: bundle)
             let legacyKey = kind == .appBundle ? snapshot.historyKey(for: kind) : nil
             for record in history where record.key == key || (legacyKey != nil && record.key == legacyKey) {
+                guard record.path.hasPrefix("/") else { continue }
                 let app = URL(fileURLWithPath: record.path, isDirectory: true)
-                guard AppBundleMetadata.executableURL(in: app) != nil else { continue }
+                guard validApplication(at: app) != nil else { continue }
                 if record.key != key {
                     // A directory-only key cannot vouch for the contents. Only
                     // preserve its cleanup action for an exact copy of the app.
@@ -98,7 +158,7 @@ nonisolated struct InstallerInventory: Sendable {
             let app = destination.appendingPathComponent(name + ".app", isDirectory: true)
             guard let added = (try? app.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate,
                   added > max(installerDate, snapshot.modificationDate),
-                  AppBundleMetadata.executableURL(in: app) != nil else { continue }
+                  validApplication(at: app) != nil else { continue }
             return .installed(appURL: app, installedAt: added)
         }
         return .ready

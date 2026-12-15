@@ -20,7 +20,7 @@ final class InstallRecord {
 
     var appURL: URL? {
         guard let appURLString else { return nil }
-        return URL(fileURLWithPath: appURLString)
+        return URL(fileURLWithPath: appURLString, isDirectory: true)
     }
 
     var result: Result {

@@ -94,7 +94,7 @@ struct AppItem: Identifiable, Equatable {
     }
 
     init(installRecord record: InstallRecord) {
-        let sourceURL = URL(fileURLWithPath: record.sourceName)
+        let kind = InstallableKind(pathExtension: (record.sourceName as NSString).pathExtension)
 
         self.init(
             id: "install-record-\(record.id.uuidString)",
@@ -102,7 +102,7 @@ struct AppItem: Identifiable, Equatable {
             fileName: record.sourceName,
             fileURL: nil,
             appURL: record.appURL,
-            kind: InstallableKind(url: sourceURL) ?? .diskImage,
+            kind: kind ?? .diskImage,
             state: .installedCleanedUp(appURL: record.appURL),
             createdDate: record.date,
             sizeBytes: nil,
