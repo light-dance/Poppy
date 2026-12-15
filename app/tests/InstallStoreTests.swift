@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 @main
 struct InstallStoreTests {
@@ -121,7 +122,9 @@ struct InstallStoreTests {
         let folder = root.appendingPathComponent("Source", isDirectory: true)
         let source = try makeApp(in: folder)
         let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        let store = InstallStore(defaults: defaults, modelContext: nil)
+        let configuration = ModelConfiguration(url: root.appendingPathComponent("History.store"))
+        let database = try ModelContainer(for: InstallRecord.self, configurations: configuration)
+        let store = InstallStore(defaults: defaults, modelContext: ModelContext(database))
         store.setInstallFolder(destination)
         store.setWatchedFolder(folder)
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
@@ -136,6 +139,30 @@ struct InstallStoreTests {
         }
         try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
                    "Expected both the download and installed copy")
+        let reloaded = InstallStore(defaults: defaults, modelContext: ModelContext(database))
+        reloaded.setWatchedFolder(folder)
+        try expect(reloaded.installedItems.count == 1, "Lost the installed source on relaunch")
+        try expect(reloaded.records.first?.sourceKey == item.snapshot.historyKey(for: item.kind),
+                   "Did not persist the source identity")
+        let other = root.appendingPathComponent("Other source", isDirectory: true)
+        _ = try makeApp(in: other)
+        reloaded.setWatchedFolder(other)
+        try expect(reloaded.readyItems.count == 1, "A download from another folder inherited installed status")
+        reloaded.setWatchedFolder(folder)
+        try files.moveItem(at: url, to: destination.appendingPathComponent("Moved.app"))
+        reloaded.setWatchedFolder(folder)
+        store.setWatchedFolder(folder)
+        try expect(reloaded.installedItems.isEmpty && store.installedItems.isEmpty,
+                   "A missing app was still offered for cleanup")
+        try files.moveItem(at: destination.appendingPathComponent("Moved.app"), to: url)
+        try files.moveItem(at: source, to: root.appendingPathComponent("Previous.app"))
+        _ = try makeApp(in: folder)
+        try files.setAttributes([.modificationDate: item.snapshot.modificationDate], ofItemAtPath: source.path)
+        reloaded.setWatchedFolder(folder)
+        try expect(reloaded.readyItems.count == 1, "A replacement inherited installed status")
+        reloaded.records.first?.sourceKey = nil
+        reloaded.setWatchedFolder(folder)
+        try expect(reloaded.readyItems.count == 1, "Legacy history marked an unrelated download for cleanup")
     }
 
     private static func testDelayedDetection(in root: URL, defaults: UserDefaults) async throws {

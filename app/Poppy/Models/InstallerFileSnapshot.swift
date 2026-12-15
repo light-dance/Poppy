@@ -20,6 +20,16 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     var isRegularFile: Bool { type == S_IFREG }
     var isSymbolicLink: Bool { type == S_IFLNK }
 
+    // Persist the file's identity and version, never a process-randomized hash.
+    // Favor showing a tagged download as Ready over offering to
+    // clean up a file rewritten in place with its original mtime restored.
+    func historyKey(for kind: InstallableKind) -> String {
+        let birth = identity.creationDate.timeIntervalSinceReferenceDate.bitPattern
+        let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern
+        let changed = changeDate.timeIntervalSinceReferenceDate.bitPattern
+        return "\(identity.device):\(identity.inode):\(birth):\(modified):\(changed):\(size)"
+    }
+
     static func read(at url: URL) -> Self? {
         guard url.isFileURL else { return nil }
         // A trailing slash makes the system follow directory symlinks.

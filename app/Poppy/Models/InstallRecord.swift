@@ -12,6 +12,7 @@ final class InstallRecord {
     var id: UUID
     var appName: String
     var sourceName: String
+    var sourceKey: String?
     var appURLString: String?
     var date: Date
     var resultRawValue: String
@@ -30,6 +31,7 @@ final class InstallRecord {
         id: UUID = UUID(),
         appName: String,
         sourceName: String,
+        sourceKey: String? = nil,
         appURL: URL?,
         date: Date,
         result: Result,
@@ -38,6 +40,7 @@ final class InstallRecord {
         self.id = id
         self.appName = appName
         self.sourceName = sourceName
+        self.sourceKey = sourceKey
         self.appURLString = appURL?.path
         self.date = date
         self.resultRawValue = result.rawValue
