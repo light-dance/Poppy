@@ -42,10 +42,59 @@ struct FirstReconnectTests {
             async let timer: Void = run(.timer)
             async let restart: Void = run(.restart)
             async let remount: Void = run(.remount)
-            _ = try await (launch, pause, wake, timer, restart, remount)
+            async let retarget: Void = retargetDuringRegistration()
+            _ = try await (launch, pause, wake, timer, restart, remount, retarget)
         } catch {
             print(error)
             exit(1)
+        }
+    }
+
+    private static func retargetDuringRegistration() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("Register-\(UUID())", isDirectory: true)
+        let first = root.appendingPathComponent("First", isDirectory: true)
+        let second = root.appendingPathComponent("Second", isDirectory: true)
+        let link = root.appendingPathComponent("Current", isDirectory: false)
+        let folder = link.appendingPathComponent("Downloads", isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        for volume in [first, second] {
+            let downloads = volume.appendingPathComponent("Downloads", isDirectory: true)
+            try files.createDirectory(at: downloads, withIntermediateDirectories: true)
+            try Data([1]).write(to: downloads.appendingPathComponent("\(volume.lastPathComponent).dmg"))
+        }
+        try files.createSymbolicLink(at: link, withDestinationURL: first)
+        var switched = false
+        var refreshed = false
+        var errorDuringSwap: Error?
+        var detected = [String]()
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onChanged: { refreshed = true },
+            onLog: { message in
+                // Change a parent after the worker returns but before the registration
+                // handler runs. Neither Downloads directory emits a rename event.
+                guard !switched, message.hasPrefix("Seeded") else { return }
+                switched = true
+                do {
+                    try files.removeItem(at: link)
+                    try files.createSymbolicLink(at: link, withDestinationURL: second)
+                } catch { errorDuringSwap = error }
+            }
+        )
+        watcher.start(preparingInBackground: true)
+        defer { watcher.stop() }
+        try await wait("Never connected to the replacement folder") { refreshed || errorDuringSwap != nil }
+        if let errorDuringSwap { throw errorDuringSwap }
+        guard switched else { throw Failure(description: "Published a directory before registering it") }
+        try Data([2]).write(to: folder.appendingPathComponent("Fresh.dmg"))
+        try await wait("No first arrival in the replacement folder") { detected.contains("Fresh.dmg") }
+        try Data([3]).write(to: folder.appendingPathComponent("Later.dmg"))
+        try await wait("Still watching the original directory") { detected.contains("Later.dmg") || detected.count > 1 }
+        guard detected == ["Fresh.dmg", "Later.dmg"] else {
+            throw Failure(description: "Applied a stale launch snapshot to a replacement directory: \(detected)")
         }
     }
 
