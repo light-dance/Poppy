@@ -115,6 +115,10 @@ final class InstallStore: ObservableObject {
         isWatching = true
     }
 
+    func reconcileWatcherAfterWake() {
+        watcher?.reconcileAfterWake()
+    }
+
     func stop() {
         addDiagnosticLog("Stopping watcher")
         watcher?.stop()
