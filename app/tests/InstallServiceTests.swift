@@ -63,6 +63,8 @@ struct InstallServiceTests {
         try await testZip(in: root)
         try await testOverlappingFolders(in: root)
         try await testReplacement(in: root)
+        try await testSourceIdentity(in: root)
+        try await testSourceCleanup(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -84,6 +86,7 @@ struct InstallServiceTests {
         ) { _ in }
 
         try expect(files.fileExists(atPath: source.path), "The source should be kept")
+        try expect(result.sourceCleanup == .kept, "Disabled cleanup was not reported as kept")
         try expect(files.fileExists(atPath: result.appURL.path), "The staged app should be installed")
         try expect(try Data(contentsOf: notes) == data, "Unrelated hidden file was changed")
         try expect(try Data(contentsOf: sentinel) == data, "A different install's staging folder was changed")
@@ -159,6 +162,20 @@ struct InstallServiceTests {
         ) { _ in }
         try expect(result.appURL.lastPathComponent == "Zipped.app", "Expected a valid extracted app")
         try expect(files.fileExists(atPath: zip.path), "Expected the original ZIP to be kept")
+
+        let trash = root.appendingPathComponent("ZIPTrash", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+        let replacement = Data("new download".utf8)
+        let changed = try await InstallService(fileManager: TestFileManager(testTrash: trash)).install(
+            sourceURL: zip,
+            kind: .zipArchive,
+            installDirectory: root.appendingPathComponent("ChangedZIP", isDirectory: true),
+            deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" { try? replacement.write(to: zip) }
+        }
+        try expect(changed.sourceCleanup == .failed, "In-place ZIP changes should prevent cleanup")
+        try expect(try Data(contentsOf: zip) == replacement, "Lost the updated ZIP")
     }
 
     private static func testOverlappingFolders(in root: URL) async throws {
@@ -242,6 +259,98 @@ struct InstallServiceTests {
             let saved = try Data(contentsOf: folder.appendingPathComponent("Update.app"))
             try expect(saved == Data("keep".utf8), "Overwrote unrelated data")
         }
+    }
+
+    private static func testSourceIdentity(in root: URL) async throws {
+        let source = try makeApp(named: "Queued", in: root)
+        guard let expected = InstallerFileSnapshot.read(at: source)?.identity else {
+            throw Failure(description: "Missing source identity")
+        }
+        try files.moveItem(at: source, to: root.appendingPathComponent("First.app"))
+        _ = try makeApp(named: "Queued", in: root)
+        let destination = root.appendingPathComponent("StaleApproval", isDirectory: true)
+        let service = InstallService(fileManager: files)
+        do {
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true,
+                expectedSourceIdentity: expected
+            ) { _ in }
+            throw Failure(description: "Installed a replacement using a stale approval")
+        } catch InstallServiceError.missingFile {
+            try expect(!files.fileExists(atPath: destination.path), "Stale approval created an install folder")
+        }
+        do {
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { step in
+                if step.hasPrefix("Copying") {
+                    try? files.moveItem(at: source, to: root.appendingPathComponent("Second.app"))
+                    _ = try? makeApp(named: "Queued", in: root)
+                }
+            }
+            throw Failure(description: "Installed a download replaced during the progress callback")
+        } catch InstallServiceError.missingFile {
+            try expect(try files.contentsOfDirectory(atPath: destination.path).isEmpty, "Unexpected committed app")
+        }
+    }
+
+    private static func testSourceCleanup(in root: URL) async throws {
+        let trash = root.appendingPathComponent("SourceTrash", isDirectory: true)
+        let destination = root.appendingPathComponent("Cleanup", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+        let service = InstallService(fileManager: TestFileManager(testTrash: trash))
+        let source = try makeApp(named: "Disposable", in: root)
+        let success = try await service.install(
+            sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { _ in }
+        try expect(success.sourceCleanup == .trashed && success.warnings.isEmpty, "Cleanup did not succeed")
+        try expect(files.fileExists(atPath: trash.appendingPathComponent("Disposable.app").path), "Trash is empty")
+
+        let cancelledSource = try makeApp(named: "Cancelled", in: root)
+        let task = Task {
+            try await service.install(
+                sourceURL: cancelledSource, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { step in
+                if step == "Cleaning up download" { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        let cancelled = try await task.value
+        try expect(task.isCancelled, "The cleanup cancellation callback did not run")
+        try expect(cancelled.sourceCleanup == .kept, "Cancellation after placement should keep the download")
+        try expect(files.fileExists(atPath: cancelledSource.path), "Removed the download after cancellation")
+        try expect(files.fileExists(atPath: cancelled.appURL.path), "Lost the committed app after cancellation")
+
+        let protected = try makeApp(named: "Protected", in: root)
+        let failure = try await InstallService(fileManager: files).install(
+            sourceURL: protected, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { _ in }
+        try expect(failure.sourceCleanup == .failed && !failure.warnings.isEmpty, "Missing cleanup failure")
+        try expect(files.fileExists(atPath: protected.path), "Lost the protected download")
+
+        let reused = try makeApp(named: "Reused", in: root)
+        let concurrent = try makeApp(named: "Next", in: root)
+        let replaced = try await service.install(
+            sourceURL: reused, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" {
+                try? files.moveItem(at: reused, to: root.appendingPathComponent("Moved.app"))
+                try? files.moveItem(at: concurrent, to: reused)
+            }
+        }
+        try expect(replaced.sourceCleanup == .failed, "Reported that a replacement was cleaned up")
+        try expect(files.fileExists(atPath: reused.appendingPathComponent("Contents/MacOS/Next").path), "Lost the new download")
+        try expect(files.fileExists(atPath: replaced.appURL.path), "Lost the completed install")
+
+        let edited = try makeApp(named: "Edited", in: root)
+        let executable = edited.appendingPathComponent("Contents/MacOS/Edited")
+        let newData = Data("changed after copying".utf8)
+        let changed = try await service.install(
+            sourceURL: edited, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" { try? newData.write(to: executable) }
+        }
+        try expect(changed.sourceCleanup == .failed, "Missed a changed executable inside an unchanged folder")
+        try expect(try Data(contentsOf: executable) == newData, "Lost the changed executable")
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.
