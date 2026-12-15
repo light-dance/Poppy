@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SwiftData
+import Synchronization
 
 @main
 struct InstallStoreTests {
@@ -278,8 +279,9 @@ struct InstallStoreTests {
         let app = try makeApp(in: folder)
         let resource = app.appendingPathComponent("Contents/Resource")
         try Data([1]).write(to: resource)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        let log = Mutex<[URL]>([])
+        var trashed: [URL] { log.withLock { $0 } }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
         store.setWatchedFolder(folder)
         await store.folderScan?.value
         guard let original = store.readyItems.first else { throw Failure(description: "Missing bundle fixture") }
@@ -291,11 +293,14 @@ struct InstallStoreTests {
         guard let fresh = store.readyItems.first else { throw Failure(description: "Edited app did not refresh") }
         let cancelled = store.cleanup(fresh)
         store.setWatchedFolder(root)
+        try expect(cancelled?.isCancelled == true, "Folder change did not cancel the in-flight cleanup")
         await cancelled?.value
         try expect(trashed.isEmpty, "Cleanup continued after a folder change")
         store.setWatchedFolder(folder)
         await store.folderScan?.value
+        let stale = store.cleanup(original)
         let pending = store.cleanup(fresh)
+        try expect(stale?.isCancelled == true && stale != pending, "An earlier check swallowed a new cleanup request")
         let duplicate = store.cleanup(fresh)
         await pending?.value
         await duplicate?.value
@@ -307,8 +312,9 @@ struct InstallStoreTests {
         _ = try makeApp(in: folder)
         let alias = root.appendingPathComponent("Install alias", isDirectory: true)
         try files.createSymbolicLink(at: alias, withDestinationURL: folder)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        let log = Mutex<[URL]>([])
+        var trashed: [URL] { log.withLock { $0 } }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
         store.setWatchedFolder(folder)
         await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
@@ -367,8 +373,9 @@ struct InstallStoreTests {
         let first = folder.appendingPathComponent("First.dmg")
         try Data([1]).write(to: first)
         try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        let log = Mutex<[URL]>([])
+        var trashed: [URL] { log.withLock { $0 } }
+        let store = InstallStore(defaults: defaults, modelContext: nil) { url in log.withLock { $0.append(url) } }
         store.setWatchedFolder(folder)
         await store.folderScan?.value
         store.promptForLatestInstallableInWatchedFolder()
