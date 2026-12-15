@@ -305,6 +305,26 @@ struct InstallStoreTests {
         await pending?.value
         await duplicate?.value
         try expect(trashed == [fresh.url], "Repeated cleanup should remove an unchanged app exactly once")
+
+        let moved = Mutex(false)
+        let proceed = DispatchSemaphore(value: 0)
+        let privateTrash = root.appendingPathComponent("Test Trash.app", isDirectory: true)
+        let finishing = InstallStore(defaults: defaults, modelContext: nil) { url in
+            try FileManager.default.moveItem(at: url, to: privateTrash)
+            moved.withLock { $0 = true }
+            precondition(proceed.wait(timeout: .now() + 10) == .success)
+        }
+        finishing.setWatchedFolder(folder)
+        await finishing.folderScan?.value
+        let completed = finishing.cleanup(fresh)
+        try await eventually("Cleanup did not reach the final move") { moved.withLock { $0 } }
+        finishing.setWatchedFolder(root)
+        proceed.signal()
+        await completed?.value
+        try expect(completed?.isCancelled == true && finishing.records.first?.result == .success,
+                   "A cancelled task lost the completed cleanup record")
+        try expect(files.fileExists(atPath: privateTrash.path) && !files.fileExists(atPath: fresh.url.path),
+                   "Cleanup did not preserve the moved fixture")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {

@@ -355,9 +355,12 @@ final class InstallStore: ObservableObject {
         // back through the main actor between those two operations.
         let check = Task { [weak self, cleanupVerifier, trashInstaller] in
             let result = await cleanupVerifier.remove(item, matching: fingerprint, using: trashInstaller)
-            guard let self, !Task.isCancelled else { return }
-            self.cleanupChecks.removeValue(forKey: item.url)
+            guard let self else { return }
+            // A cancellation may race a completed move. Record the actual
+            // outcome without clearing a newer check for the same path.
+            if !Task.isCancelled { self.cleanupChecks.removeValue(forKey: item.url) }
             guard let result else {
+                guard !Task.isCancelled else { return }
                 self.addDiagnosticLog("Skipped cleanup of a changed app: \(item.url.lastPathComponent)")
                 self.scanWatchedFolder()
                 return
@@ -1118,7 +1121,7 @@ final class InstallStore: ObservableObject {
     }
 
     private func scheduleMetadataRefresh() {
-        guard metadataRefreshTask == nil else { return }
+        guard !isTerminating, metadataRefreshTask == nil else { return }
         metadataRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(50))
             guard let self, !Task.isCancelled else { return }
