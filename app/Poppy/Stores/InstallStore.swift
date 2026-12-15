@@ -295,7 +295,10 @@ final class InstallStore: ObservableObject {
     }
 
     func cleanup(_ item: InstallableItem) {
-        guard isCurrentItem(item), !isInstalling(item.url), !isQueuedToInstall(item.url) else { return }
+        guard isCurrentItem(item), !isInstalling(item.url),
+              !queuedJobs.contains(where: {
+                  $0.sourceURL == item.url && $0.sourceIdentity == item.snapshot.identity
+              }) else { return }
         // A menu may have been left open while this path was overwritten in place.
         guard InstallerFileSnapshot.read(at: item.url) == item.snapshot else {
             scanWatchedFolder()
