@@ -33,8 +33,8 @@ final class InstallStore: ObservableObject {
     private var zipInstallableCache = [URL: ZipInstallableCacheEntry]()
     private var zipInspections = [URL: ZipInspection]()
     private var metadataRefreshTask: Task<Void, Never>?
-    private var appBundleSizeCache = [URL: AppBundleSizeCacheEntry]()
-    private var appBundleSizeTasks = Set<URL>()
+    private(set) var folderScan: Task<Void, Never>?
+    private var needsFolderScan = false
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
@@ -149,6 +149,10 @@ final class InstallStore: ObservableObject {
         }
         let wasWatching = isWatching
         stop()
+        cancelFolderScan()
+        discardMissingZipInspections(keeping: [])
+        installableItems = []
+        hiddenInstallableItems = []
         watchedFolderURL = folderURL
         defaults.set(folderURL.path, forKey: Self.watchedFolderPathKey)
         queuedJobs.removeAll()
@@ -184,6 +188,7 @@ final class InstallStore: ObservableObject {
     }
 
     func setInstallFolder(_ folderURL: URL) {
+        cancelFolderScan()
         installFolderURL = folderURL
         defaults.set(folderURL.path, forKey: Self.installFolderPathKey)
         if watchesInstallFolder {
@@ -196,11 +201,7 @@ final class InstallStore: ObservableObject {
     }
 
     private var watchesInstallFolder: Bool {
-        let watched = watchedFolderURL.resolvingSymlinksInPath()
-        let destination = installFolderURL.resolvingSymlinksInPath()
-        if watched == destination { return true }
-        guard let folder = InstallerFileSnapshot.read(at: watched) else { return false }
-        return folder.identity == InstallerFileSnapshot.read(at: destination)?.identity
+        InstallerInventory.sameDirectory(watchedFolderURL, installFolderURL)
     }
 
     func resetWatchedFolder() {
@@ -591,6 +592,9 @@ final class InstallStore: ObservableObject {
             // detection also supersedes a negative list result from an incomplete download.
             zipInspections.removeValue(forKey: sourceURL)?.task.cancel()
             zipInstallableCache[sourceURL] = ZipInstallableCacheEntry(fingerprint: snapshot, containsApp: true)
+        }
+        // A nested write or an empty file filling up may not change the parent directory.
+        if kind == .appBundle || !installableItems.contains(where: { $0.url == sourceURL && $0.snapshot == snapshot }) {
             scheduleMetadataRefresh()
         }
         queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
@@ -846,175 +850,85 @@ final class InstallStore: ObservableObject {
         defaults.set(hiddenInstallablePaths.sorted(), forKey: Self.hiddenInstallablePathsKey)
     }
 
+    private func cancelFolderScan() {
+        needsFolderScan = false
+        folderScan?.cancel()
+        folderScan = nil
+        metadataRefreshTask?.cancel()
+        metadataRefreshTask = nil
+    }
+
     private func scanWatchedFolder() {
-        guard
-            let urls = try? FileManager.default.contentsOfDirectory(
-                at: watchedFolderURL,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            )
-        else {
+        needsFolderScan = true
+        guard folderScan == nil else { return }
+        folderScan = Task { [weak self] in
+            while let self, self.needsFolderScan, !Task.isCancelled {
+                self.needsFolderScan = false
+                let history = self.records.compactMap { record -> InstallerInventory.Installation? in
+                    guard record.result == .success, let path = record.appURLString else { return nil }
+                    return .init(name: record.sourceName, key: record.sourceKey, date: record.date, path: path)
+                }
+                let inventory = await InstallerInventory.read(
+                    folder: self.watchedFolderURL, destination: self.installFolderURL, installations: history
+                )
+                guard !Task.isCancelled else { return }
+                // A refresh during the read can mean a source was moved, hidden
+                // or cleaned. Don't republish the stale version in between.
+                if !self.needsFolderScan {
+                    self.apply(inventory)
+                }
+            }
+            if !Task.isCancelled { self?.folderScan = nil }
+        }
+    }
+
+    private func apply(_ inventory: InstallerInventory?) {
+        guard let inventory else {
             discardMissingZipInspections(keeping: [])
-            installableItems = []
-            hiddenInstallableItems = []
+            if !installableItems.isEmpty { installableItems = [] }
+            if !hiddenInstallableItems.isEmpty { hiddenInstallableItems = [] }
             return
         }
 
-        let currentURLSet = Set(urls)
-        manualSelections = manualSelections.filter { currentURLSet.contains($0.key) }
+        let urls = Set(inventory.items.map(\.url))
+        discardMissingZipInspections(keeping: urls)
+        manualSelections = manualSelections.filter { urls.contains($0.key) }
         if !hiddenInstallablePaths.isEmpty {
             let watchedPath = watchedFolderURL.standardizedFileURL.path
-            let currentPaths = Set(urls.map { $0.standardizedFileURL.path })
-            // Only this folder was scanned. Keep hides for other folders, including subfolders.
             let stale = hiddenInstallablePaths.filter { path in
-                (path as NSString).deletingLastPathComponent == watchedPath && !currentPaths.contains(path)
+                (path as NSString).deletingLastPathComponent == watchedPath && !inventory.paths.contains(path)
             }
             if !stale.isEmpty {
                 hiddenInstallablePaths.subtract(stale)
                 saveHiddenInstallablePaths()
             }
         }
-        discardMissingZipInspections(keeping: currentURLSet)
-        appBundleSizeCache = appBundleSizeCache.filter { currentURLSet.contains($0.key) }
-        appBundleSizeTasks.formIntersection(currentURLSet)
 
-        let includeAppBundles = !watchesInstallFolder
-        let items: [InstallableItem] = urls
-            .filter { shouldShowInstallable($0, includeAppBundles: includeAppBundles) }
-            .sorted {
-                let lhsDate = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rhsDate = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return lhsDate > rhsDate
-            }
-            .compactMap { url in
-                guard let kind = InstallableKind(url: url),
-                      let snapshot = InstallerFileSnapshot.read(at: url), kind.accepts(snapshot) else { return nil }
-                let metadata = metadata(for: url, kind: kind)
-                return InstallableItem(
-                    url: url,
-                    snapshot: snapshot,
-                    kind: kind,
-                    status: status(for: url, snapshot: snapshot, kind: kind, installerDate: metadata.date),
-                    metadataDate: metadata.date,
-                    sizeBytes: metadata.sizeBytes
-                )
-            }
-
-        installableItems = items.filter { !isHiddenInstallable($0.url) }
-        hiddenInstallableItems = items.filter { isHiddenInstallable($0.url) }
-    }
-
-    private func metadata(for url: URL, kind: InstallableKind) -> (date: Date?, sizeBytes: Int64?) {
-        let values = try? url.resourceValues(forKeys: [
-            .addedToDirectoryDateKey,
-            .creationDateKey,
-            .contentModificationDateKey,
-            .fileSizeKey,
-            .totalFileSizeKey,
-            .totalFileAllocatedSizeKey
-        ])
-        let date = metadataDate(for: url, values: values)
-
-        guard kind == .appBundle else {
-            return (date, fileSize(from: values))
-        }
-
-        if let totalSize = fileSize(from: values) {
-            return (date, totalSize)
-        }
-
-        guard let fingerprint = appBundleFingerprint(for: url, values: values) else {
-            return (date, nil)
-        }
-
-        if let cachedEntry = appBundleSizeCache[url], cachedEntry.fingerprint == fingerprint {
-            return (date, cachedEntry.sizeBytes)
-        }
-
-        loadAppBundleSize(for: url, fingerprint: fingerprint)
-        return (date, nil)
-    }
-
-    private func metadataDate(for url: URL, values: URLResourceValues?) -> Date? {
-        if let date = values?.addedToDirectoryDate ?? values?.creationDate ?? values?.contentModificationDate {
-            return date
-        }
-
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return nil
-        }
-
-        return attributes[.creationDate] as? Date ?? attributes[.modificationDate] as? Date
-    }
-
-    private func fileSize(from values: URLResourceValues?) -> Int64? {
-        if let totalFileSize = values?.totalFileSize {
-            return Int64(totalFileSize)
-        }
-
-        if let totalFileAllocatedSize = values?.totalFileAllocatedSize {
-            return Int64(totalFileAllocatedSize)
-        }
-
-        return values?.fileSize.map(Int64.init)
-    }
-
-    private func appBundleFingerprint(for url: URL, values: URLResourceValues?) -> AppBundleSizeFingerprint? {
-        let contentModificationDate = values?.contentModificationDate
-            ?? ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)
-
-        guard contentModificationDate != nil else {
-            return nil
-        }
-
-        return AppBundleSizeFingerprint(contentModificationDate: contentModificationDate)
-    }
-
-    private func loadAppBundleSize(for url: URL, fingerprint: AppBundleSizeFingerprint) {
-        guard !appBundleSizeTasks.contains(url) else { return }
-        appBundleSizeTasks.insert(url)
-
-        Task { [weak self] in
-            let result: Result<Int64, Error>
-            do {
-                let shellResult = try await Shell.run("/usr/bin/du", arguments: ["-sk", url.path])
-                if shellResult.status == 0,
-                   let kilobytesText = shellResult.output.split(whereSeparator: \.isWhitespace).first,
-                   let kilobytes = Int64(kilobytesText) {
-                    result = .success(kilobytes * 1024)
-                } else {
-                    result = .failure(NSError(
-                        domain: "Poppy.AppBundleSize",
-                        code: Int(shellResult.status),
-                        userInfo: [NSLocalizedDescriptionKey: shellResult.error]
-                    ))
+        var visible = [InstallableItem]()
+        var hidden = [InstallableItem]()
+        for var item in inventory.items {
+            if item.kind == .zipArchive {
+                guard let cached = zipInstallableCache[item.url], cached.fingerprint == item.snapshot else {
+                    inspectZipForList(item.url, fingerprint: item.snapshot)
+                    continue
                 }
-            } catch {
-                result = .failure(error)
+                guard cached.containsApp else { continue }
             }
-
-            await MainActor.run {
-                guard let self else { return }
-                self.appBundleSizeTasks.remove(url)
-
-                guard self.appBundleFingerprint(for: url, values: nil) == fingerprint else {
-                    self.appBundleSizeCache.removeValue(forKey: url)
-                    self.scanWatchedFolder()
-                    return
-                }
-
-                switch result {
-                case .success(let sizeBytes):
-                    self.appBundleSizeCache[url] = AppBundleSizeCacheEntry(
-                        fingerprint: fingerprint,
-                        sizeBytes: sizeBytes
-                    )
-                    self.scanWatchedFolder()
-                case .failure(let error):
-                    self.addDiagnosticLog("App bundle size lookup failed for \(url.lastPathComponent): \(error.localizedDescription)")
-                }
+            // Progress can advance while the background snapshot is being built.
+            if let job = currentJob, job.sourceURL == item.url, job.sourceIdentity == item.snapshot.identity,
+               case .installing(let step) = job.state {
+                item.status = .installing(step, startedAt: job.startedAt)
+            } else if isQueuedToInstall(item.url) {
+                item.status = .installing("Waiting to install", startedAt: nil)
+            }
+            if isHiddenInstallable(item.url) {
+                hidden.append(item)
+            } else {
+                visible.append(item)
             }
         }
+        if installableItems != visible { installableItems = visible }
+        if hiddenInstallableItems != hidden { hiddenInstallableItems = hidden }
     }
 
     private func shouldShowInstallable(_ url: URL, includeAppBundles: Bool) -> Bool {
@@ -1101,72 +1015,12 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func status(
-        for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind, installerDate: Date?
-    ) -> InstallableItem.Status {
-        if let currentJob, currentJob.sourceIdentity == snapshot.identity,
-           currentJob.sourceURL == sourceURL, case .installing(let step) = currentJob.state {
-            return .installing(step, startedAt: currentJob.startedAt)
-        }
-
-        if isQueuedToInstall(sourceURL) {
-            return .installing("Waiting to install", startedAt: nil)
-        }
-
-        return installedStatus(for: sourceURL, snapshot: snapshot, kind: kind, installerDate: installerDate)
-    }
-
     private func isInstalling(_ sourceURL: URL) -> Bool {
         guard currentJob?.sourceURL == sourceURL else { return false }
         if case .installing = currentJob?.state {
             return true
         }
         return false
-    }
-
-    private func installedStatus(
-        for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind, installerDate: Date?
-    ) -> InstallableItem.Status {
-        let key = snapshot.historyKey(for: kind)
-        let sourceName = sourceURL.lastPathComponent
-        var hasHistory = false
-        for record in records where record.result == .success && record.sourceName == sourceName {
-            guard let appURL = record.appURL else { continue }
-            hasHistory = true
-            if record.sourceKey == key, AppBundleMetadata.executableURL(in: appURL) != nil {
-                return .installed(appURL: appURL, installedAt: record.date)
-            }
-        }
-        // A filename shared with an older download is not proof this one was installed.
-        // Legacy history remains visible, but must never authorize bulk cleanup.
-        guard !hasHistory, let installerDate else { return .ready }
-
-        for name in appNameCandidates(for: sourceURL, kind: kind) {
-            let appURL = installFolderURL.appendingPathComponent(name).appendingPathExtension("app")
-            guard let added = (try? appURL.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate,
-                  added > max(installerDate, snapshot.modificationDate),
-                  AppBundleMetadata.executableURL(in: appURL) != nil else { continue }
-            return .installed(appURL: appURL, installedAt: added)
-        }
-        return .ready
-    }
-
-    private func appNameCandidates(for sourceURL: URL, kind: InstallableKind) -> [String] {
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent
-        var candidates = [baseName]
-
-        if kind == .appBundle {
-            return candidates
-        }
-
-        if let range = baseName.range(of: #"[-_ ]\d"#, options: .regularExpression) {
-            let prefix = String(baseName[..<range.lowerBound])
-            if !prefix.isEmpty {
-                candidates.append(prefix)
-            }
-        }
-
-        return Array(Set(candidates))
     }
 
     private func simulatedAppName(for state: InstallJob.State) -> String? {
@@ -1187,13 +1041,4 @@ private struct ZipInspection {
 private struct ZipInstallableCacheEntry {
     let fingerprint: InstallerFileSnapshot
     let containsApp: Bool
-}
-
-private struct AppBundleSizeFingerprint: Equatable {
-    let contentModificationDate: Date?
-}
-
-private struct AppBundleSizeCacheEntry {
-    let fingerprint: AppBundleSizeFingerprint
-    let sizeBytes: Int64
 }
