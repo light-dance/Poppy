@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         let loginKey = LoginItemController.launchAtLoginKey
         updateLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
         panelController.bind(to: store)
-        store.start()
+        store.start(atLaunch: true)
         watcherRecovery = AppLifecycleController.observeWakeAndActivation(
             workspace: NSWorkspace.shared.notificationCenter,
             application: .default
