@@ -30,7 +30,7 @@ nonisolated struct DiskImageService: Sendable {
     private static let recoveryTimeout: Duration = .seconds(4)
     private static let detachTimeout: Duration = .seconds(7)
 
-    private let temporaryDirectory: URL
+    let temporaryDirectory: URL
     private let run: @Sendable ([String], Duration) async throws -> ShellResult
 
     init(
@@ -43,15 +43,16 @@ nonisolated struct DiskImageService: Sendable {
         self.run = run
     }
 
-    func attach(_ imageURL: URL) async throws -> Attachment {
+    /// hdiutil retains the path it originally mounted even after another
+    /// download replaces that path. It does not report the backing file ID.
+    func requiresPrivateCopy(of imageURL: URL) async throws -> Bool {
         try Task.checkCancellation()
-        // Reattaching an image can either reuse the user's mount or fail with
-        // "Resource busy". Neither case gives Poppy permission to eject it.
-        if let existing = try await attachedImage(at: imageURL, timeout: .seconds(15)) {
-            guard !existing.mountPoints.isEmpty else { throw InstallServiceError.noMountPoint }
-            return Attachment(mountPoints: existing.mountPoints, privateRoot: nil)
-        }
+        guard let existing = try await attachedImage(at: imageURL, timeout: .seconds(15)) else { return false }
+        guard !existing.mountPoints.isEmpty else { throw InstallServiceError.noMountPoint }
+        return true
+    }
 
+    func attach(_ imageURL: URL) async throws -> Attachment {
         try Task.checkCancellation()
         let root = temporaryDirectory.appendingPathComponent("Poppy-Mount-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(

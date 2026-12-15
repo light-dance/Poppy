@@ -128,7 +128,7 @@ struct InstallServiceTests {
         do {
             try await Task {
                 withUnsafeCurrentTask { $0?.cancel() }
-                try InstallService.copyBundle(at: source, to: interrupted)
+                try InstallService.copyItem(at: source, to: interrupted, recursive: true)
             }.value
             throw Failure(description: "Expected an interrupted copy")
         } catch is CancellationError {
@@ -137,7 +137,7 @@ struct InstallServiceTests {
         }
 
         let complete = root.appendingPathComponent("Complete.app")
-        try InstallService.copyBundle(at: source, to: complete)
+        try InstallService.copyItem(at: source, to: complete, recursive: true)
         var copied = Data(count: metadata.count)
         let count = copied.withUnsafeMutableBytes { getxattr(complete.path, attribute, $0.baseAddress, $0.count, 0, 0) }
         try expect(count == metadata.count && copied == metadata, "Lost extended attributes")
@@ -173,7 +173,7 @@ struct InstallServiceTests {
         // storage speed or whether the volume supports APFS clones.
         do {
             try await Task.detached {
-                try InstallService.copyBundle(at: source, to: destination) {
+                try InstallService.copyItem(at: source, to: destination, recursive: true) {
                     withUnsafeCurrentTask { $0?.cancel() }
                 }
             }.value

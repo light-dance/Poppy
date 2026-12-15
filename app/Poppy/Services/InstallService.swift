@@ -476,9 +476,30 @@ nonisolated final class InstallService: Sendable {
         await progress("Mounting disk image")
         let observation = ImageWriteObservation(source.url)
         try source.verify()
+        var privateCopy: TemporaryDirectory?
+        defer { privateCopy?.remove(using: clearTemporaryDirectory, warnings: &cleanupWarnings) }
         let attachment: DiskImageService.Attachment
         do {
-            attachment = try await diskImages.attach(source.url)
+            var imageURL = source.url
+            let pathAlreadyMounted = try await diskImages.requiresPrivateCopy(of: source.url)
+            try source.verify()
+            if pathAlreadyMounted {
+                // An existing mount can refer to an older download with this name.
+                // Mount the selected file independently, leaving that mount and
+                // the original download alone. Prefer a cheap APFS clone.
+                let folder = diskImages.temporaryDirectory
+                    .appendingPathComponent("Poppy-Image-\(UUID())", isDirectory: true)
+                try fileManager.createDirectory(
+                    at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                privateCopy = try TemporaryDirectory(folder)
+                imageURL = folder.appendingPathComponent("Installer.dmg", isDirectory: false)
+                try Self.copyItem(at: source.url, to: imageURL, recursive: false)
+                try source.verify()
+                guard let copy = InstallerFileSnapshot.read(at: imageURL), copy.isRegularFile,
+                      copy.size == source.snapshot.size else { throw InstallServiceError.missingFile(source.url) }
+            }
+            attachment = try await diskImages.attach(imageURL)
         } catch let failure as InstallCleanupFailure {
             throw failure
         } catch {
@@ -512,7 +533,7 @@ nonisolated final class InstallService: Sendable {
             result.warnings.append(warning)
             return (result, false)
         }
-        return (result, true)
+        return (result, privateCopy == nil)
     }
 
     private func installZipArchive(
@@ -622,7 +643,7 @@ nonisolated final class InstallService: Sendable {
                InstallerFileSnapshot.read(at: stagingDirectory)?.identity.device == device {
                 try fileManager.moveItem(at: sourceApp, to: stagedApp)
             } else {
-                try Self.copyBundle(at: sourceApp, to: stagedApp)
+                try Self.copyItem(at: sourceApp, to: stagedApp, recursive: true)
             }
         } catch is CancellationError {
             throw InstallServiceError.cancelled
@@ -727,7 +748,9 @@ nonisolated final class InstallService: Sendable {
     }
 
     /// Copy into a fresh staging path. The caller owns removal of a partial copy.
-    static func copyBundle(at source: URL, to destination: URL, didCopyFile: (@Sendable () -> Void)? = nil) throws {
+    static func copyItem(
+        at source: URL, to destination: URL, recursive: Bool, didCopyFile: (@Sendable () -> Void)? = nil
+    ) throws {
         guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
         defer { copyfile_state_free(state) }
 
@@ -746,7 +769,8 @@ nonisolated final class InstallService: Sendable {
 
         // Preserve permissions, ACLs and extended attributes (including quarantine).
         // Copy symlinks themselves and use APFS clones when available.
-        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+        if recursive { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
         let result: Int32
         if let didCopyFile {
             // The synchronous copy is the only place that can use the borrowed callback.

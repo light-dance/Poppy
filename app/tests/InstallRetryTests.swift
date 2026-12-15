@@ -70,6 +70,9 @@ private nonisolated final class RetryFixture: Clock, Sendable {
 
     func run(_ arguments: [String], timeout: Duration) throws -> ShellResult {
         guard let command = arguments.first else { throw Failure(description: "Missing image command") }
+        if command == "attach", [.settles, .inaccessibleThenReadable].contains(scenario) {
+            return try plist(["system-entities": [["mount-point": volume.path]]])
+        }
         if command == "info", [.slowFailure, .slowSuccess].contains(scenario) {
             return try plist(["images": []])
         }
