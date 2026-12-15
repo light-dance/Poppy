@@ -16,7 +16,8 @@ struct ChangingPromptTests {
             async let archives: Void = run("ZIP", checkArchive)
             async let bundles: Void = run("App", checkApp)
             async let nested: Void = run("Nested", checkNestedApp)
-            _ = try await (growing, queued, resumed, paused, switched, archives, bundles, nested)
+            async let resumeApps: Void = run("ResumedApps", checkResumedApps)
+            _ = try await (growing, queued, resumed, paused, switched, archives, bundles, nested, resumeApps)
         } catch {
             print(error)
             exit(1)
@@ -259,8 +260,8 @@ struct ChangingPromptTests {
         guard store.currentJob == nil else { throw Failure(description: "A ZIP without an app prompted") }
     }
 
-    private static func makeApp(in inbox: URL) throws -> URL {
-        let app = inbox.appendingPathComponent("Bundle.app", isDirectory: true)
+    private static func makeApp(in inbox: URL, named name: String = "Bundle") throws -> URL {
+        let app = inbox.appendingPathComponent(name + ".app", isDirectory: true)
         let executable = app.appendingPathComponent("Contents/MacOS/Bundle")
         try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": "Bundle"]
@@ -269,6 +270,32 @@ struct ChangingPromptTests {
         try Data("test fixture".utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         return app
+    }
+
+    private static func checkResumedApps(_ store: InstallStore, _ inbox: URL) async throws {
+        store.start()
+        let app = try makeApp(in: inbox)
+        let first = try await prompt(store, for: app)
+        let queued = try makeApp(in: inbox, named: "Queued")
+        try await wait("Missing queued app before pause") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Queued.app" }
+        }
+        store.stop()
+        try Data([1]).write(to: app.appendingPathComponent("Contents/Asset"))
+        guard first.hasCurrentVersion else { throw Failure(description: "The app root changed while paused") }
+        store.start()
+        await store.folderScan?.value
+        guard let promoted = store.currentJob, promoted.sourceURL.lastPathComponent == "Queued.app" else {
+            throw Failure(description: "Restart kept the old prompt for a nested change made while paused")
+        }
+
+        try Data([2]).write(to: queued.appendingPathComponent("Contents/Asset"))
+        _ = try await prompt(store, for: queued, replacing: promoted)
+        store.cancelCurrentInstall()
+        let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil, detections.count == 3 else {
+            throw Failure(description: "A nested edit made while paused prompted after resume")
+        }
     }
 
     private static func checkNestedApp(_ store: InstallStore, _ inbox: URL) async throws {

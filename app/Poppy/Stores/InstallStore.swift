@@ -33,6 +33,7 @@ final class InstallStore: ObservableObject {
     private var activeInstallTask: Task<Void, Never>?
     private var activeInstallJobID: UUID?
     private var watcher: DownloadsWatcher?
+    private var resumingBundleApprovals = Set<UUID>()
     private var manualSelections = [URL: InstallerFileSnapshot.Identity]()
     private var hiddenInstallablePaths: Set<String>
     private var legacyHiddenPaths: (folder: URL, paths: [String])?
@@ -140,14 +141,37 @@ final class InstallStore: ObservableObject {
         )
         watcher?.start()
         // A pending download otherwise looks like an ordinary startup file.
-        if let currentJob { monitorPendingApproval(currentJob) }
-        for job in queuedJobs { monitorPendingApproval(job) }
+        if let currentJob { monitorPendingApproval(currentJob, resuming: true) }
+        for job in queuedJobs { monitorPendingApproval(job, resuming: true) }
         isWatching = true
     }
 
-    private func monitorPendingApproval(_ job: InstallJob) {
+    private func monitorPendingApproval(_ job: InstallJob, resuming: Bool = false) {
         guard job.monitorsSourceChanges, job.state == .awaitingApproval, let version = job.sourceVersion else { return }
+        if resuming && job.kind == .appBundle {
+            // The root alone cannot tell us if the bundle changed while paused.
+            // Use the first inventory already in flight to establish the baseline.
+            resumingBundleApprovals.insert(job.id)
+            return
+        }
         watcher?.monitorPendingApproval(at: job.sourceURL, version: version)
+    }
+
+    private func resumeBundleApprovals(using inventory: InstallerInventory) {
+        guard !resumingBundleApprovals.isEmpty else { return }
+        defer { resumingBundleApprovals.removeAll() }
+        var versions = [URL: InstallerVersion]()
+        for item in inventory.items where item.kind == .appBundle {
+            versions[item.url] = InstallerVersion(file: item.snapshot, contents: item.bundleFingerprint)
+        }
+        func stale(_ job: InstallJob) -> Bool {
+            guard resumingBundleApprovals.contains(job.id), job.state == .awaitingApproval else { return false }
+            guard versions[job.sourceURL] == job.sourceVersion else { return true }
+            monitorPendingApproval(job)
+            return false
+        }
+        queuedJobs.removeAll { stale($0) }
+        if let currentJob, stale(currentJob) { advanceToNextJob() }
     }
 
     func reconcileWatcherAfterWake() {
@@ -158,6 +182,7 @@ final class InstallStore: ObservableObject {
         addDiagnosticLog("Stopping watcher")
         watcher?.stop()
         watcher = nil
+        resumingBundleApprovals.removeAll()
         manualSelections.removeAll()
         isWatching = false
     }
@@ -1283,6 +1308,7 @@ final class InstallStore: ObservableObject {
             return
         }
 
+        resumeBundleApprovals(using: inventory)
         if !needsFolderScan {
             let urls = Set(inventory.items.map(\.url))
             discardMissingZipInspections(keeping: urls)
