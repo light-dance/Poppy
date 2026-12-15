@@ -81,6 +81,26 @@ struct ZipArchiveInspectorTests {
         try (Data([0x50, 0x4b, 0x05, 0x06]) + Data(repeating: 0, count: 18)).write(to: empty)
         try await expectEntry(nil, in: empty, root: root)
 
+        // FAT can preserve every stat field when a preallocated archive is filled in place.
+        // Verify the fallback against the original snapshot, without relying on a timestamp.
+        let paused = root.appendingPathComponent("Paused.zip")
+        let complete = try Data(contentsOf: literal)
+        try Data(repeating: 0, count: complete.count).write(to: paused)
+        let original = InstallerFileSnapshot.read(at: paused)!
+        let before = await ZipArchiveInspector.footer(at: paused, matching: original)
+        let writer = try FileHandle(forWritingTo: paused)
+        try writer.write(contentsOf: complete)
+        try writer.close()
+        let after = await ZipArchiveInspector.footer(at: paused, matching: original)
+        guard let before, let after, before != after, after == complete.suffix(512) else {
+            throw Failure(description: "Missed resumed ZIP content with unchanged size and identity")
+        }
+        let link = root.appendingPathComponent("Link.zip")
+        try files.createSymbolicLink(at: link, withDestinationURL: paused)
+        guard await ZipArchiveInspector.footer(at: link, matching: original) == nil else {
+            throw Failure(description: "Followed a symlink while checking a stalled ZIP")
+        }
+
         // A partial download with complete local entries still lacks a valid central directory.
         let truncated = root.appendingPathComponent("Partial.zip")
         try Data(contentsOf: literal).dropLast(12).write(to: truncated)

@@ -110,7 +110,7 @@ nonisolated struct InstallerInventory: Sendable {
             let date = (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate
                 ?? snapshot.identity.creationDate
             let status = installedStatus(
-                for: url, snapshot: snapshot, kind: kind, installerDate: date,
+                for: url, snapshot: snapshot, kind: kind, bundle: bundle, installerDate: date,
                 history: history[url.lastPathComponent] ?? [], destination: destination
             )
             items.append(InstallableItem(
@@ -127,17 +127,25 @@ nonisolated struct InstallerInventory: Sendable {
 
     private static func installedStatus(
         for sourceURL: URL, snapshot: InstallerFileSnapshot, kind: InstallableKind,
-        installerDate: Date, history: [Installation], destination: URL
+        bundle: AppBundleFingerprint?, installerDate: Date, history: [Installation], destination: URL
     ) -> InstallableItem.Status {
         if !history.isEmpty {
             // Older rows have no key. Preserve them in history without marking
             // a new download with the same name as safe for cleanup.
-            let key = snapshot.historyKey(for: kind)
-            for record in history where record.key == key && record.path.hasPrefix("/") {
+            let key = snapshot.historyKey(for: kind, contents: bundle)
+            let legacyKey = kind == .appBundle ? snapshot.historyKey(for: kind) : nil
+            for record in history where record.key == key || (legacyKey != nil && record.key == legacyKey) {
+                guard record.path.hasPrefix("/") else { continue }
                 let app = URL(fileURLWithPath: record.path, isDirectory: true)
-                if validApplication(at: app) != nil {
-                    return .installed(appURL: app, installedAt: record.date)
+                guard validApplication(at: app) != nil else { continue }
+                if record.key != key {
+                    // A directory-only key cannot vouch for the contents. Only
+                    // preserve its cleanup action for an exact copy of the app.
+                    guard let bundle, !Task.isCancelled,
+                          FileManager.default.contentsEqual(atPath: sourceURL.path, andPath: app.path),
+                          (try? AppBundleFingerprint.read(at: sourceURL)) == bundle else { continue }
                 }
+                return .installed(appURL: app, installedAt: record.date)
             }
             return .ready
         }
