@@ -449,6 +449,20 @@ final class DownloadsWatcher {
         let changed = firstComparison ? unchanged != current.count : current != previous
         var resumed = false
         for (url, stalled) in stalledDownloads {
+            // A live watch already knows which version triggered the prompt.
+            // Keep that comparison across temporary lookup failures.
+            if scan.unreadable.contains(url), stalled.reason != .unfinished { continue }
+            if stalled.reason == .waitingForAccess {
+                // Only an unreadable restart needs a new baseline.
+                if current[url] == stalled.file {
+                    stalledDownloads[url]?.reason = .pendingApproval
+                } else {
+                    stalledDownloads.removeValue(forKey: url)
+                }
+                previous[url] = current[url]
+                resumed = true
+                continue
+            }
             if current[url] != stalled.file {
                 // A read already in flight when a prompt arrived may contain an older sample.
                 if stalled.reason == .pendingApproval && needsRescan { continue }
@@ -569,7 +583,7 @@ final class DownloadsWatcher {
         let file: InstallerFileSnapshot
         let components: [PendingComponent]
         let archiveFooter: Data?
-        enum Reason { case unfinished, pendingApproval, invalidated }
+        enum Reason { case unfinished, pendingApproval, waitingForAccess, invalidated }
         var reason: Reason
 
         var incompleteApp: Bool { file.isDirectory && reason == .unfinished }
@@ -581,8 +595,11 @@ final class DownloadsWatcher {
 
     // A paused write can look complete until after the prompt appears. Check only the
     // specific version awaiting a decision, never a startup file or a declined installer.
-    func monitorPendingApproval(at url: URL, file: InstallerFileSnapshot) {
-        watchForResume(url, file: file, components: [], archiveFooter: nil, reason: .pendingApproval)
+    func monitorPendingApproval(at url: URL, file: InstallerFileSnapshot, waitingForAccess: Bool = false) {
+        watchForResume(
+            url, file: file, components: [], archiveFooter: nil,
+            reason: waitingForAccess ? .waitingForAccess : .pendingApproval
+        )
     }
 
     func stopMonitoringApproval(at url: URL, matching identity: InstallerFileSnapshot.Identity? = nil) {
@@ -657,7 +674,10 @@ final class DownloadsWatcher {
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
             guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
-            if InstallerFileSnapshot.read(at: url) != stalled.file {
+            let current: InstallerFileSnapshot?
+            do { current = try InstallerFileSnapshot.readIfPresent(at: url) }
+            catch { continue }
+            if stalled.reason == .waitingForAccess || current != stalled.file {
                 needsScan = true
             } else if stalled.incompleteApp,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||
