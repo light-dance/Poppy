@@ -186,7 +186,12 @@ struct ChangingPromptTests {
         try Data("test fixture".utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let first = try await prompt(store, for: app)
+        // Adding an immediate child updates the app directory the watcher samples.
         try Data([3]).write(to: app.appendingPathComponent("Added"))
+        guard let original = first.sourceVersion?.file, let changed = InstallerFileSnapshot.read(at: app),
+              changed.identity == original.identity, changed != original else {
+            throw Failure(description: "Expected a changed app root with the same identity")
+        }
         store.reconcileWatcherAfterWake()
         let second = try await prompt(store, for: app, replacing: first)
         guard first.sourceVersion?.contents != second.sourceVersion?.contents else {
