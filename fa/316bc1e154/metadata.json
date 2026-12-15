@@ -1,0 +1,42 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "fa316bc1e154",
+  "strategy": "manual-commit",
+  "branch": "feat/refresh-changing-prompts",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/DownloadsWatcher.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/ChangingPromptTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/fa/316bc1e154/0/metadata.json",
+      "transcript": "/fa/316bc1e154/0/full.jsonl",
+      "compact_transcript": "/fa/316bc1e154/0/transcript.jsonl",
+      "content_hash": "/fa/316bc1e154/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 2766,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 657849,
+    "output_tokens": 269,
+    "api_call_count": 4
+  },
+  "redaction": {
+    "replacements": 2981,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 2981,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
