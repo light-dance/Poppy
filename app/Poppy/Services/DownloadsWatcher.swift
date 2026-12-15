@@ -7,7 +7,7 @@ final class DownloadsWatcher {
     private let onDetected: @MainActor (URL) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
-    private var initialInodes: [String: ino_t]?
+    private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var stalledDownloads = [URL: InstallerFileSnapshot]()
@@ -63,7 +63,7 @@ final class DownloadsWatcher {
         stalledCheck?.cancel()
         stalledCheck = nil
         stalledDownloads.removeAll()
-        initialInodes = nil
+        initialIdentities = nil
         knownInstallables.removeAll()
     }
 
@@ -97,13 +97,13 @@ final class DownloadsWatcher {
         self.source = source
         source.resume()
 
-        guard let existing = initialInstallerInodes() else {
+        guard let existing = initialInstallerIdentities() else {
             source.cancel()
             self.source = nil
             return false
         }
-        if initialInodes == nil {
-            initialInodes = existing
+        if initialIdentities == nil {
+            initialIdentities = existing
             onLog("Seeded \(existing.count) existing installable file(s)")
         } else {
             onLog("Reconnected watcher for \(downloadsURL.path)")
@@ -111,12 +111,13 @@ final class DownloadsWatcher {
         return true
     }
 
-    /// Establish the startup boundary before returning from start(). Directory entries already
-    /// include inode numbers, so the main thread needs no per-file URL creation or metadata reads.
-    private func initialInstallerInodes() -> [String: ino_t]? {
+    /// Establish the startup boundary before returning from start(). Only read metadata for
+    /// installer names. A replacement can reuse the inode of a file removed just after startup.
+    private func initialInstallerIdentities() -> [String: InstallerFileSnapshot.Identity]? {
         guard let directory = opendir(downloadsURL.path) else { return nil }
         defer { closedir(directory) }
-        var result = [String: ino_t]()
+        let descriptor = dirfd(directory)
+        var result = [String: InstallerFileSnapshot.Identity]()
         while true {
             errno = 0
             guard let entry = readdir(directory) else { return errno == 0 ? result : nil }
@@ -129,19 +130,20 @@ final class DownloadsWatcher {
                   let kind = InstallableKind(pathExtension: String(name[name.index(after: dot)...])) else { continue }
             let type = entry.pointee.d_type
             guard type == DT_UNKNOWN || type == (kind == .appBundle ? DT_DIR : DT_REG) else { continue }
-            result[name] = entry.pointee.d_ino
+            guard let file = InstallerFileSnapshot.read(name, relativeTo: descriptor), kind.accepts(file) else { continue }
+            result[name] = file.identity
         }
     }
 
     private func reconnect() {
         // A temporary outage is different from the first observation of a folder. Keep only
         // entries already handled, so arrivals during the gap and unfinished downloads are checked.
-        var handled = initialInodes ?? [:]
+        var handled = initialIdentities ?? [:]
         for (url, file) in knownInstallables where readinessTasks[url] == nil && stalledDownloads[url] == nil {
-            handled[url.lastPathComponent] = file.identity.inode
+            handled[url.lastPathComponent] = file.identity
         }
         stop()
-        initialInodes = handled
+        initialIdentities = handled
         if !startDirectoryEvents() {
             scheduleReconnect()
         }
@@ -197,13 +199,12 @@ final class DownloadsWatcher {
     private func scanForReadyInstallables(_ current: [URL: InstallerFileSnapshot]) {
         var previous = knownInstallables
         knownInstallables = current
-        if let initialInodes {
-            self.initialInodes = nil
+        if let initialIdentities {
+            self.initialIdentities = nil
             previous = current.filter { url, file in
-                guard let inode = initialInodes[url.lastPathComponent] else { return false }
-                return inode == 0 || inode == file.identity.inode
+                initialIdentities[url.lastPathComponent] == file.identity
             }
-            guard previous.count != current.count || previous.count != initialInodes.count else { return }
+            guard previous.count != current.count || previous.count != initialIdentities.count else { return }
         } else if current == previous {
             return
         }
