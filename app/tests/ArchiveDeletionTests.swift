@@ -11,10 +11,12 @@ struct ArchiveDeletionTests {
         case diskImage, zip, retry, manual, installNow, optOut, nextPrompt, redisplayed
         case switchFolder, changed, rewritten, replaced, declined, held
         case destinationAuto, destinationManual, roundTrip, linked, linkedAuto, cancelledBeforeRoundTrip
-        case replacementHide, replacedHidden, deleteHidden
+        case replacementHide, replacedHidden, deleteHidden, superseded, hiddenAgain
+        case deleteAfterTimer, deleteAfterManual, deleteViaLink
 
-        var replacesSource: Bool { self == .replacementHide || self == .replacedHidden }
-        var startsHidden: Bool { self == .replacedHidden || self == .deleteHidden }
+        var replacesSource: Bool { self == .replacementHide || self == .replacedHidden || changesCheck }
+        var startsHidden: Bool { self == .replacedHidden || self == .deleteHidden || changesCheck }
+        var changesCheck: Bool { self == .superseded || self == .hiddenAgain }
     }
 
     static func main() async {
@@ -68,7 +70,12 @@ struct ArchiveDeletionTests {
         let moved = root.appendingPathComponent("Removed-\(scenario)")
         let store = InstallStore(defaults: defaults, modelContext: nil, installer: installer) { url in
             if scenario.replacesSource { try FileManager.default.moveItem(at: url, to: moved) }
-            attempts.withLock { $0.append(url) }
+            let count = attempts.withLock {
+                $0.append(url)
+                return $0.count
+            }
+            // A manual action can cancel verification, so another Delete may be a fresh request.
+            guard count == 1 else { throw CocoaError(.fileWriteNoPermission) }
             // Only the main actor can release the move. A synchronous Trash times out.
             guard release.wait(timeout: .now() + 6) == .success else {
                 blocked.withLock { $0 = true }
@@ -77,7 +84,7 @@ struct ArchiveDeletionTests {
             switch scenario {
             case .diskImage, .zip, .destinationAuto, .destinationManual, .roundTrip, .linked, .linkedAuto, .deleteHidden:
                 try FileManager.default.moveItem(at: url, to: moved)
-            case .replacementHide, .replacedHidden: break
+            case .replacementHide, .replacedHidden, .superseded, .hiddenAgain: break
             default: throw CocoaError(.fileWriteNoPermission)
             }
         }
@@ -127,6 +134,36 @@ struct ArchiveDeletionTests {
                 throw Failure(description: "An old approval outlived deletion for \(scenario)")
             }
             return
+        case .superseded, .hiddenAgain:
+            // The old hidden item has moved, but its success has not reached the store.
+            try Data([5]).write(to: target)
+            store.setWatchedFolder(folder)
+            await store.folderScan?.value
+            guard let new = store.hiddenInstallableItems.first(where: { $0.url == item.url }), new.id != item.id else {
+                throw Failure(description: "Missing replacement with an inherited hide")
+            }
+            if scenario == .superseded {
+                guard let next = store.cleanup(new), next != deletion else {
+                    throw Failure(description: "A new Delete did not supersede the old check")
+                }
+                next.cancel()
+                release.signal()
+                await next.value
+            } else {
+                store.unhide(new)
+                await store.folderScan?.value
+                store.handleDetectedInstallable(new.url, inspected: new.snapshot)
+                store.hide(new)
+                release.signal()
+            }
+            await deletion.value
+            store.setWatchedFolder(folder)
+            await store.folderScan?.value
+            let rows = scenario == .hiddenAgain ? store.hiddenInstallableItems : store.readyItems
+            guard deletion.isCancelled, store.records.first?.result == .success, rows.contains(new) else {
+                throw Failure(description: "An old move lost the correct Hide state for \(scenario)")
+            }
+            return
         case .replacementHide, .replacedHidden, .deleteHidden:
             if scenario.replacesSource {
                 // An intervening read may already have pruned the original hide.
@@ -155,10 +192,36 @@ struct ArchiveDeletionTests {
             return
         default: break
         }
+        let selected: InstallableItem
+        if scenario == .deleteViaLink {
+            let link = root.appendingPathComponent("Delete alias", isDirectory: true)
+            try files.createSymbolicLink(at: link, withDestinationURL: folder)
+            store.setWatchedFolder(link)
+            await store.folderScan?.value
+            guard let linked = store.readyItems.first(where: { $0.snapshot == item.snapshot }) else {
+                throw Failure(description: "Missing linked row")
+            }
+            selected = linked
+        } else {
+            selected = item
+        }
         // A delayed watcher detection may arrive after Delete was clicked.
-        store.handleDetectedInstallable(item.url, inspected: item.snapshot, approvalBehavior: .autoInstall(afterSeconds: 1))
-        guard let original = store.currentJob, !deletion.isCancelled else {
+        store.handleDetectedInstallable(
+            selected.url, inspected: item.snapshot, approvalBehavior: .autoInstall(afterSeconds: 1)
+        )
+        guard let original = store.currentJob, deletion.isCancelled == (scenario == .deleteViaLink) else {
             throw Failure(description: "A late detection cancelled deletion or lost the prompt")
+        }
+        if scenario == .deleteAfterTimer || scenario == .deleteAfterManual || scenario == .deleteViaLink {
+            store.approveCurrentInstall(automatically: scenario != .deleteAfterManual)
+            guard let next = store.cleanup(selected) else { throw Failure(description: "Second Delete was rejected") }
+            release.signal()
+            await deletion.value
+            await next.value
+            guard store.currentJob == original, reads.withLock({ $0 }) == 0, store.records.first?.result == .failed else {
+                throw Failure(description: "A failed Delete replayed the earlier approval for \(scenario)")
+            }
+            return
         }
         let fromRow = scenario == .installNow || scenario == .declined || scenario == .cancelledBeforeRoundTrip
         if fromRow {
@@ -290,7 +353,15 @@ struct ArchiveDeletionTests {
         }
         store.unhide(item)
         await store.folderScan?.value
-        await store.cleanup(item)?.value
+        guard let deletion = store.cleanup(item) else { throw Failure(description: "No second deletion") }
+        store.handleDetectedInstallable(item.url, approvalBehavior: .autoInstall(afterSeconds: 1))
+        let pending = store.currentJob
+        store.approveCurrentInstall(automatically: true)
+        guard store.cleanup(item) == deletion else { throw Failure(description: "A repeated Delete ran twice") }
+        await deletion.value
+        guard pending?.state == .awaitingApproval, store.currentJob == pending else {
+            throw Failure(description: "A busy timeout replayed the countdown preceding a second Delete")
+        }
         guard held.withLock({ $0 }), store.records.first?.result == .failed,
               store.records.first?.detail.contains("busy") == true, store.readyItems.contains(item) else {
             throw Failure(description: "Busy-file timeout deleted the archive or removed its row")
