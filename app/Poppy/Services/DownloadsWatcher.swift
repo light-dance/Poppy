@@ -13,7 +13,7 @@ final class DownloadsWatcher {
     private let onLog: @MainActor (String) -> Void
 
     private enum InitialIdentity: Equatable {
-        case known(InstallerFileSnapshot.Identity)
+        case known(InstallerFileSnapshot)
         case unreadable
     }
 
@@ -228,7 +228,7 @@ final class DownloadsWatcher {
             do {
                 guard let file = try InstallerFileSnapshot.readIfPresent(name, relativeTo: descriptor),
                       kind.accepts(file) else { continue }
-                result[name] = .known(file.identity)
+                result[name] = .known(file)
             } catch {
                 // Without an identity, even a same-name replacement before the first successful
                 // scan is ambiguous. Never auto-install a name we already saw at startup.
@@ -243,7 +243,7 @@ final class DownloadsWatcher {
         let pending = stalledDownloads.filter { $0.value.reason != .unfinished }
         var handled = initialIdentities ?? [:]
         for (url, file) in knownInstallables where !isUnfinished(url) {
-            handled[url.lastPathComponent] = .known(file.identity)
+            handled[url.lastPathComponent] = .known(file)
         }
         stop()
         initialIdentities = handled
@@ -380,23 +380,24 @@ final class DownloadsWatcher {
             if let original = baseline[name] {
                 retained[name] = original
             } else if let known = previous[url], !isUnfinished(url) {
-                retained[name] = .known(known.identity)
+                retained[name] = .known(known)
             }
         }
         initialIdentities = retained.isEmpty ? nil : retained
 
         let firstComparison = previous.isEmpty
-        var matched = 0
+        var unchanged = 0
         if !baseline.isEmpty {
             for (url, file) in current {
                 guard let original = baseline[url.lastPathComponent] else { continue }
-                if original == .unreadable || original == .known(file.identity) {
-                    previous[url] = file
-                    matched += 1
-                }
+                if case .known(let initial) = original, initial.identity != file.identity { continue }
+                // Same-file writes between startup and registration must refresh the list.
+                // Only a new identity is eligible for an install prompt.
+                previous[url] = file
+                if original == .known(file) { unchanged += 1 }
             }
         }
-        let changed = firstComparison ? matched != current.count : current != previous
+        let changed = firstComparison ? unchanged != current.count : current != previous
         var resumed = false
         for (url, stalled) in stalledDownloads {
             if current[url] != stalled.file {
@@ -413,7 +414,7 @@ final class DownloadsWatcher {
             }
         }
         updateStalledChecks()
-        guard reconnected || accessChanged || changed || resumed || matched + retained.count != baseline.count else { return }
+        guard reconnected || accessChanged || changed || resumed || unchanged + retained.count != baseline.count else { return }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {

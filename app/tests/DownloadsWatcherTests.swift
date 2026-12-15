@@ -23,6 +23,7 @@ struct DownloadsWatcherTests {
 
         try checkFileSnapshots(in: root)
         checkStalledSchedule(in: root)
+        async let startup: Void = checkStartupGrowth(in: root)
         async let freshDownload: Void = checkNewStall(in: root)
         async let wake: Void = checkWakeReconciliation(in: root)
         async let inaccessible: Void = checkUnreadableReconnect(in: root)
@@ -33,6 +34,7 @@ struct DownloadsWatcherTests {
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
+        try await startup
         try await freshDownload
         try await wake
         try await inaccessible
@@ -462,6 +464,36 @@ struct DownloadsWatcherTests {
         try Data([4, 5, 6]).write(to: disk, options: .atomic)
         let replaced = InstallerFileSnapshot.read(at: cached)!
         precondition(written.identity != replaced.identity && written.size == replaced.size)
+    }
+
+    private static func checkStartupGrowth(in root: URL) async throws {
+        let folder = root.appendingPathComponent("Startup growth", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let empty = folder.appendingPathComponent("Empty.dmg")
+        let partial = folder.appendingPathComponent("Partial.dmg")
+        try Data().write(to: empty)
+        try Data([1]).write(to: partial)
+        var detected: [String] = []
+        var changes = 0
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onChanged: { changes += 1 }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Do not yield before both writes. They are part of the first registered scan.
+        for url in [empty, partial] {
+            let original = InstallerFileSnapshot.read(at: url)!
+            try Data([1, 2, 3]).write(to: url)
+            precondition(InstallerFileSnapshot.read(at: url)?.identity == original.identity)
+        }
+        try await eventually("Growth before watcher registration left stale list metadata") { changes == 1 }
+        watcher.reconcileAfterWake()
+        try Data([4]).write(to: folder.appendingPathComponent("New.dmg"))
+        try await eventually("Missed a later download after a startup refresh") { detected.contains("New.dmg") }
+        precondition(detected == ["New.dmg"] && changes == 2, "Startup growth caused a prompt or redundant refresh")
     }
 
     private static func checkStartupAndBatch(in root: URL) async throws {
