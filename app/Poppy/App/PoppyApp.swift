@@ -368,7 +368,7 @@ private struct PoppyScenes: Scene {
                 ForEach(store.readyItems) { item in
                     Menu {
                         Button {
-                            store.installNow(item)
+                            store.performReadyMenuAction(for: item, store.installNow)
                         } label: {
                             Label("Install", systemImage: "arrow.down.app")
                         }
@@ -376,19 +376,21 @@ private struct PoppyScenes: Scene {
                         Divider()
 
                         Button {
-                            store.hide(item)
+                            store.performReadyMenuAction(for: item, store.hide)
                         } label: {
                             Label("Hide", systemImage: "eye.slash")
                         }
 
                         Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([item.url])
+                            store.performReadyMenuAction(for: item) {
+                                NSWorkspace.shared.activateFileViewerSelecting([$0.url])
+                            }
                         } label: {
                             Label("Show in Finder", systemImage: "finder")
                         }
 
                         Button(role: .destructive) {
-                            store.cleanup(item)
+                            store.performReadyMenuAction(for: item) { store.cleanup($0) }
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
