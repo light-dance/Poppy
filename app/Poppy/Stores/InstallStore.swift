@@ -44,6 +44,7 @@ final class InstallStore: ObservableObject {
     private var cleanupChecks = [URL: (fingerprint: AppBundleFingerprint, task: Task<Void, Never>)]()
     private var discardCurrentRead = false
     private let maxInstallReadinessStableRetries = 5
+    private let readinessClock: any Clock<Duration>
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
     private let installer: InstallService
@@ -76,6 +77,7 @@ final class InstallStore: ObservableObject {
         defaults: UserDefaults,
         modelContext: ModelContext?,
         installer: InstallService = InstallService(),
+        readinessClock: any Clock<Duration> = ContinuousClock(),
         trashInstaller: @escaping @Sendable (URL) throws -> Void = {
             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
         }
@@ -83,6 +85,7 @@ final class InstallStore: ObservableObject {
         self.defaults = defaults
         self.modelContext = modelContext
         self.installer = installer
+        self.readinessClock = readinessClock
         self.trashInstaller = trashInstaller
 
         if let storedPath = defaults.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
@@ -528,7 +531,8 @@ final class InstallStore: ObservableObject {
                 let result = try await installWithReadinessRetries(
                     job: installingJob,
                     installDirectory: installDirectory,
-                    deleteAfterInstall: deleteAfterInstall
+                    deleteAfterInstall: deleteAfterInstall,
+                    clock: readinessClock
                 )
                 // A successful update replaces the destination directory we last inspected.
                 applicationIdentities[.init(path: result.appURL.path, bundleIdentifier: result.bundleIdentifier)] = nil
@@ -611,19 +615,29 @@ final class InstallStore: ObservableObject {
         return false
     }
 
-    private func installWithReadinessRetries(
+    private func installWithReadinessRetries<C: Clock<Duration>>(
         job: InstallJob,
         installDirectory: URL,
-        deleteAfterInstall: Bool
+        deleteAfterInstall: Bool,
+        clock: C
     ) async throws -> InstallResult {
-        var lastObservedSize = fileSize(for: job.sourceURL)
-        var stableFailureCount = 0
+        // Bound the start of another attempt, never an install already in progress.
+        // The first attempt counts toward the window, including time spent mounting.
+        let retryDeadline = clock.now.advanced(by: .seconds(60))
+        var retriesRemaining = maxInstallReadinessStableRetries
         var expectedVersion = job.sourceVersion
+
+        func checkDeadline(_ instant: C.Instant, cause: Error) throws {
+            if instant >= retryDeadline {
+                addDiagnosticLog("Install retry window expired for \(job.sourceURL.lastPathComponent)")
+                throw cause
+            }
+        }
 
         while true {
             do {
                 try checkCancellation()
-                guard job.hasCurrentSource else { throw InstallServiceError.missingFile(job.sourceURL) }
+                _ = try currentSnapshot(for: job)
                 return try await installer.install(
                     sourceURL: job.sourceURL,
                     kind: job.kind,
@@ -642,26 +656,55 @@ final class InstallStore: ObservableObject {
 
                 // After a real read attempt an incomplete download can grow.
                 // Every subsequent attempt must still have the original identity.
-                expectedVersion = nil
                 try checkCancellation()
-                addDiagnosticLog("Install read failed for \(job.sourceURL.lastPathComponent): \(error.localizedDescription)")
-                updateJob(job.id, state: .installing("Installer may still be downloading. Retrying in 1s"))
-                try await Task.sleep(for: .seconds(1))
-                try checkCancellation()
-
-                let currentSize = fileSize(for: job.sourceURL)
-                if currentSize != lastObservedSize {
-                    stableFailureCount = 0
-                    addDiagnosticLog("Installer size changed; continuing retries for \(job.sourceURL.lastPathComponent)")
-                    updateJob(job.id, state: .installing("Download is still changing. Retrying install"))
-                } else {
-                    stableFailureCount += 1
-                    guard stableFailureCount <= maxInstallReadinessStableRetries else {
-                        addDiagnosticLog("Installer size stayed stable after retries; surfacing error for \(job.sourceURL.lastPathComponent)")
-                        throw error
+                guard retriesRemaining > 0 else {
+                    addDiagnosticLog("Install retry limit reached for \(job.sourceURL.lastPathComponent)")
+                    throw error
+                }
+                try checkDeadline(clock.now, cause: error)
+                var unreadable = 0
+                func sample() throws -> InstallerFileSnapshot? {
+                    do {
+                        let snapshot = try currentSnapshot(for: job)
+                        unreadable = 0
+                        return snapshot
+                    } catch let issue as POSIXError {
+                        // A permissions or I/O error cannot establish that the file went away.
+                        unreadable += 1
+                        guard unreadable <= maxInstallReadinessStableRetries else { throw issue }
+                        addDiagnosticLog("Cannot read \(job.sourceURL.lastPathComponent): \(issue.localizedDescription)")
+                        return nil
                     }
                 }
-                lastObservedSize = currentSize
+                var previous = try sample()
+                addDiagnosticLog("Install read failed for \(job.sourceURL.lastPathComponent): \(error.localizedDescription)")
+                updateJob(job.id, state: .installing("Installer may still be downloading. Retrying in 1s"))
+
+                // Poll metadata until the same download has settled. Changes must
+                // neither trigger an expensive mount nor replenish the retry budget.
+                var reportedChange = false
+                while true {
+                    let wake = clock.now.advanced(by: .seconds(1))
+                    try checkDeadline(wake, cause: error)
+                    try await clock.sleep(until: wake, tolerance: nil)
+                    try checkCancellation()
+                    try checkDeadline(clock.now, cause: error)
+                    guard let current = try sample() else {
+                        previous = nil
+                        continue
+                    }
+                    if current == previous {
+                        expectedVersion = InstallerVersion(file: current, contents: nil)
+                        break
+                    }
+                    previous = current
+                    if !reportedChange {
+                        reportedChange = true
+                        addDiagnosticLog("Waiting for the download to settle: \(job.sourceURL.lastPathComponent)")
+                        updateJob(job.id, state: .installing("Download is still changing. Retrying install"))
+                    }
+                }
+                retriesRemaining -= 1
             }
         }
     }
@@ -933,8 +976,12 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func fileSize(for url: URL) -> Int64? {
-        InstallerFileSnapshot.read(at: url)?.size
+    private func currentSnapshot(for job: InstallJob) throws -> InstallerFileSnapshot {
+        guard let file = try InstallerFileSnapshot.readIfPresent(at: job.sourceURL),
+              file.identity == job.sourceIdentity, job.kind.accepts(file) else {
+            throw InstallServiceError.missingFile(job.sourceURL)
+        }
+        return file
     }
 
     private func checkCancellation() throws {
