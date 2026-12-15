@@ -10,7 +10,8 @@ final class DownloadsWatcher {
     private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
-    private var stalledDownloads = [URL: InstallerFileSnapshot]()
+    private var stalledDownloads = [URL: StalledDownload]()
+    private var stalledSchedule = StalledSchedule()
     private var stalledCheck: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var needsRescan = false
@@ -194,7 +195,7 @@ final class DownloadsWatcher {
         }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
-        for (url, stalled) in stalledDownloads where current[url] != stalled {
+        for (url, stalled) in stalledDownloads where current[url] != stalled.file {
             stalledDownloads.removeValue(forKey: url)
             // A resumed download usually keeps the same inode. Check readiness again.
             previous.removeValue(forKey: url)
@@ -216,46 +217,78 @@ final class DownloadsWatcher {
         }
     }
 
-    /// Directory events do not report in-place writes. After two failed reads, use one low-frequency
-    /// metadata check for all stalled files. No open file handles or repeated archive inspections.
-    private func watchForResume(_ url: URL, file: InstallerFileSnapshot) {
-        stalledDownloads[url] = file
-        guard stalledCheck == nil else { return }
+    /// One timer checks pending apps every two seconds. Keep the regular-file checks and
+    /// complete bundle validation on their slower schedule even when many apps are pending.
+    struct StalledSchedule {
+        private(set) var delay = 2
+        private var fileInterval = 2
+        private var remaining = 2
+        var checksAllFiles: Bool { delay >= remaining }
+
+        mutating func advance(needsScan: Bool, pendingApps: Bool) {
+            if needsScan {
+                self = Self()
+                return
+            }
+            remaining -= delay
+            if remaining <= 0 {
+                fileInterval = min(fileInterval * 2, 15)
+                remaining = fileInterval
+            }
+            delay = pendingApps ? min(remaining, 2) : remaining
+        }
+    }
+
+    private struct StalledDownload: Equatable, Sendable {
+        let file: InstallerFileSnapshot
+        let components: [PendingComponent]
+    }
+
+    private func watchForResume(_ url: URL, file: InstallerFileSnapshot, components: [PendingComponent]) {
+        stalledDownloads[url] = StalledDownload(file: file, components: components)
+        guard stalledCheck == nil || (file.isDirectory && stalledSchedule.delay > 2) else { return }
+        stalledCheck?.cancel()
+        stalledSchedule = StalledSchedule()
         stalledCheck = Task { [weak self] in
-            var delay = 2
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(500))
+            while !Task.isCancelled, let schedule = self?.stalledSchedule {
+                try? await Task.sleep(for: .seconds(schedule.delay), tolerance: .milliseconds(250))
                 guard !Task.isCancelled, let files = self?.stalledDownloads, !files.isEmpty else { return }
-                let updates = await Self.stalledFileUpdates(files)
+                let updates = await Self.stalledFileUpdates(files, checkAll: schedule.checksAllFiles)
                 guard !Task.isCancelled, let self else { return }
                 if updates.needsScan {
                     self.scheduleScan()
                 }
                 // A newly executable file deep inside an app does not touch the app directory.
                 for url in updates.readyApps where self.stalledDownloads[url] == files[url] {
-                    guard let file = self.stalledDownloads.removeValue(forKey: url) else { continue }
-                    self.waitUntilReady(url, identity: file.identity)
+                    guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
+                    self.waitUntilReady(url, identity: stalled.file.identity)
                 }
                 if self.stalledDownloads.isEmpty {
                     self.stalledCheck = nil
                     return
                 }
-                delay = updates.needsScan ? 2 : min(delay * 2, 15)
+                self.stalledSchedule.advance(
+                    needsScan: updates.needsScan,
+                    pendingApps: self.stalledDownloads.values.contains { $0.file.isDirectory }
+                )
             }
         }
     }
 
     @concurrent
     private nonisolated static func stalledFileUpdates(
-        _ files: [URL: InstallerFileSnapshot]
+        _ files: [URL: StalledDownload], checkAll: Bool
     ) async -> (needsScan: Bool, readyApps: [URL]) {
         var needsScan = false
         var readyApps: [URL] = []
-        for (url, file) in files {
+        for (url, stalled) in files {
             guard !Task.isCancelled else { break }
-            if InstallerFileSnapshot.read(at: url) != file {
+            guard checkAll || stalled.file.isDirectory else { continue }
+            if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
-            } else if file.isDirectory, AppBundleMetadata.executableURL(in: url) != nil {
+            } else if stalled.file.isDirectory,
+                      stalled.components.contains(where: { $0.changed }) ||
+                      (checkAll && AppBundleMetadata.executableURL(in: url) != nil) {
                 readyApps.append(url)
             }
         }
@@ -280,7 +313,9 @@ final class DownloadsWatcher {
             }
             while self != nil, !Task.isCancelled {
                 if failures >= 2, let sample = previous, sample.file.isRegularFile || !sample.isReady {
-                    self?.watchForResume(url, file: sample.file)
+                    let components = sample.file.isDirectory ? await PendingComponent.observe(in: url) : []
+                    guard !Task.isCancelled else { return }
+                    self?.watchForResume(url, file: sample.file, components: components)
                     return
                 }
                 let delay: Duration = failures == 0 ? .milliseconds(750) : .seconds(min(failures, 2))
@@ -367,6 +402,25 @@ final class DownloadsWatcher {
             result[url] = file
         }
         return result
+    }
+}
+
+/// Observe only the manifest and expected executable between full checks. A changed probe
+/// merely restarts readiness validation, including containment and complete bundle scans.
+private nonisolated struct PendingComponent: Equatable, Sendable {
+    let url: URL
+    let file: InstallerFileSnapshot?
+
+    var changed: Bool { InstallerFileSnapshot.read(at: url) != file }
+
+    @concurrent
+    static func observe(in app: URL) async -> [Self] {
+        let paths = ["Contents/Info.plist", "Info.plist", "Resources/Info.plist", "Support Files/Info.plist"]
+        var urls = paths.map { app.appendingPathComponent($0, isDirectory: false) }
+        if let executable = AppBundleMetadata.expectedExecutableURL(in: app) {
+            urls.append(executable)
+        }
+        return urls.map { Self(url: $0, file: InstallerFileSnapshot.read(at: $0)) }
     }
 }
 

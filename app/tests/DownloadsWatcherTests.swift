@@ -22,6 +22,7 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
+        checkStalledSchedule()
         try await checkStartupAndBatch(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
@@ -69,6 +70,24 @@ struct DownloadsWatcherTests {
         try await Task.sleep(for: .milliseconds(1_200))
         precondition(log.count == stoppedCount, "A stopped watcher retried a stale ZIP")
         precondition(detected == ["New.dmg", "After move.dmg"])
+    }
+
+    private static func checkStalledSchedule() {
+        var files = DownloadsWatcher.StalledSchedule()
+        var mixed = DownloadsWatcher.StalledSchedule()
+        // Pending apps should not force expensive checks on unrelated, idle archives.
+        for _ in 0..<8 {
+            var elapsed = 0
+            while true {
+                precondition((1...2).contains(mixed.delay), "A delayed executable inherited the file backoff")
+                elapsed += mixed.delay
+                let checksFiles = mixed.checksAllFiles
+                mixed.advance(needsScan: false, pendingApps: true)
+                if checksFiles { break }
+            }
+            precondition(elapsed == files.delay, "A pending app changed the archive retry interval")
+            files.advance(needsScan: false, pendingApps: false)
+        }
     }
 
     private static func checkFileSnapshots(in root: URL) throws {
