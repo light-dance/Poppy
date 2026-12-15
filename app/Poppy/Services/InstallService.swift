@@ -109,6 +109,7 @@ nonisolated struct InstallResult: Sendable {
     var sourceCleanup: SourceCleanup = .kept
     var sourceKey: String?
     var bundleIdentifier: String? { installedCopy?.bundleIdentifier }
+    var installedIdentity: InstallerFileSnapshot.Identity? { installedCopy?.identity }
     fileprivate var installedCopy: InstalledCopy?
     fileprivate var installedContents: AppBundleFingerprint?
     fileprivate var previousVersion: PreviousVersion?
