@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         userDriverDelegate: nil
     )
     private var aboutWindowController: NSWindowController?
-    private var debugMenuShortcutMonitor: Any?
+    private var shortcutMonitor: Any?
     private var watcherRecovery: AnyCancellable?
 
     @Published private(set) var launchAtLogin = false
@@ -41,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
         lifecycle.applicationDidFinishLaunching()
-        installDebugMenuShortcutMonitor()
+        installShortcutMonitor()
 
         // The main window may be restored late or recreated while watching is paused.
         let defaults = UserDefaults.standard
@@ -64,8 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         watcherRecovery?.cancel()
-        if let debugMenuShortcutMonitor {
-            NSEvent.removeMonitor(debugMenuShortcutMonitor)
+        if let shortcutMonitor {
+            NSEvent.removeMonitor(shortcutMonitor)
         }
     }
 
@@ -143,20 +143,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func installDebugMenuShortcutMonitor() {
-        debugMenuShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // Command-Shift-period belongs to the folder picker while it is open.
-            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option, .function])
-            guard let self, modifiers == [.command, .shift],
-                  event.characters(byApplyingModifiers: []) == ".",
-                  NSApp.modalWindow == nil, !(event.window is NSSavePanel), !(NSApp.keyWindow is NSSavePanel)
-            else { return event }
+    fileprivate func toggleWatching() {
+        store.isWatching ? store.stop() : store.start()
+    }
 
-            if !event.isARepeat {
-                self.toggleDebugMenu()
+    private func installShortcutMonitor() {
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.modifierFlags.contains(.command) else { return event }
+
+            // AppKit can otherwise route Command-Option-W to Close All before
+            // SwiftUI's File command. Leave the panel's own shortcuts intact.
+            let handled = AppShortcut.handle(
+                unmodifiedKey: event.characters(byApplyingModifiers: []),
+                modifiers: event.modifierFlags,
+                isRepeat: event.isARepeat,
+                inDialog: NSApp.modalWindow != nil || Self.isDialog(event.window) || Self.isDialog(NSApp.keyWindow)
+            ) { shortcut in
+                switch shortcut {
+                case .toggleWatching: self.toggleWatching()
+                case .toggleDebugMenu: self.toggleDebugMenu()
+                }
             }
-            return nil
+            return handled ? nil : event
         }
+    }
+
+    private static func isDialog(_ window: NSWindow?) -> Bool {
+        window is NSSavePanel || window?.isSheet == true || window?.attachedSheet != nil
     }
 
     private func toggleDebugMenu() {
@@ -240,7 +253,7 @@ private struct PoppyScenes: Scene {
             }
             CommandGroup(replacing: .newItem) {
                 Button(store.isWatching ? "Pause Watching" : "Start Watching") {
-                    store.isWatching ? store.stop() : store.start()
+                    appDelegate.toggleWatching()
                 }
                 .keyboardShortcut("w", modifiers: [.command, .option])
 
