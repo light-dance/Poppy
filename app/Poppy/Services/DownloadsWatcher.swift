@@ -410,12 +410,14 @@ final class DownloadsWatcher {
                 if stalled.reason == .waitingForAccess {
                     // Use the first readable version as the baseline. Keep monitoring
                     // unchanged prompts and let the store discard stale decisions.
+                    previous[url] = current[url]
                     if current[url] == stalled.file {
+                        // A readable app root does not establish that its contents are unchanged.
+                        guard stalled.version.contents == nil else { continue }
                         stalledDownloads[url]?.reason = .pendingApproval
                     } else {
                         stalledDownloads.removeValue(forKey: url)
                     }
-                    previous[url] = current[url]
                     resumed = true
                     continue
                 }
@@ -559,6 +561,11 @@ final class DownloadsWatcher {
         )
     }
 
+    func isVerifyingBundle(at url: URL, version: InstallerVersion) -> Bool {
+        guard version.contents != nil, let stalled = stalledDownloads[url] else { return false }
+        return stalled.reason == .waitingForAccess && stalled.version == version
+    }
+
     func stopMonitoringApproval(at url: URL, matching identity: InstallerFileSnapshot.Identity? = nil) {
         guard let stalled = stalledDownloads[url], stalled.reason != .unfinished,
               identity == nil || stalled.file.identity == identity else { return }
@@ -604,14 +611,23 @@ final class DownloadsWatcher {
                 if updates.needsScan {
                     self.scheduleScan()
                 }
+                var restored = false
+                for url in updates.verified where self.stalledDownloads[url] == files[url] {
+                    self.stalledDownloads[url]?.reason = .pendingApproval
+                    restored = true
+                }
+                if restored { self.onChanged() }
+                guard !Task.isCancelled else { return }
                 // A completed executable or archive can leave the outer file metadata unchanged.
                 for url in updates.resumed where self.stalledDownloads[url] == files[url] {
                     guard let stalled = self.stalledDownloads.removeValue(forKey: url) else { continue }
-                    if stalled.reason == .pendingApproval {
+                    if stalled.reason == .pendingApproval || stalled.reason == .waitingForAccess {
                         // A removed executable may keep this app incomplete indefinitely.
                         // Retire its old prompt before waiting for a settled replacement.
                         self.onPendingBundleChange(url, stalled.version)
                         guard !Task.isCancelled else { return }
+                        // The first readable version after a pause is a baseline, never a new arrival.
+                        if stalled.reason == .waitingForAccess { continue }
                     }
                     self.waitUntilReady(url, identity: stalled.file.identity)
                 }
@@ -631,16 +647,23 @@ final class DownloadsWatcher {
     @concurrent
     private nonisolated static func stalledFileUpdates(
         _ files: [URL: StalledDownload], check: StalledSchedule.Check
-    ) async -> (needsScan: Bool, resumed: [URL]) {
+    ) async -> (needsScan: Bool, resumed: [URL], verified: [URL]) {
         var needsScan = false
         var resumed: [URL] = []
+        var verified: [URL] = []
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
             guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
             if stalled.reason == .waitingForAccess {
                 do {
-                    _ = try InstallerFileSnapshot.readIfPresent(at: url)
-                    needsScan = true
+                    let file = try InstallerFileSnapshot.readIfPresent(at: url)
+                    if file == stalled.file, let expected = stalled.version.contents {
+                        guard let current = await AppBundleActivity.shared.fingerprint(at: url) else { continue }
+                        if current == expected { verified.append(url) }
+                        else { resumed.append(url) }
+                    } else {
+                        needsScan = true
+                    }
                 } catch { continue }
             } else if InstallerFileSnapshot.read(at: url) != stalled.file {
                 needsScan = true
@@ -659,7 +682,7 @@ final class DownloadsWatcher {
                 resumed.append(url)
             }
         }
-        return (needsScan, resumed)
+        return (needsScan, resumed, verified)
     }
 
     private func waitUntilReady(_ url: URL, identity: InstallerFileSnapshot.Identity) {

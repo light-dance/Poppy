@@ -162,7 +162,13 @@ final class InstallStore: ObservableObject {
         }
         func stale(_ job: InstallJob) -> Bool {
             guard resumingBundleApprovals.contains(job.id), job.state == .awaitingApproval else { return false }
-            guard versions[job.sourceURL] == job.sourceVersion else { return true }
+            guard let version = versions[job.sourceURL] else {
+                // An unreadable nested directory can omit a bundle from the inventory.
+                // Recheck just this app until its version can be confirmed.
+                monitorPendingApproval(job, waitingForAccess: true)
+                return false
+            }
+            guard version == job.sourceVersion else { return true }
             monitorPendingApproval(job)
             return false
         }
@@ -942,7 +948,11 @@ final class InstallStore: ObservableObject {
 
     private func pendingVersion(of job: InstallJob) -> PendingVersion {
         do {
-            if let file = job.sourceVersion?.file, try InstallerFileSnapshot.readIfPresent(at: job.sourceURL) == file {
+            if let version = job.sourceVersion, try InstallerFileSnapshot.readIfPresent(at: job.sourceURL) == version.file {
+                if resumingBundleApprovals.contains(job.id)
+                    || watcher?.isVerifyingBundle(at: job.sourceURL, version: version) == true {
+                    return .unavailable
+                }
                 return .current
             }
         } catch {

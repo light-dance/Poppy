@@ -18,7 +18,8 @@ struct ChangingPromptTests {
             async let bundles: Void = run("App", checkApp)
             async let nested: Void = run("Nested", checkNestedApp)
             async let resumeApps: Void = run("ResumedApps", checkResumedApps)
-            _ = try await (growing, queued, resumed, paused, restricted, switched, archives, bundles, nested, resumeApps)
+            async let access: Void = run("AppAccess", checkUnreadableApp)
+            _ = try await (growing, queued, resumed, paused, restricted, switched, archives, bundles, nested, resumeApps, access)
         } catch {
             print(error)
             exit(1)
@@ -326,6 +327,57 @@ struct ChangingPromptTests {
         return app
     }
 
+    private static func checkUnreadableApp(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        store.start()
+        let app = try makeApp(in: inbox)
+        let nested = app.appendingPathComponent("Contents/Assets", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        let original = try await prompt(store, for: app)
+        for directory in [inbox, nested] {
+            store.stop()
+            let rootBlocked = directory == inbox
+            try files.setAttributes([.posixPermissions: rootBlocked ? 0o400 : 0o000], ofItemAtPath: directory.path)
+            defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+            guard original.hasCurrentVersion != rootBlocked, (try? AppBundleFingerprint.read(at: app)) == nil else {
+                throw Failure(description: "Expected an inaccessible app or nested folder")
+            }
+            store.start()
+            await store.folderScan?.value
+            guard store.currentJob == original else {
+                throw Failure(description: "A failed inventory dropped the pending app")
+            }
+            store.approveCurrentInstall()
+            guard store.currentJob == original else {
+                throw Failure(description: "Allowed approval before the bundle could be verified")
+            }
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            if rootBlocked {
+                store.reconcileWatcherAfterWake()
+                try await wait("The pending app did not recover access") { store.readyItems.count == 1 }
+                guard store.currentJob == original else {
+                    throw Failure(description: "An unchanged restored app received another approval")
+                }
+            } else {
+                try Data([3]).write(to: nested.appendingPathComponent("New"))
+            }
+        }
+
+        // The second outage changed nested metadata. Recover the row, but
+        // never treat that paused change as a new download.
+        try await wait("The changed original was not retired after access returned") {
+            store.currentJob == nil && store.readyItems.count == 1
+        }
+        let next = inbox.appendingPathComponent("Next.dmg")
+        try Data([1]).write(to: next)
+        _ = try await prompt(store, for: next)
+        store.cancelCurrentInstall()
+        let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil && detections.count == 2 else {
+            throw Failure(description: "A changed app prompted after losing access during resume")
+        }
+    }
+
     private static func checkResumedApps(_ store: InstallStore, _ inbox: URL) async throws {
         store.start()
         let app = try makeApp(in: inbox)
@@ -338,6 +390,11 @@ struct ChangingPromptTests {
         try Data([1]).write(to: app.appendingPathComponent("Contents/Asset"))
         guard first.hasCurrentVersion else { throw Failure(description: "The app root changed while paused") }
         store.start()
+        // A held action can arrive before the background inventory gets a turn.
+        store.approveCurrentInstall()
+        guard store.currentJob == first, store.records.isEmpty else {
+            throw Failure(description: "Approved an app before verifying the resumed inventory")
+        }
         await store.folderScan?.value
         guard let promoted = store.currentJob, promoted.sourceURL.lastPathComponent == "Queued.app" else {
             throw Failure(description: "Restart kept the old prompt for a nested change made while paused")
