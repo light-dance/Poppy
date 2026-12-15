@@ -342,14 +342,17 @@ nonisolated final class InstallService: Sendable {
     }
 
     /// Copy into a fresh staging path. The caller owns removal of a partial copy.
-    static func copyBundle(at source: URL, to destination: URL) throws {
+    static func copyBundle(at source: URL, to destination: URL, didCopyFile: (@Sendable () -> Void)? = nil) throws {
         guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
         defer { copyfile_state_free(state) }
 
         // copyfile calls back synchronously for each entry and for writes when
         // cloning isn't possible. Continuing after a write error would retry it.
-        let callback: copyfile_callback_t = { _, stage, _, _, _, _ in
-            stage == COPYFILE_ERR || Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
+        let callback: copyfile_callback_t = { kind, stage, _, _, _, context in
+            if kind == COPYFILE_RECURSE_FILE, stage == COPYFILE_FINISH, let context {
+                context.assumingMemoryBound(to: (@Sendable () -> Void).self).pointee()
+            }
+            return stage == COPYFILE_ERR || Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
         }
         let pointer = unsafeBitCast(callback, to: UnsafeRawPointer.self)
         guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), pointer) == 0 else {
@@ -359,7 +362,18 @@ nonisolated final class InstallService: Sendable {
         // Preserve permissions, ACLs and extended attributes (including quarantine).
         // Copy symlinks themselves and use APFS clones when available.
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
-        let result = copyfile(source.path, destination.path, state, flags)
+        let result: Int32
+        if let didCopyFile {
+            // The synchronous copy is the only place that can use the borrowed callback.
+            result = try withUnsafePointer(to: didCopyFile) { context in
+                guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), context) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                return copyfile(source.path, destination.path, state, flags)
+            }
+        } else {
+            result = copyfile(source.path, destination.path, state, flags)
+        }
         let failure = errno
         try Task.checkCancellation()
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }

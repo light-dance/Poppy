@@ -61,6 +61,7 @@ struct InstallServiceTests {
 
         try await testStaging(in: root)
         try await testCancellableCopy(in: root)
+        try await testMidCopyCancellation(in: root)
         try await testInvalidBundles(in: root)
         try await testZip(in: root)
         try await testOverlappingFolders(in: root)
@@ -137,6 +138,33 @@ struct InstallServiceTests {
         } catch InstallServiceError.copyFailed {
             try expect(try files.contentsOfDirectory(atPath: directory.path).isEmpty, "Left a partial app")
             try expect(files.fileExists(atPath: source.path), "Lost the original download")
+        }
+    }
+
+    private static func testMidCopyCancellation(in root: URL) async throws {
+        let source = root.appendingPathComponent("SeveralFiles.app", isDirectory: true)
+        let destination = root.appendingPathComponent("PartialCopy.app", isDirectory: true)
+        try files.createDirectory(at: source, withIntermediateDirectories: false)
+        let names = ["one", "two", "three", "four"]
+        for name in names {
+            try Data(name.utf8).write(to: source.appendingPathComponent(name))
+        }
+
+        // Cancel after the first completed file, regardless of directory order,
+        // storage speed or whether the volume supports APFS clones.
+        do {
+            try await Task.detached {
+                try InstallService.copyBundle(at: source, to: destination) {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }.value
+            throw Failure(description: "Expected cancellation during a running copy")
+        } catch is CancellationError {
+            let copied = try files.contentsOfDirectory(atPath: destination.path)
+            try expect(copied.count == 1, "Expected exactly one completed file, found \(copied.count)")
+            let bytes = try Data(contentsOf: destination.appendingPathComponent(copied[0]))
+            try expect(bytes == Data(copied[0].utf8), "The first copied file was incomplete")
+            try expect(try files.contentsOfDirectory(atPath: source.path).sorted() == names.sorted(), "Source changed")
         }
     }
 
