@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "4d6dd02b116f",
+  "strategy": "manual-commit",
+  "branch": "feat/bind-installer-row-actions",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/4d/6dd02b116f/0/metadata.json",
+      "transcript": "/4d/6dd02b116f/0/full.jsonl",
+      "compact_transcript": "/4d/6dd02b116f/0/transcript.jsonl",
+      "content_hash": "/4d/6dd02b116f/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 2669,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1792087,
+    "output_tokens": 697,
+    "api_call_count": 9
+  },
+  "redaction": {
+    "replacements": 3257,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 3257,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
