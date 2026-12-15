@@ -1,0 +1,43 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "aef04df01eea",
+  "strategy": "manual-commit",
+  "branch": "feat/verify-prompted-file-versions",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Models/InstallJob.swift",
+    "app/Poppy/Services/DownloadsWatcher.swift",
+    "app/Poppy/Services/InstallService.swift",
+    "app/Poppy/Stores/InstallStore.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/ae/f04df01eea/0/metadata.json",
+      "transcript": "/ae/f04df01eea/0/full.jsonl",
+      "compact_transcript": "/ae/f04df01eea/0/transcript.jsonl",
+      "content_hash": "/ae/f04df01eea/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 7285,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2398490,
+    "output_tokens": 2073,
+    "api_call_count": 11
+  },
+  "redaction": {
+    "replacements": 2048,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 2048,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
