@@ -3,12 +3,14 @@ import Foundation
 
 /// A short-lived comparison of the files inside a bundle. Reading metadata avoids
 /// loading the app's payload or keeping a separate URL and snapshot for every file.
+/// Each entry is observed independently. An external writer can still race the
+/// scan or change a file between verification and replacement.
 nonisolated struct AppBundleFingerprint: Equatable, Sendable {
     private var count = 0
     private var sum = 0
     private var xor = 0
 
-    static func read(at url: URL) throws -> Self {
+    static func read(at url: URL, didReadEntry: ((Int) -> Void)? = nil) throws -> Self {
         try Task.checkCancellation()
         var path = url.path
         while path.hasSuffix("/") && path != "/" { path.removeLast() }
@@ -27,6 +29,7 @@ nonisolated struct AppBundleFingerprint: Equatable, Sendable {
         defer { fts_close(tree) }
 
         var result = Self()
+        var rootDevice: dev_t?
         while true {
             try Task.checkCancellation()
             errno = 0
@@ -43,6 +46,11 @@ nonisolated struct AppBundleFingerprint: Equatable, Sendable {
                 // Incomplete walks cannot establish that a bundle is unchanged.
                 throw failure
             }
+            // FTS_XDEV reports a nested mount point but skips everything under
+            // it. Such a partial walk cannot verify the contents of this app.
+            if entry.fts_level == 0 { rootDevice = attributes.st_dev }
+            guard attributes.st_dev == rootDevice else { throw failure }
+
             let length = Int(entry.fts_namelen)
             let name = path.advanced(by: Int(entry.fts_pathlen) - length)
             var hash = Hasher()
@@ -64,6 +72,7 @@ nonisolated struct AppBundleFingerprint: Equatable, Sendable {
             result.count += 1
             result.sum &+= value
             result.xor ^= value
+            didReadEntry?(result.count)
         }
     }
 }

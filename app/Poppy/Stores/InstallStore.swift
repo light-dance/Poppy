@@ -30,8 +30,8 @@ final class InstallStore: ObservableObject {
     private var watcher: DownloadsWatcher?
     private var hiddenInstallablePaths: Set<String>
     private var zipInstallableCache = [URL: ZipInstallableCacheEntry]()
-    private var zipInspectionTasks = Set<URL>()
-    private var zipRetryStates = [URL: ZipRetryState]()
+    private var zipInspections = [URL: ZipInspection]()
+    private var metadataRefreshTask: Task<Void, Never>?
     private var appBundleSizeCache = [URL: AppBundleSizeCacheEntry]()
     private var appBundleSizeTasks = Set<URL>()
     private let maxInstallReadinessStableRetries = 5
@@ -94,10 +94,11 @@ final class InstallStore: ObservableObject {
         scanWatchedFolder()
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
-            onDetected: { [weak self] sourceURL in
+            onDetected: { [weak self] sourceURL, snapshot in
                 guard let self else { return }
                 self.handleDetectedInstallable(
                     sourceURL,
+                    inspected: snapshot,
                     approvalBehavior: self.detectedInstallApprovalBehavior
                 )
             },
@@ -424,7 +425,10 @@ final class InstallStore: ObservableObject {
                 for warning in result.warnings {
                     addDiagnosticLog("Install warning for \(appName): \(warning)")
                 }
-                updateJob(jobID, appName: appName, state: .installed(appURL: result.appURL))
+                updateJob(
+                    jobID, appName: appName,
+                    state: .installed(appURL: result.appURL, cleanup: result.sourceCleanup)
+                )
                 addRecord(
                     appName: appName,
                     sourceName: job.sourceURL.lastPathComponent,
@@ -557,19 +561,29 @@ final class InstallStore: ObservableObject {
     }
 
     func openInstalledApp() {
-        guard case .installed(let appURL) = currentJob?.state else { return }
+        guard case .installed(let appURL, _) = currentJob?.state else { return }
         NSWorkspace.shared.open(appURL)
         advanceToNextJob()
     }
 
-    private func handleDetectedInstallable(
+    func handleDetectedInstallable(
         _ sourceURL: URL,
+        inspected: InstallerFileSnapshot? = nil,
         approvalBehavior: InstallJob.ApprovalBehavior = .manual
     ) {
         guard !isHiddenInstallable(sourceURL),
               let kind = InstallableKind(url: sourceURL),
               kind != .appBundle || !watchesInstallFolder,
-              let snapshot = InstallerFileSnapshot.read(at: sourceURL), kind.accepts(snapshot) else { return }
+              let snapshot = InstallerFileSnapshot.read(at: sourceURL), kind.accepts(snapshot),
+              inspected == nil || inspected == snapshot else { return }
+        if kind == .zipArchive, let inspected {
+            // The watcher has already inspected the current archive. Its successful
+            // detection also supersedes a negative list result from an incomplete download.
+            zipInspections.removeValue(forKey: sourceURL)?.task.cancel()
+            zipInstallableCache[sourceURL] = ZipInstallableCacheEntry(fingerprint: inspected, containsApp: true)
+        } else if kind == .zipArchive {
+            guard let cached = zipInstallableCache[sourceURL], cached.fingerprint == snapshot, cached.containsApp else { return }
+        }
         queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceIdentity != snapshot.identity }
         if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
            currentJob.sourceIdentity != snapshot.identity {
@@ -715,8 +729,8 @@ final class InstallStore: ObservableObject {
         }
     }
 
-    private func fileSize(for url: URL) -> Int? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+    private func fileSize(for url: URL) -> Int64? {
+        InstallerFileSnapshot.read(at: url)?.size
     }
 
     private func checkCancellation() throws {
@@ -815,6 +829,7 @@ final class InstallStore: ObservableObject {
                 options: [.skipsHiddenFiles]
             )
         else {
+            discardMissingZipInspections(keeping: [])
             installableItems = []
             hiddenInstallableItems = []
             return
@@ -833,9 +848,7 @@ final class InstallStore: ObservableObject {
                 saveHiddenInstallablePaths()
             }
         }
-        zipInstallableCache = zipInstallableCache.filter { currentURLSet.contains($0.key) }
-        zipInspectionTasks.formIntersection(currentURLSet)
-        zipRetryStates = zipRetryStates.filter { currentURLSet.contains($0.key) }
+        discardMissingZipInspections(keeping: currentURLSet)
         appBundleSizeCache = appBundleSizeCache.filter { currentURLSet.contains($0.key) }
         appBundleSizeTasks.formIntersection(currentURLSet)
 
@@ -983,102 +996,83 @@ final class InstallStore: ObservableObject {
         if kind == .appBundle { return includeAppBundles }
         guard kind == .zipArchive else { return true }
 
-        guard let fingerprint = zipFingerprint(for: url) else {
-            return false
+        guard let fingerprint = InstallerFileSnapshot.read(at: url) else { return false }
+        if let cached = zipInstallableCache[url], cached.fingerprint == fingerprint {
+            return cached.containsApp
         }
-
-        if let cachedEntry = zipInstallableCache[url], cachedEntry.fingerprint == fingerprint {
-            return cachedEntry.containsApp
-        }
-
         inspectZipForList(url, fingerprint: fingerprint)
         return false
     }
 
-    private func inspectZipForList(_ url: URL, fingerprint: ZipFileFingerprint) {
-        guard !zipInspectionTasks.contains(url) else { return }
-        zipInspectionTasks.insert(url)
-
-        Task { [weak self] in
-            let result: Result<String?, Error>
-            do {
-                result = .success(try await ZipArchiveInspector.findAppEntry(in: url))
-            } catch {
-                result = .failure(error)
-            }
-
-            await MainActor.run {
-                guard let self else { return }
-                self.zipInspectionTasks.remove(url)
-
-                guard self.zipFingerprint(for: url) == fingerprint else {
-                    self.zipInstallableCache.removeValue(forKey: url)
-                    self.zipRetryStates.removeValue(forKey: url)
-                    self.scanWatchedFolder()
-                    return
-                }
-
-                switch result {
-                case .success(let appEntry):
-                    self.zipRetryStates.removeValue(forKey: url)
-                    self.addDiagnosticLog(
-                        appEntry == nil
-                            ? "List zip ignored because no app was found: \(url.lastPathComponent)"
-                            : "List zip contains an app: \(url.lastPathComponent)"
-                    )
-                    self.zipInstallableCache[url] = ZipInstallableCacheEntry(
-                        fingerprint: fingerprint,
-                        containsApp: appEntry != nil
-                    )
-                    self.scanWatchedFolder()
-                case .failure:
-                    self.addDiagnosticLog("List zip inspection failed for \(url.lastPathComponent)")
-                    self.scheduleZipListInspectionRetry(for: url, fingerprint: fingerprint)
-                }
-            }
+    private func discardMissingZipInspections(keeping urls: Set<URL>) {
+        zipInstallableCache = zipInstallableCache.filter { urls.contains($0.key) }
+        for (url, inspection) in zipInspections where !urls.contains(url) {
+            inspection.task.cancel()
+            zipInspections.removeValue(forKey: url)
         }
     }
 
-    private func scheduleZipListInspectionRetry(for url: URL, fingerprint: ZipFileFingerprint) {
-        let currentSize = fileSize(for: url)
-        let state = zipRetryStates[url] ?? ZipRetryState(lastObservedSize: currentSize, stableFailureCount: 0)
-        let nextStableFailureCount = state.lastObservedSize == currentSize ? state.stableFailureCount + 1 : 0
-
-        guard nextStableFailureCount <= maxInstallReadinessStableRetries else {
-            zipRetryStates.removeValue(forKey: url)
-            zipInstallableCache[url] = ZipInstallableCacheEntry(fingerprint: fingerprint, containsApp: false)
-            addDiagnosticLog("List zip inspection stopped after stable failures: \(url.lastPathComponent)")
-            scanWatchedFolder()
-            return
+    private func inspectZipForList(_ url: URL, fingerprint: InstallerFileSnapshot) {
+        if let existing = zipInspections[url] {
+            guard existing.fingerprint != fingerprint else { return }
+            existing.task.cancel()
         }
 
-        zipRetryStates[url] = ZipRetryState(
-            lastObservedSize: currentSize,
-            stableFailureCount: nextStableFailureCount
-        )
+        // A retry delay is part of this task. Other folder events cannot bypass
+        // the delay or start more than one chain of retries for the same download.
+        let task = Task { [weak self, maxInstallReadinessStableRetries] in
+            for attempt in 0...maxInstallReadinessStableRetries {
+                if attempt > 0 {
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                guard InstallerFileSnapshot.read(at: url) == fingerprint else { break }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            guard FileManager.default.fileExists(atPath: url.path) else { return }
-            guard self.zipFingerprint(for: url) == fingerprint else {
-                self.zipInstallableCache.removeValue(forKey: url)
-                self.zipRetryStates.removeValue(forKey: url)
-                self.scanWatchedFolder()
+                let containsApp: Bool
+                do {
+                    containsApp = try await ZipArchiveInspector.findAppEntry(in: url) != nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if attempt < maxInstallReadinessStableRetries {
+                        self?.addDiagnosticLog("List zip inspection failed for \(url.lastPathComponent)")
+                        continue
+                    }
+                    self?.addDiagnosticLog("List zip inspection stopped after stable failures: \(url.lastPathComponent)")
+                    containsApp = false
+                }
+                guard let self, !Task.isCancelled else { return }
+                guard InstallerFileSnapshot.read(at: url) == fingerprint else { break }
+                self.zipInspections.removeValue(forKey: url)
+                self.zipInstallableCache[url] = ZipInstallableCacheEntry(
+                    fingerprint: fingerprint, containsApp: containsApp
+                )
+                if containsApp {
+                    self.addDiagnosticLog("List zip contains an app: \(url.lastPathComponent)")
+                    self.scheduleMetadataRefresh()
+                } else {
+                    self.addDiagnosticLog("List zip ignored: \(url.lastPathComponent)")
+                }
                 return
             }
-            self.addDiagnosticLog("Retrying list zip inspection: \(url.lastPathComponent)")
-            self.inspectZipForList(url, fingerprint: fingerprint)
+
+            // The source changed during inspection. Discard the stale result and
+            // schedule a new read using a fresh observation of the path.
+            self?.zipInspections.removeValue(forKey: url)
+            self?.scheduleMetadataRefresh()
         }
+        zipInspections[url] = ZipInspection(fingerprint: fingerprint, task: task)
     }
 
-    private func zipFingerprint(for url: URL) -> ZipFileFingerprint? {
-        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else {
-            return nil
+    private func scheduleMetadataRefresh() {
+        guard metadataRefreshTask == nil else { return }
+        metadataRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard let self, !Task.isCancelled else { return }
+            self.metadataRefreshTask = nil
+            self.scanWatchedFolder()
         }
-        return ZipFileFingerprint(
-            contentModificationDate: values.contentModificationDate,
-            fileSize: values.fileSize
-        )
     }
 
     private func status(
@@ -1105,7 +1099,7 @@ final class InstallStore: ObservableObject {
         switch currentJob?.state {
         case .installing(let step):
             return .installing(step, startedAt: currentJob?.startedAt)
-        case .some(.installed(let appURL)):
+        case .some(.installed(let appURL, _)):
             return .installed(appURL: appURL, installedAt: installedDate(for: sourceURL))
         default:
             return nil
@@ -1180,13 +1174,13 @@ final class InstallStore: ObservableObject {
     }
 }
 
-private struct ZipFileFingerprint: Equatable {
-    let contentModificationDate: Date?
-    let fileSize: Int?
+private struct ZipInspection {
+    let fingerprint: InstallerFileSnapshot
+    let task: Task<Void, Never>
 }
 
 private struct ZipInstallableCacheEntry {
-    let fingerprint: ZipFileFingerprint
+    let fingerprint: InstallerFileSnapshot
     let containsApp: Bool
 }
 
@@ -1197,9 +1191,4 @@ private struct AppBundleSizeFingerprint: Equatable {
 private struct AppBundleSizeCacheEntry {
     let fingerprint: AppBundleSizeFingerprint
     let sizeBytes: Int64
-}
-
-private struct ZipRetryState {
-    let lastObservedSize: Int?
-    let stableFailureCount: Int
 }

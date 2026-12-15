@@ -36,35 +36,111 @@ struct InstallStoreTests {
         try await testReplacedInstallers(in: root, defaults: defaults)
         try await testCleanup(in: root, defaults: defaults)
         try testPendingCleanup(in: root, defaults: defaults)
+        try await testKeptInstaller(in: root, defaults: defaults)
+        try await testZipRefresh(in: root, defaults: defaults)
     }
 
-    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) throws {
-        let folder = root.appendingPathComponent("Awaiting", isDirectory: true)
+    private static func testZipRefresh(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Archives", isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
-        let first = folder.appendingPathComponent("First.dmg")
-        try Data([1]).write(to: first)
-        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
-        var trashed = [URL]()
-        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
-        store.setWatchedFolder(folder)
-        store.promptForLatestInstallableInWatchedFolder()
-        let second = folder.appendingPathComponent("Second.dmg")
-        try Data([2]).write(to: second)
-        store.promptForLatestInstallableInWatchedFolder()
-        guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == second.lastPathComponent }) else {
-            throw Failure(description: "Missing queued approval")
+        let sample = try makeApp(in: root.appendingPathComponent("Zip input", isDirectory: true))
+        let archive = folder.appendingPathComponent("Keep.zip")
+        let result = try await Shell.run("/usr/bin/ditto", arguments: ["-ck", "--keepParent", sample.path, archive.path])
+        try expect(result.status == 0, "Could not create test ZIP")
+        let valid = try Data(contentsOf: archive)
+        var documents = valid
+        // Rename the package in both ZIP headers without changing the length of the archive.
+        while let range = documents.range(of: Data("Sample.app/".utf8)) {
+            documents.replaceSubrange(range, with: "Sample.txt/".utf8)
         }
-        store.cleanup(item)
-        store.cancelCurrentInstall()
-        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
-        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
+        try expect(documents != valid && documents.count == valid.count, "Expected matching archive sizes")
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        try documents.write(to: archive)
+        try files.setAttributes([.modificationDate: fixedDate], ofItemAtPath: archive.path)
+        store.setWatchedFolder(folder)
+        try await eventually("Missing initial negative ZIP inspection") {
+            store.diagnosticLogEntries.contains { $0.message.contains("List zip ignored") }
+        }
+        try expect(store.readyItems.isEmpty, "A ZIP of documents was displayed")
+
+        try valid.write(to: archive)
+        try files.setAttributes([.modificationDate: fixedDate], ofItemAtPath: archive.path)
+        store.setWatchedFolder(folder)
+        try await eventually("Same-size ZIP repaired in place stayed hidden") { store.readyItems.count == 1 }
+        guard let inspected = store.readyItems.first else { throw Failure(description: "Missing repaired ZIP") }
+        try documents.write(to: archive, options: .atomic)
+        try files.setAttributes([.modificationDate: fixedDate], ofItemAtPath: archive.path)
+        store.handleDetectedInstallable(inspected.url, inspected: inspected.snapshot)
+        try expect(store.currentJob == nil, "An old ZIP inspection approved a same-name replacement")
+        store.setWatchedFolder(folder)
+        try await eventually("Atomic ZIP replacement reused stale cache") {
+            store.diagnosticLogEntries.filter { $0.message.contains("List zip ignored") }.count == 2
+        }
+        try expect(store.readyItems.isEmpty, "A replacement ZIP inherited the old app status")
+
+        let broken = folder.appendingPathComponent("Broken.zip")
+        try Data([0]).write(to: broken)
+        store.setWatchedFolder(folder)
+        try await eventually("Missing retry for unreadable archive") {
+            store.diagnosticLogEntries.contains { $0.message.contains("inspection failed for Broken.zip") }
+        }
+        for _ in 0..<10 { store.setWatchedFolder(folder) }
+        let empty = root.appendingPathComponent("Empty", isDirectory: true)
+        try files.createDirectory(at: empty, withIntermediateDirectories: false)
+        store.setWatchedFolder(empty)
+        try await Task.sleep(for: .milliseconds(1_200))
+        try expect(store.diagnosticLogEntries.filter { $0.message.contains("Broken.zip") }.count == 1,
+                   "Old ZIP inspection kept retrying after changing folders")
+        try expect(store.installableItems.isEmpty, "A stale result appeared in the new folder")
+    }
+
+    private static func eventually(_ message: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition() {
+            guard .now < deadline else { throw Failure(description: message) }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private static func makeApp(in folder: URL) throws -> URL {
+        let source = folder.appendingPathComponent("Sample.app", isDirectory: true)
+        let contents = source.appendingPathComponent("Contents", isDirectory: true)
+        let executable = contents.appendingPathComponent("MacOS/Sample")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundlePackageType": "APPL", "CFBundleExecutable": "Sample"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        try Data("inert".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        return source
+    }
+
+    private static func testKeptInstaller(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Source", isDirectory: true)
+        let source = try makeApp(in: folder)
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setInstallFolder(destination)
+        store.setWatchedFolder(folder)
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
+        try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        store.installNow(item)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.records.isEmpty && .now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard case .installed(let url, .kept) = store.currentJob?.state else {
+            throw Failure(description: "The success notification did not report the retained installer")
+        }
+        try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
+                   "Expected both the download and installed copy")
     }
 
     private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
         let folder = root.appendingPathComponent("Cleanup", isDirectory: true)
-        let app = folder.appendingPathComponent("Already here.app", isDirectory: true)
+        _ = try makeApp(in: folder)
         let alias = root.appendingPathComponent("Install alias", isDirectory: true)
-        try files.createDirectory(at: app, withIntermediateDirectories: true)
         try files.createSymbolicLink(at: alias, withDestinationURL: folder)
         var trashed = [URL]()
         let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
@@ -110,6 +186,28 @@ struct InstallStoreTests {
         store.setWatchedFolder(folder)
         store.cleanup(pending[0])
         try expect(trashed == [pending[0].url], "Blocked explicit deletion of a current, idle download")
+    }
+
+    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Awaiting", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = folder.appendingPathComponent("First.dmg")
+        try Data([1]).write(to: first)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
+        var trashed = [URL]()
+        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        store.setWatchedFolder(folder)
+        store.promptForLatestInstallableInWatchedFolder()
+        let second = folder.appendingPathComponent("Second.dmg")
+        try Data([2]).write(to: second)
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == second.lastPathComponent }) else {
+            throw Failure(description: "Missing queued approval")
+        }
+        store.cleanup(item)
+        store.cancelCurrentInstall()
+        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
+        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
     }
 
     private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {

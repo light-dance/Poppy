@@ -69,6 +69,7 @@ struct InstallServiceTests {
         try await testSourceIdentity(in: root)
         try await testSourceCleanup(in: root)
         try await testDestinationIdentity(in: root)
+        try await testNestedChanges(in: root)
     }
 
     private static func testStaging(in root: URL) async throws {
@@ -473,9 +474,13 @@ struct InstallServiceTests {
                                "CFBundlePackageType": "APPL", "CFBundleVersion": "2"],
             format: .xml, options: 0
         )
+        let resources = destination.appendingPathComponent("Contents/Resources/en.lproj", isDirectory: true)
+        try files.createDirectory(at: resources, withIntermediateDirectories: true)
+        try Data("original".utf8).write(to: resources.appendingPathComponent("Labels.strings"))
         let updates = [
             ("Contents/Info.plist", updatedInfo),
-            ("Contents/MacOS/SameName", Data("concurrent updater".utf8))
+            ("Contents/MacOS/SameName", Data("concurrent updater".utf8)),
+            ("Contents/Resources/en.lproj/Labels.strings", Data("external edit".utf8))
         ]
         for (path, data) in updates {
             let file = destination.appendingPathComponent(path)
@@ -525,6 +530,73 @@ struct InstallServiceTests {
             let executable = destination.appendingPathComponent("Contents/MacOS/Concurrent")
             try expect(files.fileExists(atPath: executable.path), "Lost the concurrent installation")
         }
+    }
+
+    private static func testNestedChanges(in root: URL) async throws {
+        let source = try makeApp(named: "Resources", in: root)
+        let resources = source.appendingPathComponent("Contents/Resources/Deep", isDirectory: true)
+        try files.createDirectory(at: resources, withIntermediateDirectories: true)
+        let resource = resources.appendingPathComponent(".hidden")
+        try Data("first".utf8).write(to: resource)
+        let external = root.appendingPathComponent("external")
+        try Data("outside".utf8).write(to: external)
+        try files.createSymbolicLink(at: resources.appendingPathComponent("Cycle"), withDestinationURL: source)
+        try files.createSymbolicLink(at: resources.appendingPathComponent("Link"), withDestinationURL: external)
+
+        let initial = try AppBundleFingerprint.read(at: source)
+        try Data("external edit".utf8).write(to: external)
+        try expect(try AppBundleFingerprint.read(at: source) == initial, "Scanned through a symbolic link")
+        let destination = root.appendingPathComponent("ResourcesInstall", isDirectory: true)
+        let trash = root.appendingPathComponent("ResourcesTrash", isDirectory: true)
+        try files.createDirectory(at: trash, withIntermediateDirectories: false)
+        let service = InstallService(fileManager: TestFileManager(testTrash: trash))
+        do {
+            _ = try await service.install(
+                sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+            ) { step in
+                if step.hasPrefix("Copying") { try? Data("second".utf8).write(to: resource) }
+            }
+            throw Failure(description: "Staged an edited bundle")
+        } catch InstallServiceError.missingFile {
+            try expect(try files.contentsOfDirectory(atPath: destination.path).isEmpty, "Installed an edited bundle")
+        }
+
+        let result = try await service.install(
+            sourceURL: source, kind: .appBundle, installDirectory: destination, deleteAfterInstall: true
+        ) { step in
+            if step == "Cleaning up download" { try? Data("third".utf8).write(to: resource) }
+        }
+        try expect(result.sourceCleanup == .failed, "Cleanup did not notice a nested edit")
+        try expect(try Data(contentsOf: resource) == Data("third".utf8), "Lost the edited resource")
+        let installed = result.appURL.appendingPathComponent("Contents/Resources/Deep/.hidden")
+        try expect(try Data(contentsOf: installed) == Data("second".utf8), "Changed the committed copy")
+
+        let scan = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try AppBundleFingerprint.read(at: source)
+        }
+        do {
+            _ = try await scan.value
+            throw Failure(description: "Ignored a cancelled bundle scan")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        // Cancel inside a running walk so a check only at the start or end
+        // cannot pass this test. The fixture has several more entries.
+        let interrupted = Task.detached {
+            var visited = 0
+            do {
+                _ = try AppBundleFingerprint.read(at: source) { count in
+                    visited = count
+                    if count == 3 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+                return 0
+            } catch is CancellationError {
+                return visited
+            }
+        }
+        try expect(try await interrupted.value == 3, "Continued traversing a cancelled bundle")
     }
 
     // An inert bundle with realistic metadata. Tests never launch it.

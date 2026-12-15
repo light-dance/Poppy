@@ -4,7 +4,7 @@ import Foundation
 @MainActor
 final class DownloadsWatcher {
     private let downloadsURL: URL
-    private let onDetected: @MainActor (URL) -> Void
+    private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
     private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
@@ -21,7 +21,7 @@ final class DownloadsWatcher {
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
-        onDetected: @escaping @MainActor (URL) -> Void,
+        onDetected: @escaping @MainActor (URL, InstallerFileSnapshot) -> Void,
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
@@ -392,7 +392,7 @@ final class DownloadsWatcher {
                 }
                 if shouldDetect {
                     self.onLog("Detected installer: \(url.lastPathComponent)")
-                    self.onDetected(url)
+                    self.onDetected(url, sample.file)
                 } else {
                     self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
                 }

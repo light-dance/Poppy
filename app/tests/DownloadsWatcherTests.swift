@@ -15,7 +15,7 @@ struct DownloadsWatcherTests {
         var log: [String] = []
         let watcher = DownloadsWatcher(
             downloadsURL: folder,
-            onDetected: { detected.append($0.lastPathComponent) },
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
             onChanged: { changes += 1 },
             onLog: { log.append($0) }
         )
@@ -161,7 +161,7 @@ struct DownloadsWatcherTests {
         var ignored = 0
         let watcher = DownloadsWatcher(
             downloadsURL: folder,
-            onDetected: { detected.append($0.lastPathComponent) },
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
             onChanged: { changes += 1 },
             onLog: { if $0.contains("Zip ignored") { ignored += 1 } }
         )
@@ -193,7 +193,7 @@ struct DownloadsWatcherTests {
         var failedReads = 0
         let watcher = DownloadsWatcher(
             downloadsURL: folder,
-            onDetected: { detected.append($0.lastPathComponent) },
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
             onLog: { if $0.contains("Zip inspection failed") { failedReads += 1 } }
         )
         watcher.start()
@@ -282,7 +282,7 @@ struct DownloadsWatcherTests {
         let folder = root.appendingPathComponent("Bundle copy", isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         var detected: [String] = []
-        let watcher = DownloadsWatcher(downloadsURL: folder, onDetected: { detected.append($0.lastPathComponent) })
+        let watcher = DownloadsWatcher(downloadsURL: folder, onDetected: { url, _ in detected.append(url.lastPathComponent) })
         watcher.start()
         defer { watcher.stop() }
 
