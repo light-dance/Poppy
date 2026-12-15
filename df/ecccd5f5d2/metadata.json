@@ -1,0 +1,38 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "dfecccd5f5d2",
+  "strategy": "manual-commit",
+  "branch": "feat/reserve-disk-image-cleanup",
+  "checkpoints_count": 1,
+  "files_touched": null,
+  "sessions": [
+    {
+      "metadata": "/df/ecccd5f5d2/0/metadata.json",
+      "transcript": "/df/ecccd5f5d2/0/full.jsonl",
+      "compact_transcript": "/df/ecccd5f5d2/0/transcript.jsonl",
+      "content_hash": "/df/ecccd5f5d2/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 4549,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1669649,
+    "output_tokens": 1422,
+    "api_call_count": 9
+  },
+  "redaction": {
+    "replacements": 677,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 677,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
