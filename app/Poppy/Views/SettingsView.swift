@@ -82,7 +82,7 @@ struct SettingsView: View {
 
                 if hideInDock && hideInMenuBar {
                     Label(
-                        "Opening Poppy from Finder or Spotlight will show this window and restore the Dock icon until the window closes.",
+                        "Opening Poppy from Finder or Spotlight shows the main window. The Dock icon stays visible until all windows close.",
                         systemImage: "info.circle"
                     )
                     .font(.callout)
