@@ -115,7 +115,7 @@ struct MainWindowView: View {
         circularToolbarButton(
             systemImage: store.isWatching ? "pause.fill" : "play.fill",
             accessibilityLabel: store.isWatching ? "Pause watching" : "Start watching",
-            help: "Pause Watching Downloads"
+            help: store.isWatching ? "Pause Watching Downloads" : "Start Watching Downloads"
         ) {
             store.isWatching ? store.stop() : store.start()
         }
