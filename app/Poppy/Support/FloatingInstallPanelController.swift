@@ -10,6 +10,7 @@ final class FloatingInstallPanelController {
     private var presentationID: UUID?
     private var cancellable: AnyCancellable?
     private var displayChanges: AnyCancellable?
+    private var preferredPanelSize: NSSize = .zero
     private var needsPlacement = false
     private var notificationPosition: NotificationPosition
 
@@ -48,7 +49,12 @@ final class FloatingInstallPanelController {
 
         let hostingController = NSHostingController(rootView: makeContent(for: job, store: store))
         panel?.contentViewController = hostingController
-        updatePanelSize(for: hostingController)
+        hostingController.view.layoutSubtreeIfNeeded()
+        let fittingSize = hostingController.view.fittingSize
+        let width = min(Self.maximumPanelSize.width, max(Self.minimumPanelSize.width, fittingSize.width))
+        preferredPanelSize = NSSize(width: width, height: Self.maximumPanelSize.height)
+        // AppKit must allow a frame smaller than the SwiftUI view's intrinsic size.
+        hostingController.sizingOptions = []
         needsPlacement = true
         if positionPanel() { panel?.orderFrontRegardless() }
     }
@@ -112,23 +118,18 @@ final class FloatingInstallPanelController {
         guard presentationID != nil, let panel,
               let frame = notificationPosition.panelFrame(
                   for: panel.frame,
+                  preferredSize: preferredPanelSize,
                   visibleFrames: NSScreen.screens.map(\.visibleFrame),
                   mainFrame: NSScreen.main?.visibleFrame,
                   preservingPosition: !needsPlacement
               ) else { return false }
         needsPlacement = false
         if frame != panel.frame { panel.setFrame(frame, display: true) }
+        // The SwiftUI content has a fixed size. Scale its drawing and hit testing
+        // together without replacing the hosting controller or restarting its timer.
+        if let content = panel.contentView, content.bounds.size != preferredPanelSize {
+            content.setBoundsSize(preferredPanelSize)
+        }
         return true
-    }
-
-    private func updatePanelSize(for hostingController: NSHostingController<FloatingInstallPanelView>) {
-        guard let panel else { return }
-        hostingController.view.layoutSubtreeIfNeeded()
-        let fittingSize = hostingController.view.fittingSize
-        let width = min(Self.maximumPanelSize.width, max(Self.minimumPanelSize.width, fittingSize.width))
-        panel.setFrame(
-            NSRect(origin: panel.frame.origin, size: NSSize(width: width, height: Self.maximumPanelSize.height)),
-            display: false
-        )
     }
 }
