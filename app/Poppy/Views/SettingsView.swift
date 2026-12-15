@@ -43,19 +43,17 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle(isOn: $deleteAfterInstall) {
-                    SettingsToggleLabel(
-                        title: "Delete after Install",
-                        info: "Removes DMG and ZIP install files from downloads after app is successfully installed."
-                    )
-                }
+                SettingsToggle(
+                    title: "Delete after Install",
+                    info: "Removes DMG and ZIP install files from downloads after app is successfully installed.",
+                    isOn: $deleteAfterInstall
+                )
 
-                Toggle(isOn: autoInstallBinding) {
-                    SettingsToggleLabel(
-                        title: "Install Automatically",
-                        info: "Start installing downloaded apps immediately when detected. A notification will give you a chance to cancel."
-                    )
-                }
+                SettingsToggle(
+                    title: "Install Automatically",
+                    info: "Start installing downloaded apps immediately when detected. A notification will give you a chance to cancel.",
+                    isOn: autoInstallBinding
+                )
 
                 if automaticallyInstallDetectedApplications {
                     Label(
@@ -133,16 +131,21 @@ struct SettingsView: View {
     }
 }
 
-private struct SettingsToggleLabel: View {
+private struct SettingsToggle: View {
     let title: String
     let info: String
+    @Binding var isOn: Bool
 
     var body: some View {
-        HStack(spacing: 5) {
-            Text(title)
+        Toggle(isOn: $isOn) {
+            HStack(spacing: 5) {
+                Text(title)
 
-            SettingsInfoButton(text: info)
+                SettingsInfoButton(text: info)
+                    .accessibilityLabel("More info about \(title)")
+            }
         }
+        .accessibilityLabel(title)
     }
 }
 
@@ -276,12 +279,12 @@ private struct NotificationPositionPicker: View {
 
     private func radioButton(for position: NotificationPosition) -> some View {
         NativeRadioButton(
+            title: position.title,
             isSelected: selection == position,
             select: {
                 selection = position
             }
         )
-        .accessibilityLabel(position.title)
         .frame(width: 58, height: 58)
         .contentShape(Rectangle())
     }
@@ -313,6 +316,7 @@ private struct TopRoundedRectangle: Shape {
 }
 
 private struct NativeRadioButton: NSViewRepresentable {
+    let title: String
     let isSelected: Bool
     let select: () -> Void
 
@@ -331,6 +335,7 @@ private struct NativeRadioButton: NSViewRepresentable {
         view.onSelect = {
             context.coordinator.didSelect()
         }
+        view.button.setAccessibilityLabel(title)
         view.button.state = isSelected ? .on : .off
     }
 
