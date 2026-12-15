@@ -22,6 +22,8 @@ struct DownloadsWatcherTests {
         defer { watcher.stop() }
 
         try checkFileSnapshots(in: root)
+        try await checkReadiness(in: root)
+
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -100,10 +102,83 @@ struct DownloadsWatcherTests {
         precondition(written.identity != replaced.identity && written.size == replaced.size)
     }
 
+    private static func checkReadiness(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Readiness", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        var detected: [String] = []
+        var failedRead = false
+        let watcher = DownloadsWatcher(
+            downloadsURL: folder,
+            onDetected: { detected.append($0.lastPathComponent) },
+            onLog: { if $0.contains("Zip inspection failed") { failedRead = true } }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        let disk = folder.appendingPathComponent("Growing.dmg")
+        let archive = folder.appendingPathComponent("Growing.zip")
+        let app = folder.appendingPathComponent("Growing.app", isDirectory: true)
+        try Data().write(to: disk)
+        try Data([1]).write(to: archive)
+        try files.createDirectory(at: app, withIntermediateDirectories: false)
+        try await eventually("No failed read of incomplete ZIP") { failedRead }
+        precondition(detected.isEmpty, "Empty, incomplete or unreadable files should not trigger prompts")
+
+        // File writes are not directory events. The watcher must check fresh sizes until they settle.
+        let writer = try FileHandle(forWritingTo: disk)
+        for _ in 0..<6 {
+            try writer.write(contentsOf: Data([2]))
+            try await Task.sleep(for: .milliseconds(220))
+        }
+        try writer.close()
+        precondition(detected.isEmpty, "Detected a growing download")
+        try await eventually("Missed the completed download") { detected == ["Growing.dmg"] }
+        try Data(repeating: 3, count: 6).write(to: disk, options: .atomic)
+        // Replace it again during the first observation window. Only the final file can be detected.
+        try await Task.sleep(for: .milliseconds(250))
+        try Data(repeating: 4, count: 6).write(to: disk, options: .atomic)
+        try await eventually("Missed an equal-size replacement") {
+            detected == ["Growing.dmg", "Growing.dmg"]
+        }
+
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
+        try files.createDirectory(at: binaries, withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = binaries.appendingPathComponent("Fixture")
+        try Data([1]).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let fixture = root.appendingPathComponent("Fixture.zip")
+        let result = try await Shell.run(
+            "/usr/bin/ditto",
+            arguments: ["-c", "-k", "--keepParent", app.path, fixture.path]
+        )
+        precondition(result.status == 0)
+        let zipWriter = try FileHandle(forWritingTo: archive)
+        try zipWriter.write(contentsOf: Data(contentsOf: fixture))
+        try zipWriter.close()
+        try await eventually("Missed a finished app bundle or repaired ZIP") {
+            detected.sorted() == ["Growing.app", "Growing.dmg", "Growing.dmg", "Growing.zip"]
+        }
+
+        // A file that disappears before the stability check must never trigger an install.
+        let transient = folder.appendingPathComponent("Transient.dmg")
+        try Data([1]).write(to: transient)
+        try await Task.sleep(for: .milliseconds(250))
+        try files.removeItem(at: transient)
+        try await Task.sleep(for: .seconds(1))
+        precondition(detected.count == 4, "Stale or duplicate prompt")
+    }
+
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while !condition() {
-            precondition(ContinuousClock.now < deadline, message)
+            guard ContinuousClock.now < deadline else {
+                throw NSError(domain: "DownloadsWatcherTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+            }
             try await Task.sleep(for: .milliseconds(25))
         }
     }

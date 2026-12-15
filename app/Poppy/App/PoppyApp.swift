@@ -1,12 +1,14 @@
 import AppKit
+import Combine
 import Sparkle
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     static let showsDebugMenuKey = "ShowsDebugMenu"
 
     let lifecycle = AppLifecycleController()
+    let store = InstallStore()
     private let loginItemController = LoginItemController()
     private let panelController = FloatingInstallPanelController()
     private let updaterController = SPUStandardUpdaterController(
@@ -17,10 +19,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
 
+    @Published private(set) var canCheckForUpdates = false
+    @Published private(set) var automaticallyChecksForUpdates = false
+
+    override init() {
+        super.init()
+        let updater = updaterController.updater
+        updater.publisher(for: \.canCheckForUpdates)
+            .removeDuplicates()
+            .assign(to: &$canCheckForUpdates)
+        updater.publisher(for: \.automaticallyChecksForUpdates)
+            .removeDuplicates()
+            .assign(to: &$automaticallyChecksForUpdates)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
         lifecycle.applicationDidFinishLaunching()
         installDebugMenuShortcutMonitor()
+
+        // The main window may be restored late or recreated while watching is paused.
+        let defaults = UserDefaults.standard
+        let loginKey = LoginItemController.launchAtLoginKey
+        configureLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
+        panelController.bind(to: store)
+        store.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -61,26 +84,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    func bind(to store: InstallStore) {
-        panelController.bind(to: store)
-    }
-
-    @MainActor
     func setNotificationPosition(_ position: NotificationPosition) {
         panelController.setNotificationPosition(position)
     }
 
-    var canCheckForUpdates: Bool {
-        updaterController.updater.canCheckForUpdates
-    }
-
-    var automaticallyChecksForUpdates: Bool {
-        get {
-            updaterController.updater.automaticallyChecksForUpdates
-        }
-        set {
-            updaterController.updater.automaticallyChecksForUpdates = newValue
-        }
+    func setAutomaticallyChecksForUpdates(_ isEnabled: Bool) {
+        updaterController.updater.automaticallyChecksForUpdates = isEnabled
     }
 
     @MainActor
@@ -105,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         window.center()
 
+        lifecycle.observeSecondaryWindow(window)
         let controller = NSWindowController(window: window)
         aboutWindowController = controller
         controller.showWindow(nil)
@@ -136,9 +146,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct PoppyApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        PoppyScenes(appDelegate: appDelegate, store: appDelegate.store)
+            .onChange(of: scenePhase, initial: true) {
+                appDelegate.lifecycle.setMainWindowOpener { [openWindow] in
+                    openWindow(id: "main")
+                }
+            }
+    }
+}
+
+private struct PoppyScenes: Scene {
     private static let menuItemNameLimit = 22
 
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @ObservedObject var appDelegate: AppDelegate
+    @ObservedObject var store: InstallStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppLifecycleController.hideInDockKey) private var hideInDock = true
@@ -150,7 +176,6 @@ struct PoppyApp: App {
     @AppStorage(NotificationDismissalDelay.storageKey) private var notificationDismissalDelayValue = NotificationDismissalDelay.after15Seconds.rawValue
     @AppStorage(HiddenItemsVisibility.storageKey) private var showsHiddenItems = false
     @AppStorage(AppDelegate.showsDebugMenuKey) private var showsDebugMenu = false
-    @StateObject private var store = InstallStore()
 
     var body: some Scene {
         WindowGroup("Poppy", id: "main") {
@@ -173,17 +198,6 @@ struct PoppyApp: App {
                         MainWindowTopGlow()
                             .allowsHitTesting(false)
                     }
-                }
-                .task {
-                    appDelegate.lifecycle.configure {
-                        openWindow(id: "main")
-                    }
-                    appDelegate.lifecycle.setHideInDock(hideInDock)
-                    appDelegate.lifecycle.setHideInMenuBar(hideInMenuBar)
-                    appDelegate.configureLaunchAtLogin(launchAtLogin)
-                    appDelegate.setNotificationPosition(notificationPosition)
-                    appDelegate.bind(to: store)
-                    store.start()
                 }
                 .background {
                     WindowLifecycleReporter { window in
@@ -308,7 +322,12 @@ struct PoppyApp: App {
             )
         ) {
             Button {
-                appDelegate.lifecycle.showMainWindow()
+                // Let the status menu finish tracking before activating a window.
+                DispatchQueue.main.async { [appDelegate, openWindow] in
+                    appDelegate.lifecycle.showMainWindow {
+                        openWindow(id: "main")
+                    }
+                }
             } label: {
                 Label("Open Poppy", systemImage: "sidebar.left")
             }
@@ -356,8 +375,10 @@ struct PoppyApp: App {
             Divider()
 
             Button {
-                appDelegate.lifecycle.showSettings {
-                    openSettings()
+                DispatchQueue.main.async { [appDelegate, openSettings] in
+                    appDelegate.lifecycle.showSettings {
+                        openSettings()
+                    }
                 }
             } label: {
                 Label("Settings", systemImage: "gearshape")
@@ -414,7 +435,7 @@ struct PoppyApp: App {
                 ),
                 automaticallyChecksForUpdates: Binding(
                     get: { appDelegate.automaticallyChecksForUpdates },
-                    set: { appDelegate.automaticallyChecksForUpdates = $0 }
+                    set: { appDelegate.setAutomaticallyChecksForUpdates($0) }
                 )
             )
             .background {
@@ -427,6 +448,12 @@ struct PoppyApp: App {
 
         Window("Poppy Logs", id: "logs") {
             DiagnosticLogView(store: store)
+                .background {
+                    WindowLifecycleReporter { window in
+                        appDelegate.lifecycle.observeSecondaryWindow(window)
+                    }
+                    .frame(width: 0, height: 0)
+                }
         }
         .defaultSize(width: 760, height: 480)
     }
