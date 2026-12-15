@@ -18,7 +18,7 @@ nonisolated enum InstallServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingFile(let url):
-            "The installer is no longer at \(url.path). Leave it in the watched folder until install completes."
+            "The installer at \(url.path) changed or moved. Check the current download and try again."
         case .cancelled:
             "Install cancelled."
         case .attachFailed(let message):
@@ -211,12 +211,19 @@ nonisolated final class InstallService: Sendable {
         installDirectory: URL,
         deleteAfterInstall: Bool,
         expectedSourceIdentity: InstallerFileSnapshot.Identity? = nil,
+        expectedVersion: InstallerVersion? = nil,
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
         try checkCancellation()
         var source = try Source(
             url: sourceURL, kind: kind, cleanupRequested: deleteAfterInstall, expectedIdentity: expectedSourceIdentity
         )
+        if let expectedVersion {
+            guard expectedVersion.file == source.snapshot,
+                  expectedVersion.contents == nil || expectedVersion.contents == source.appContents else {
+                throw InstallServiceError.missingFile(sourceURL)
+            }
+        }
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {

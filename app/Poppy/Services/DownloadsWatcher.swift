@@ -5,7 +5,7 @@ import Foundation
 final class DownloadsWatcher {
     private let downloadsURL: URL
     private let stalledSleep: @MainActor (ContinuousClock.Instant) async throws -> Void
-    private let onDetected: @MainActor (URL, InstallerFileSnapshot) -> Void
+    private let onDetected: @MainActor (URL, InstallerVersion) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
     private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
@@ -30,7 +30,7 @@ final class DownloadsWatcher {
         stalledSleep: @escaping @MainActor (ContinuousClock.Instant) async throws -> Void = {
             try await Task.sleep(until: $0, tolerance: .milliseconds(250))
         },
-        onDetected: @escaping @MainActor (URL, InstallerFileSnapshot) -> Void,
+        onDetected: @escaping @MainActor (URL, InstallerVersion) -> Void,
         onChanged: @escaping @MainActor () -> Void = {},
         onLog: @escaping @MainActor (String) -> Void = { _ in }
     ) {
@@ -570,7 +570,7 @@ final class DownloadsWatcher {
                 }
                 if shouldDetect {
                     self.onLog("Detected installer: \(url.lastPathComponent)")
-                    self.onDetected(url, sample.file)
+                    self.onDetected(url, InstallerVersion(file: sample.file, contents: previousContents))
                 } else {
                     self.onLog("Zip ignored because no app was found: \(url.lastPathComponent)")
                 }
