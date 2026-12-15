@@ -68,13 +68,16 @@ nonisolated struct InstallResult: Sendable {
     fileprivate struct InstalledCopy: Equatable, Sendable {
         let identity: InstallerFileSnapshot.Identity
         let executable: InstallerFileSnapshot
+        let bundleIdentifier: String?
 
         init?(at url: URL) {
             guard let app = InstallerFileSnapshot.read(at: url), app.isDirectory,
-                  let binary = AppBundleMetadata.executableURL(in: url),
-                  let executable = InstallerFileSnapshot.read(at: binary), executable.isRegularFile else { return nil }
+                  let metadata = AppBundleMetadata.validatedApplication(in: url),
+                  let executable = InstallerFileSnapshot.read(at: metadata.executable),
+                  executable.isRegularFile else { return nil }
             identity = app.identity
             self.executable = executable
+            bundleIdentifier = metadata.bundleIdentifier
         }
     }
 
@@ -105,6 +108,7 @@ nonisolated struct InstallResult: Sendable {
     var warnings: [String]
     var sourceCleanup: SourceCleanup = .kept
     var sourceKey: String?
+    var bundleIdentifier: String? { installedCopy?.bundleIdentifier }
     fileprivate var installedCopy: InstalledCopy?
     fileprivate var installedContents: AppBundleFingerprint?
     fileprivate var previousVersion: PreviousVersion?
@@ -354,9 +358,13 @@ nonisolated final class InstallService: Sendable {
         if case .appBundle = kind {
             // A symlink, case variation or /private prefix can give the same folder two URLs.
             if relationship(of: sourceURL.deletingLastPathComponent(), to: installDirectory) == .same {
+                guard let copy = InstallResult.InstalledCopy(at: sourceURL), copy.identity == source.snapshot.identity else {
+                    throw InstallServiceError.missingFile(sourceURL)
+                }
                 return InstallResult(
                     appURL: sourceURL, warnings: [],
-                    sourceKey: source.snapshot.historyKey(for: kind, contents: source.appContents)
+                    sourceKey: source.snapshot.historyKey(for: kind, contents: source.appContents),
+                    installedCopy: copy
                 )
             }
 
@@ -632,11 +640,8 @@ nonisolated final class InstallService: Sendable {
         }
         // The filename alone is not an application identity. Preserve compatibility
         // with older bundles that do not declare an identifier.
-        guard let incoming = AppBundleMetadata.applicationInfo(in: stagedApp) else {
-            throw InstallServiceError.noAppFound
-        }
-        if let oldID = bundleIdentifier(in: existing),
-           let newID = bundleIdentifier(in: incoming),
+        if let oldID = AppBundleMetadata.bundleIdentifier(in: existing),
+           let newID = copy.bundleIdentifier,
            oldID.caseInsensitiveCompare(newID) != .orderedSame {
             throw InstallServiceError.replaceFailed(
                 appName: appName,
@@ -657,6 +662,9 @@ nonisolated final class InstallService: Sendable {
         guard try AppBundleFingerprint.read(at: destinationApp) == originalContents,
               InstallerFileSnapshot.read(at: destinationApp) == original else {
             throw InstallServiceError.replaceFailed(appName: appName, message: "The destination changed. Try again.")
+        }
+        guard InstallResult.InstalledCopy(at: stagedApp) == copy else {
+            throw InstallServiceError.copyFailed("The staged app changed. Try again.")
         }
         try installer.verify()
         do {
@@ -758,12 +766,6 @@ nonisolated final class InstallService: Sendable {
 
     private func isApplicationBundle(_ url: URL) -> Bool {
         AppBundleMetadata.executableURL(in: url) != nil
-    }
-
-    private func bundleIdentifier(in info: [String: Any]) -> String? {
-        guard let value = info["CFBundleIdentifier"] as? String else { return nil }
-        let identifier = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return identifier.isEmpty ? nil : identifier
     }
 
     private func ensureWritable(_ installDirectory: URL) throws {
