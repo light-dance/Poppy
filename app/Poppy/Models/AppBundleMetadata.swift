@@ -17,21 +17,33 @@ nonisolated enum AppBundleMetadata {
         return info
     }
 
-    static func executableURL(in appURL: URL) -> URL? {
+    /// An unverified path for observing an incomplete copy. Never use this to validate an app.
+    static func expectedExecutableURL(in appURL: URL) -> URL? {
         guard let info = applicationInfo(in: appURL) else { return nil }
         let files = FileManager.default
         let name = info["CFBundleExecutable"] as? String ?? appURL.deletingPathExtension().lastPathComponent
         guard !name.isEmpty, !name.contains("/"), !name.utf8.contains(0) else { return nil }
         let hasContents = files.fileExists(atPath: appURL.appendingPathComponent("Contents/Info.plist").path)
         let directory = hasContents ? appURL.appendingPathComponent("Contents/MacOS", isDirectory: true) : appURL
-        let executable = directory.appendingPathComponent(name, isDirectory: false).resolvingSymlinksInPath()
+        return directory.appendingPathComponent(name, isDirectory: false)
+    }
 
-        // Relative links inside the bundle can work. Links back to a download or
-        // mounted image will break as soon as the installer is cleaned up.
+    /// Only use links inside the bundle. A link back to a download or mounted image
+    /// will break when the installer is cleaned up.
+    static func resolvedFileURL(_ file: URL, in appURL: URL) -> URL? {
+        let resolved = file.resolvingSymlinksInPath()
         var relationship: FileManager.URLRelationship = .other
-        try? files.getRelationship(&relationship, ofDirectoryAt: appURL.resolvingSymlinksInPath(), toItemAt: executable)
+        try? FileManager.default.getRelationship(
+            &relationship, ofDirectoryAt: appURL.resolvingSymlinksInPath(), toItemAt: resolved
+        )
+        return relationship == .contains ? resolved : nil
+    }
+
+    static func executableURL(in appURL: URL) -> URL? {
+        let files = FileManager.default
         guard
-            relationship == .contains,
+            let path = expectedExecutableURL(in: appURL),
+            let executable = resolvedFileURL(path, in: appURL),
             let attributes = try? files.attributesOfItem(atPath: executable.path),
             attributes[.type] as? FileAttributeType == .typeRegular,
             let size = attributes[.size] as? NSNumber, size.int64Value > 0,
