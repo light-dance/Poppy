@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "3814d55bcdb2",
+  "session_id": "01a27683-75c0-73a0-8777-9c7770abf1a6",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T01:21:55.290909Z",
+  "branch": "feat/batch-install-updates",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [
+    "app/Poppy/Models/InstallableItem.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/InstallStoreTests.swift"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "29c11910fdc0",
+  "checkpoint_transcript_start": 5928,
+  "transcript_lines_at_start": 5928,
+  "compact_transcript_start": 1387,
+  "token_usage": {
+    "input_tokens": 4006,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1429932,
+    "output_tokens": 1979,
+    "api_call_count": 9
+  },
+  "session_token_usage": {
+    "input_tokens": 574920,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 84283112,
+    "output_tokens": 99690,
+    "api_call_count": 625
+  },
+  "redaction": {
+    "replacements": 619,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 619,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
