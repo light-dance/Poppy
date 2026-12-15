@@ -13,13 +13,15 @@ struct ChangingPromptTests {
             async let resumed: Void = run("Resumed", checkResumed)
             async let paused: Void = run("Paused", checkPaused)
             async let restricted: Void = run("Restricted", checkRestrictedResume)
+            async let active: Void = run("Active", checkRestrictedActiveWatch)
             async let switched: Void = run("Reconnect", checkReconnect)
             async let archives: Void = run("ZIP", checkArchive)
             async let bundles: Void = run("App", checkApp)
             async let nested: Void = run("Nested", checkNestedApp)
             async let resumeApps: Void = run("ResumedApps", checkResumedApps)
             async let access: Void = run("AppAccess", checkUnreadableApp)
-            _ = try await (growing, queued, resumed, paused, restricted, switched, archives, bundles, nested, resumeApps, access)
+            _ = try await (growing, queued, resumed, paused, restricted, active,
+                           switched, archives, bundles, nested, resumeApps, access)
         } catch {
             print(error)
             exit(1)
@@ -268,6 +270,33 @@ struct ChangingPromptTests {
         }
     }
 
+    private static func checkRestrictedActiveWatch(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        let url = inbox.appendingPathComponent("Active.dmg")
+        store.start()
+        try Data([1]).write(to: url)
+        var previous = try await prompt(store, for: url)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+        for replacement in [false, true] {
+            let writer = try FileHandle(forWritingTo: url)
+            defer { try? writer.close() }
+            try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: inbox.path)
+            store.approveCurrentInstall()
+            guard store.currentJob == previous, store.records.isEmpty else {
+                throw Failure(description: "An unreadable active prompt was lost or approved")
+            }
+            if !replacement { try writer.write(contentsOf: Data([2, 3])) }
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+            if replacement { try Data([4, 5]).write(to: url, options: .atomic) }
+            store.reconcileWatcherAfterWake()
+            let next = try await prompt(store, for: url)
+            guard previous.id != next.id, (previous.sourceIdentity != next.sourceIdentity) == replacement else {
+                throw Failure(description: "A changed or replaced installer inherited its previous approval")
+            }
+            previous = next
+        }
+    }
+
     private static func checkReconnect(_ store: InstallStore, _ inbox: URL) async throws {
         let files = FileManager.default
         let moved = inbox.deletingLastPathComponent().appendingPathComponent("Offline", isDirectory: true)
@@ -363,8 +392,8 @@ struct ChangingPromptTests {
             }
         }
 
-        // The second outage changed nested metadata. Recover the row, but
-        // never treat that paused change as a new download.
+        // The nested edit came after access returned, before the first verifiable
+        // baseline. Restore the row without prompting for a new download.
         try await wait("The changed original was not retired after access returned") {
             store.currentJob == nil && store.readyItems.count == 1
         }

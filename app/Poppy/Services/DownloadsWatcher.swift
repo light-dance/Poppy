@@ -14,7 +14,7 @@ final class DownloadsWatcher {
     private let onLog: @MainActor (String) -> Void
 
     private enum InitialIdentity: Equatable {
-        case known(InstallerFileSnapshot.Identity)
+        case known(InstallerFileSnapshot)
         case unreadable
     }
 
@@ -234,7 +234,7 @@ final class DownloadsWatcher {
             do {
                 guard let file = try InstallerFileSnapshot.readIfPresent(name, relativeTo: descriptor),
                       kind.accepts(file) else { continue }
-                result[name] = .known(file.identity)
+                result[name] = .known(file)
             } catch {
                 // Without an identity, even a same-name replacement before the first successful
                 // scan is ambiguous. Never auto-install a name we already saw at startup.
@@ -249,7 +249,7 @@ final class DownloadsWatcher {
         let pending = stalledDownloads.filter { $0.value.reason != .unfinished }
         var handled = initialIdentities ?? [:]
         for (url, file) in knownInstallables where !isUnfinished(url) {
-            handled[url.lastPathComponent] = .known(file.identity)
+            handled[url.lastPathComponent] = .known(file)
         }
         stop()
         initialIdentities = handled
@@ -386,44 +386,41 @@ final class DownloadsWatcher {
             if let original = baseline[name] {
                 retained[name] = original
             } else if let known = previous[url], !isUnfinished(url) {
-                retained[name] = .known(known.identity)
+                retained[name] = .known(known)
             }
         }
         initialIdentities = retained.isEmpty ? nil : retained
 
         let firstComparison = previous.isEmpty
-        var matched = 0
+        var unchanged = 0
         if !baseline.isEmpty {
             for (url, file) in current {
                 guard let original = baseline[url.lastPathComponent] else { continue }
-                if original == .unreadable || original == .known(file.identity) {
-                    previous[url] = file
-                    matched += 1
-                }
+                if case .known(let initial) = original, initial.identity != file.identity { continue }
+                // Same-file writes between startup and registration must refresh the list.
+                // Only a new identity is eligible for an install prompt.
+                previous[url] = file
+                if original == .known(file) { unchanged += 1 }
             }
         }
-        let changed = firstComparison ? matched != current.count : current != previous
+        let changed = firstComparison ? unchanged != current.count : current != previous
         var resumed = false
         for (url, stalled) in stalledDownloads {
-            if stalled.reason == .pendingApproval || stalled.reason == .waitingForAccess {
-                if scan.unreadable.contains(url) {
-                    stalledDownloads[url]?.reason = .waitingForAccess
-                    continue
+            // A live watch already knows which version triggered the prompt.
+            // Keep that comparison across temporary lookup failures.
+            if scan.unreadable.contains(url), stalled.reason != .unfinished { continue }
+            if stalled.reason == .waitingForAccess {
+                // Only an unreadable restart needs a new baseline.
+                previous[url] = current[url]
+                if current[url] == stalled.file {
+                    // An accessible root does not prove the app's contents survived unchanged.
+                    guard stalled.version.contents == nil else { continue }
+                    stalledDownloads[url]?.reason = .pendingApproval
+                } else {
+                    removeStalledDownload(at: url)
                 }
-                if stalled.reason == .waitingForAccess {
-                    // Use the first readable version as the baseline. Keep monitoring
-                    // unchanged prompts and let the store discard stale decisions.
-                    previous[url] = current[url]
-                    if current[url] == stalled.file {
-                        // A readable app root does not establish that its contents are unchanged.
-                        guard stalled.version.contents == nil else { continue }
-                        stalledDownloads[url]?.reason = .pendingApproval
-                    } else {
-                        removeStalledDownload(at: url)
-                    }
-                    resumed = true
-                    continue
-                }
+                resumed = true
+                continue
             }
             if current[url] != stalled.file {
                 // A read already in flight when a prompt arrived may contain an older sample.
@@ -439,7 +436,7 @@ final class DownloadsWatcher {
             }
         }
         updateStalledChecks()
-        guard reconnected || accessChanged || changed || resumed || matched + retained.count != baseline.count else { return }
+        guard reconnected || accessChanged || changed || resumed || unchanged + retained.count != baseline.count else { return }
         onLog("Scanned \(current.count) installable-looking file(s)")
 
         for (url, task) in readinessTasks where previous[url]?.identity != current[url]?.identity {
@@ -702,18 +699,13 @@ final class DownloadsWatcher {
         for (url, stalled) in files {
             guard !Task.isCancelled else { break }
             guard check.allFiles || stalled.incompleteApp || check.arrivals.contains(url) else { continue }
-            if stalled.reason == .waitingForAccess {
-                do {
-                    let file = try InstallerFileSnapshot.readIfPresent(at: url)
-                    if file == stalled.file, stalled.version.contents != nil {
-                        bundles.append(url)
-                    } else {
-                        needsScan = true
-                    }
-                } catch { continue }
-            } else if InstallerFileSnapshot.read(at: url) != stalled.file {
+            let current: InstallerFileSnapshot?
+            do { current = try InstallerFileSnapshot.readIfPresent(at: url) }
+            catch { continue }
+            if current != stalled.file || (stalled.reason == .waitingForAccess && stalled.version.contents == nil) {
                 needsScan = true
-            } else if stalled.reason == .pendingApproval, stalled.version.contents != nil {
+            } else if stalled.version.contents != nil,
+                      stalled.reason == .pendingApproval || stalled.reason == .waitingForAccess {
                 bundles.append(url)
             } else if stalled.incompleteApp,
                       stalled.components.contains(where: { $0.changed(in: url) }) ||

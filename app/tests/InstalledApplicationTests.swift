@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import Synchronization
 
 @main
 struct InstalledApplicationTests {
@@ -107,7 +109,97 @@ struct InstalledApplicationTests {
         precondition(obsolete?.isCancelled == true)
         precondition(store.readyItems.count == 2 && store.installedItems.isEmpty && !store.isWatching)
         try await testBundleIdentity(in: root)
+        try await testCleanupDestination(in: root)
         print("Installed application tests passed")
+    }
+
+    private static func testCleanupDestination(in root: URL) async throws {
+        let downloads = root.appendingPathComponent("Cleanup downloads", isDirectory: true)
+        let destination = root.appendingPathComponent("Cleanup apps", isDirectory: true)
+        let identifier = "com.example.Keep"
+        let app = try makeApp("Keep", in: destination, identifier: identifier)
+        let bundle = try makeApp("Keep", in: downloads, identifier: identifier)
+        let image = downloads.appendingPathComponent("Keep.dmg")
+        try Data([1]).write(to: image)
+        let moves = Mutex<[URL]>([])
+        let store = InstallStore(defaults: FixtureDefaults(downloads, destination), modelContext: nil) { url in
+            moves.withLock { $0.append(url) }
+        }
+        for source in [image, bundle] {
+            let kind = InstallableKind(url: source)!
+            let contents = source == bundle ? try AppBundleFingerprint.read(at: source) : nil
+            let key = InstallerFileSnapshot.read(at: source)!.historyKey(for: kind, contents: contents)
+            store.records.append(InstallRecord(
+                appName: "Keep", sourceName: source.lastPathComponent, sourceKey: key, bundleIdentifier: identifier,
+                appURL: app, date: Date(), result: .success, detail: ""
+            ))
+        }
+        func refresh() async {
+            store.setWatchedFolder(downloads)
+            await store.folderScan?.value
+            await store.applicationScan?.value
+        }
+        await refresh()
+        let stale = store.installedItems
+        precondition(stale.count == 2)
+        try files.moveItem(at: app, to: root.appendingPathComponent("Moved.app"))
+        for item in stale { await store.cleanup(item)?.value }
+        await store.folderScan?.value
+        precondition(moves.withLock { $0.isEmpty } && store.readyItems.count == 2,
+                     "Cleanup used a missing installed copy")
+
+        _ = try makeApp("Keep", in: destination, identifier: identifier)
+        await refresh()
+        let current = store.installedItems
+        precondition(current.count == 2)
+        // Replacing only Info.plist leaves the root identity unchanged.
+        let checks = current.compactMap { store.cleanup($0) }
+        _ = try makeApp("Keep", in: destination, identifier: "com.example.Other")
+        for check in checks { await check.value }
+        await store.folderScan?.value
+        precondition(moves.withLock { $0.isEmpty } && store.readyItems.count == 2,
+                     "Cleanup trusted a different app at the same path")
+
+        _ = try makeApp("Keep", in: destination, identifier: identifier)
+        await refresh()
+        let broken = store.installedItems
+        precondition(broken.count == 2)
+        // Keep the directory and its Info.plist but remove the executable
+        // after clicking cleanup, before the coordinated verification runs.
+        let pending = broken.compactMap { store.cleanup($0) }
+        precondition(pending.count == 2)
+        try files.removeItem(at: app.appendingPathComponent("Contents/MacOS/Keep"))
+        for check in pending { await check.value }
+        await store.folderScan?.value
+        precondition(moves.withLock { $0.isEmpty } && store.readyItems.count == 2,
+                     "Cleanup accepted an installed copy with no executable")
+
+        _ = try makeApp("Keep", in: destination, identifier: identifier)
+        await refresh()
+        let selected = store.installedItems
+        precondition(selected.count == 2)
+        try files.moveItem(at: app, to: root.appendingPathComponent("Previous Keep.app"))
+        _ = try makeApp("Keep", in: destination, identifier: identifier)
+        // A foreground refresh updates the Open cache while the old menu is open.
+        store.refreshInstalledApplications()
+        await store.applicationScan?.value
+        for item in selected { await store.cleanup(item)?.value }
+        await store.folderScan?.value
+        precondition(moves.withLock { $0.isEmpty },
+                     "A stale cleanup used the replacement directory in the Open cache")
+
+        let fresh = store.installedItems
+        precondition(fresh.count == 2)
+        for item in selected {
+            let row = AppItem(installableItem: item)
+            precondition(row.matchingInstaller(visible: fresh, hidden: []) == nil,
+                         "A stale menu picked up a different installed directory")
+        }
+        for item in fresh { await store.cleanup(item)?.value }
+        let deleted = moves.withLock { $0.map { $0.resolvingSymlinksInPath().path } }
+        let expected = [image, bundle].map { $0.resolvingSymlinksInPath().path }
+        precondition(deleted.count == 2 && Set(deleted) == Set(expected),
+                     "Fresh cleanup did not reach the two selected installers")
     }
 
     private static func testBundleIdentity(in root: URL) async throws {
@@ -126,6 +218,11 @@ struct InstalledApplicationTests {
         }
         await refresh()
         guard let installer = store.readyItems.first else { preconditionFailure("Missing tagged test bundle") }
+        var immediate: InstallableItem?
+        let observation = store.$installableItems.sink { rows in
+            if immediate == nil, let first = rows.first, case .installed = first.status { immediate = first }
+        }
+        defer { observation.cancel() }
         store.installNow(installer)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while store.records.isEmpty && .now < deadline {
@@ -136,6 +233,8 @@ struct InstalledApplicationTests {
         guard let record = store.records.first, record.result == .success, let app = record.appURL,
               let cleanup = store.installedItems.first else { preconditionFailure("Missing installed fixture") }
         precondition(record.bundleIdentifier == identifier && record.sourceKey != nil)
+        let identity = InstallerFileSnapshot.read(at: app)!.identity
+        precondition(immediate?.installedIdentity == identity && cleanup.installedIdentity == identity)
         precondition(store.currentJob?.installedBundleIdentifier == identifier)
         precondition(AppItem(installableItem: cleanup).installedBundleIdentifier == identifier)
         precondition(AppItem(installRecord: record).installedBundleIdentifier == identifier)
@@ -156,6 +255,7 @@ struct InstalledApplicationTests {
         await store.openInstalledApp { launched.append($0) }?.value
         await store.applicationScan?.value
         precondition(launched.isEmpty && store.currentJob == nil)
+        precondition(store.readyItems.first?.installedIdentity == nil)
         precondition(store.readyItems.count == 1 && store.installedRecordItems.isEmpty)
         await refresh()
         precondition(store.readyItems.count == 1 && store.installedRecordItems.isEmpty)

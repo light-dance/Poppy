@@ -53,6 +53,10 @@ struct ZipArchiveInspectorTests {
             "Plain.app"
         ])
         try await expectEntry("Download/Main.app", in: mixed, root: root)
+        let candidates = try await ZipArchiveInspector.appEntries(in: mixed)
+        guard candidates == ["Download/Main.app", "Download/Extras/Extra.app"] else {
+            throw Failure(description: "Unexpected ZIP installation candidates \(candidates)")
+        }
         let uninstaller = try await archive("Only.zip", in: root, entries: ["Uninstall.app/Contents/Info.plist"])
         try await expectEntry("Uninstall.app", in: uninstaller, root: root)
 

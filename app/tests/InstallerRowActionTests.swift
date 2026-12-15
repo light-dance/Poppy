@@ -55,6 +55,10 @@ struct InstallerRowActionTests {
         try expect(cleanup, visible: [installed], result: nil, "Cleanup crossed application identities")
 
         let hidden = AppItem(installableItem: second, isHidden: true)
+        guard ready.id != hidden.id,
+              hidden.id == AppItem(installableItem: second, isHidden: true).id else {
+            throw Failure(description: "Available and Hidden must have distinct, stable row identities in one lazy stack")
+        }
         try expect(ready, hidden: [second], result: nil, "Stale Hide targeted a hidden item")
         try expect(hidden, visible: [second], result: nil, "Stale Unhide targeted a visible item")
         try expect(hidden, hidden: [second], result: second, "Unchanged Unhide failed")
