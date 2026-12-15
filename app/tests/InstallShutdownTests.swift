@@ -82,7 +82,9 @@ struct InstallShutdownTests {
         let idle = InstallStore(defaults: defaults, modelContext: nil)
         idle.start()
         let initialScan = idle.folderScan
-        idle.didDetectInstaller(first)
+        idle.didDetectInstaller(
+            first, inspected: InstallerFileSnapshot.read(at: first), contents: try AppBundleFingerprint.read(at: first)
+        )
         precondition(idle.currentJob?.state == .awaitingApproval)
         let immediate = InstallTerminationController { preconditionFailure("Idle quit must not reply later") }
         precondition(immediate.requestTermination(of: idle) == .terminateNow)
@@ -90,7 +92,9 @@ struct InstallShutdownTests {
         precondition(initialScan?.isCancelled == true && idle.folderScan == nil && idle.readyItems.isEmpty)
         precondition(idle.currentJob == nil && !idle.isWatching)
         idle.start()
-        idle.didDetectInstaller(next)
+        idle.didDetectInstaller(
+            next, inspected: InstallerFileSnapshot.read(at: next), contents: try AppBundleFingerprint.read(at: next)
+        )
         idle.promptForLatestInstallableInWatchedFolder()
         idle.simulateNotification(.awaitingApproval)
         precondition(!idle.isWatching && idle.currentJob == nil && idle.simulatedJob == nil)

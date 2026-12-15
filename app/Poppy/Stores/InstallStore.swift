@@ -645,7 +645,14 @@ final class InstallStore: ObservableObject {
         if kind == .appBundle || !installableItems.contains(where: { $0.url == sourceURL && $0.snapshot == snapshot }) {
             scheduleMetadataRefresh()
         }
-        let version = InstallerVersion(file: snapshot, contents: contents)
+        // The watcher supplies a settled tree. Other prompt requests may use
+        // the matching background inventory, never just the app directory.
+        var bundle = contents
+        if kind == .appBundle, bundle == nil {
+            bundle = installableItems.first { $0.url == sourceURL && $0.snapshot == snapshot }?.bundleFingerprint
+            guard bundle != nil else { return }
+        }
+        let version = InstallerVersion(file: snapshot, contents: bundle)
         queuedJobs.removeAll { $0.sourceURL == sourceURL && $0.sourceVersion != version }
         if let currentJob, currentJob.state == .awaitingApproval, currentJob.sourceURL == sourceURL,
            currentJob.sourceVersion != version {

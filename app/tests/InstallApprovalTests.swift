@@ -85,12 +85,26 @@ struct InstallApprovalTests {
         }
         store.dismissCurrentJob()
         await store.folderScan?.value
+        store.stop()
+        store.promptForLatestInstallableInWatchedFolder()
+        guard store.currentJob?.sourceURL.lastPathComponent == "Sample.app",
+              store.currentJob?.sourceVersion?.contents != nil else {
+            throw Failure(description: "The latest-app prompt did not bind its approval to a bundle version")
+        }
+        try write(7, to: resource)
+        store.approveCurrentInstall()
+        try await waitFor("changed latest app did not settle") { store.installingItems.isEmpty && store.records.count == 3 }
+        guard store.records.first?.result == .failed, !files.fileExists(atPath: installed.path) else {
+            throw Failure(description: "The latest-app prompt installed a later edit")
+        }
+        store.dismissCurrentJob()
+        await store.folderScan?.value
         guard let row = store.readyItems.first(where: { $0.kind == .appBundle }) else {
             throw Failure(description: "Updated app was not available for a fresh install")
         }
         store.installNow(row)
         try await waitFor("could not install the refreshed version") { store.records.first?.result == .success }
-        guard try Data(contentsOf: installed.appendingPathComponent("Contents/Resource")) == Data([6, 6]) else {
+        guard try Data(contentsOf: installed.appendingPathComponent("Contents/Resource")) == Data([7, 7]) else {
             throw Failure(description: "Fresh request used the wrong app version")
         }
     }

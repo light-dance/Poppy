@@ -220,7 +220,7 @@ nonisolated final class InstallService: Sendable {
         )
         if let expectedVersion {
             guard expectedVersion.file == source.snapshot,
-                  expectedVersion.contents == nil || expectedVersion.contents == source.appContents else {
+                  expectedVersion.contents == source.appContents else {
                 throw InstallServiceError.missingFile(sourceURL)
             }
         }
