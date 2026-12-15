@@ -110,8 +110,11 @@ struct DownloadsWatcherTests {
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         let existing = folder.appendingPathComponent("Déjà vu.DMG")
         let replacement = folder.appendingPathComponent("Replaced.dmg")
+        let reused = folder.appendingPathComponent("Reused.dmg")
         try Data([1]).write(to: existing)
         try Data([2]).write(to: replacement)
+        try Data([3]).write(to: reused)
+        let originalIdentity = InstallerFileSnapshot.read(at: reused)!.identity
 
         let document = root.appendingPathComponent("Document.txt")
         let archive = root.appendingPathComponent("Document.zip")
@@ -133,13 +136,18 @@ struct DownloadsWatcherTests {
         // Do not yield after start: these files precede the first dispatch source callback.
         try Data([3]).write(to: replacement, options: .atomic)
         try Data([4]).write(to: folder.appendingPathComponent("Immediate.dmg"))
+        // Simulate a reused inode deterministically by changing only the birth time.
+        try files.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: reused.path)
+        let newIdentity = InstallerFileSnapshot.read(at: reused)!.identity
+        precondition(newIdentity.inode == originalIdentity.inode && newIdentity != originalIdentity)
         for index in 0..<12 {
             try files.copyItem(at: archive, to: folder.appendingPathComponent("Document-\(index).zip"))
         }
         try await eventually("Missed files added immediately at startup or detected a preexisting item") {
-            detected.sorted() == ["Immediate.dmg", "Replaced.dmg"] && ignored == 12
+            detected.sorted() == ["Immediate.dmg", "Replaced.dmg", "Reused.dmg"] && ignored == 12
         }
-        precondition(changes > 0 && changes < 12, "Every non-app archive requested a separate list refresh")
+        // Allow a registration scan plus one coalesced event batch. Each ignored ZIP must stay quiet.
+        precondition((1...2).contains(changes), "The startup batch caused excessive list refreshes")
     }
 
     private static func checkReadiness(in root: URL) async throws {
@@ -263,6 +271,29 @@ struct DownloadsWatcherTests {
         try writer.close()
         precondition(detected.isEmpty, "Prompted while a framework resource was still being copied")
         try await eventually("Did not detect the completed app") { detected == ["Copy.app"] }
+
+        // The root, executable and shallow directories can all look complete while a deep
+        // directory is temporarily unreadable. Two failed walks do not prove the app is stable.
+        let second = folder.appendingPathComponent("Retry.app", isDirectory: true)
+        try files.copyItem(at: contents.deletingLastPathComponent(), to: second)
+        let blocked = second.appendingPathComponent("Contents/Frameworks/Plugin.framework/Versions/A/Resources")
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path) }
+        try await Task.sleep(for: .milliseconds(1_300))
+        precondition(detected == ["Copy.app"], "Prompted for an unreadable app")
+
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path)
+        let lateFile = blocked.appendingPathComponent("Asset")
+        let shallow = InstallerFileSnapshot.read(at: second)
+        let lateWriter = try FileHandle(forWritingTo: lateFile)
+        for _ in 0..<7 {
+            try lateWriter.write(contentsOf: Data([3]))
+            try await Task.sleep(for: .milliseconds(180))
+        }
+        try lateWriter.close()
+        precondition(InstallerFileSnapshot.read(at: second) == shallow)
+        precondition(detected == ["Copy.app"], "A late write to a deep resource was missed")
+        try await eventually("A readable, completed app never recovered") { detected == ["Copy.app", "Retry.app"] }
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {

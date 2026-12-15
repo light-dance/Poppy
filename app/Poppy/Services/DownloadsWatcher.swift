@@ -7,7 +7,7 @@ final class DownloadsWatcher {
     private let onDetected: @MainActor (URL) -> Void
     private let onChanged: @MainActor () -> Void
     private let onLog: @MainActor (String) -> Void
-    private var initialInodes: [String: ino_t]?
+    private var initialIdentities: [String: InstallerFileSnapshot.Identity]?
     private var knownInstallables = [URL: InstallerFileSnapshot]()
     private var readinessTasks = [URL: Task<Void, Never>]()
     private var stalledDownloads = [URL: StalledDownload]()
@@ -58,7 +58,7 @@ final class DownloadsWatcher {
         stalledCheck?.cancel()
         stalledCheck = nil
         stalledDownloads.removeAll()
-        initialInodes = nil
+        initialIdentities = nil
         knownInstallables.removeAll()
     }
 
@@ -92,22 +92,23 @@ final class DownloadsWatcher {
         self.source = source
         source.resume()
 
-        guard let existing = initialInstallerInodes() else {
+        guard let existing = initialInstallerIdentities() else {
             source.cancel()
             self.source = nil
             return false
         }
-        initialInodes = existing
+        initialIdentities = existing
         onLog("Seeded \(existing.count) existing installable file(s)")
         return true
     }
 
-    /// Establish the startup boundary before returning from start(). Directory entries already
-    /// include inode numbers, so the main thread needs no per-file URL creation or metadata reads.
-    private func initialInstallerInodes() -> [String: ino_t]? {
+    /// Establish the startup boundary before returning from start(). Only read metadata for
+    /// installer names. A replacement can reuse the inode of a file removed just after startup.
+    private func initialInstallerIdentities() -> [String: InstallerFileSnapshot.Identity]? {
         guard let directory = opendir(downloadsURL.path) else { return nil }
         defer { closedir(directory) }
-        var result = [String: ino_t]()
+        let descriptor = dirfd(directory)
+        var result = [String: InstallerFileSnapshot.Identity]()
         while true {
             errno = 0
             guard let entry = readdir(directory) else { return errno == 0 ? result : nil }
@@ -120,7 +121,8 @@ final class DownloadsWatcher {
                   let kind = InstallableKind(pathExtension: String(name[name.index(after: dot)...])) else { continue }
             let type = entry.pointee.d_type
             guard type == DT_UNKNOWN || type == (kind == .appBundle ? DT_DIR : DT_REG) else { continue }
-            result[name] = entry.pointee.d_ino
+            guard let file = InstallerFileSnapshot.read(name, relativeTo: descriptor), kind.accepts(file) else { continue }
+            result[name] = file.identity
         }
     }
 
@@ -181,13 +183,12 @@ final class DownloadsWatcher {
     private func scanForReadyInstallables(_ current: [URL: InstallerFileSnapshot]) {
         var previous = knownInstallables
         knownInstallables = current
-        if let initialInodes {
-            self.initialInodes = nil
+        if let initialIdentities {
+            self.initialIdentities = nil
             previous = current.filter { url, file in
-                guard let inode = initialInodes[url.lastPathComponent] else { return false }
-                return inode == 0 || inode == file.identity.inode
+                initialIdentities[url.lastPathComponent] == file.identity
             }
-            guard previous.count != current.count || previous.count != initialInodes.count else { return }
+            guard previous.count != current.count || previous.count != initialIdentities.count else { return }
         } else if current == previous {
             return
         }
@@ -282,12 +283,15 @@ final class DownloadsWatcher {
             var failures = 0
             var archiveFooter: Data?
             var previous = await InstallerSample.read(at: url, kind: kind)
+            var previousContents: AppBundleFingerprint?
+            if !Task.isCancelled, kind == .appBundle, previous?.isReady == true {
+                previousContents = await AppBundleActivity.shared.fingerprint(at: url)
+            }
             while self != nil, !Task.isCancelled {
                 if failures >= 2, let sample = previous, sample.file.isRegularFile || !sample.isReady {
                     self?.watchForResume(url, file: sample.file, archiveFooter: archiveFooter)
                     return
                 }
-                let observedAt = Date.now
                 let delay: Duration = failures == 0 ? .milliseconds(750) : .seconds(min(failures, 2))
                 try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
@@ -301,6 +305,7 @@ final class DownloadsWatcher {
                 if sample != previous {
                     previous = sample
                     archiveFooter = nil
+                    previousContents = nil
                     failures = 0
                     continue
                 }
@@ -310,10 +315,12 @@ final class DownloadsWatcher {
                 }
 
                 if kind == .appBundle {
-                    let changing = await AppBundleActivity.shared.hasChanges(in: url, since: observedAt)
+                    // A write can start in a previously visited directory while a walk is still
+                    // running. Require two complete matching walks separated by the settling delay.
+                    let contents = await AppBundleActivity.shared.fingerprint(at: url)
                     guard !Task.isCancelled else { return }
-                    if changing {
-                        // Back off during a long copy, without ever treating continued writes as a failure.
+                    guard let contents, contents == previousContents else {
+                        previousContents = contents
                         failures = min(failures + 1, 2)
                         continue
                     }
@@ -410,23 +417,8 @@ private nonisolated struct InstallerSample: Equatable, Sendable {
 private actor AppBundleActivity {
     static let shared = AppBundleActivity()
 
-    /// Only check an otherwise ready bundle. A write deep inside a framework need not touch
-    /// the app root, executable or top-level directories. Stop at the first sign of activity.
-    func hasChanges(in url: URL, since cutoff: Date) -> Bool {
-        guard !Task.isCancelled else { return false }
-        let keys: Set<URLResourceKey> = [.attributeModificationDateKey, .contentModificationDateKey]
-        guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) else {
-            return false
-        }
-        for case let child as URL in entries {
-            guard !Task.isCancelled else { return false }
-            guard let values = try? child.resourceValues(forKeys: keys) else { continue }
-            // ctime still changes if a copying tool restores the original modification date.
-            if let date = values.attributeModificationDate ?? values.contentModificationDate,
-               date > cutoff, date <= .now {
-                return true
-            }
-        }
-        return false
+    // Unreadable subtrees and transient failures must never count as a stable bundle.
+    func fingerprint(at url: URL) -> AppBundleFingerprint? {
+        try? AppBundleFingerprint.read(at: url)
     }
 }
