@@ -154,11 +154,11 @@ struct DownloadsWatcherTests {
         let folder = root.appendingPathComponent("Readiness", isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         var detected: [String] = []
-        var failedRead = false
+        var failedReads = 0
         let watcher = DownloadsWatcher(
             downloadsURL: folder,
             onDetected: { detected.append($0.lastPathComponent) },
-            onLog: { if $0.contains("Zip inspection failed") { failedRead = true } }
+            onLog: { if $0.contains("Zip inspection failed") { failedReads += 1 } }
         )
         watcher.start()
         defer { watcher.stop() }
@@ -169,7 +169,7 @@ struct DownloadsWatcherTests {
         try Data().write(to: disk)
         try Data([1]).write(to: archive)
         try files.createDirectory(at: app, withIntermediateDirectories: false)
-        try await eventually("No failed read of incomplete ZIP") { failedRead }
+        try await eventually("No failed read of incomplete ZIP") { failedReads > 0 }
         precondition(detected.isEmpty, "Empty, incomplete or unreadable files should not trigger prompts")
 
         // File writes are not directory events. The watcher must check fresh sizes until they settle.
@@ -204,6 +204,7 @@ struct DownloadsWatcherTests {
             arguments: ["-c", "-k", "--keepParent", app.path, fixture.path]
         )
         precondition(result.status == 0)
+        precondition(failedReads == 2, "Unchanged ZIP data was repeatedly inspected")
         let zipWriter = try FileHandle(forWritingTo: archive)
         try zipWriter.write(contentsOf: Data(contentsOf: fixture))
         try zipWriter.close()
@@ -211,13 +212,25 @@ struct DownloadsWatcherTests {
             detected.sorted() == ["Growing.app", "Growing.dmg", "Growing.dmg", "Growing.zip"]
         }
 
+        // An in-place repair can preserve both size and modification date.
+        let paused = folder.appendingPathComponent("Paused.zip")
+        let valid = try Data(contentsOf: fixture)
+        try Data(repeating: 0, count: valid.count).write(to: paused)
+        let originalDate = InstallerFileSnapshot.read(at: paused)!.modificationDate
+        try await eventually("ZIP did not enter stalled monitoring") { failedReads == 4 }
+        let pausedWriter = try FileHandle(forWritingTo: paused)
+        try pausedWriter.write(contentsOf: valid)
+        try pausedWriter.close()
+        try files.setAttributes([.modificationDate: originalDate], ofItemAtPath: paused.path)
+        try await eventually("Missed an in-place ZIP repair") { detected.last == "Paused.zip" }
+
         // A file that disappears before the stability check must never trigger an install.
         let transient = folder.appendingPathComponent("Transient.dmg")
         try Data([1]).write(to: transient)
         try await Task.sleep(for: .milliseconds(250))
         try files.removeItem(at: transient)
         try await Task.sleep(for: .seconds(1))
-        precondition(detected.count == 4, "Stale or duplicate prompt")
+        precondition(detected.count == 5, "Stale or duplicate prompt")
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {
