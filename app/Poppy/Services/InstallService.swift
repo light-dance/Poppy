@@ -201,6 +201,8 @@ nonisolated final class InstallService: Sendable {
         let attachment: DiskImageService.Attachment
         do {
             attachment = try await diskImages.attach(source.url)
+        } catch let failure as DiskImageService.CleanupFailure {
+            throw failure
         } catch {
             if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
             throw error
@@ -216,7 +218,9 @@ nonisolated final class InstallService: Sendable {
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
             result = try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: false)
         } catch {
-            await diskImages.detach(attachment)
+            if let warning = await diskImages.detach(attachment) {
+                throw DiskImageService.CleanupFailure(cause: error, warning: warning)
+            }
             throw error
         }
 

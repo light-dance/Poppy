@@ -2,6 +2,13 @@ import Darwin
 import Foundation
 
 nonisolated struct DiskImageService: Sendable {
+    struct CleanupFailure: LocalizedError {
+        let cause: any Error
+        let warning: String
+
+        var errorDescription: String? { "\(cause.localizedDescription) \(warning)" }
+    }
+
     struct Attachment: Sendable {
         let mountPoints: [URL]
         fileprivate let privateRoot: URL?
@@ -30,8 +37,12 @@ nonisolated struct DiskImageService: Sendable {
 
     init(
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-        run: @Sendable @escaping ([String]) async throws -> ShellResult = {
-            try await Shell.run("/usr/bin/hdiutil", arguments: $0)
+        run: @Sendable @escaping ([String]) async throws -> ShellResult = { arguments in
+            // Checking the inventory and releasing a mount should stay short even
+            // when the install has already been cancelled. A large image can take
+            // longer to verify during attach.
+            let timeout: Duration = arguments.first == "attach" ? .seconds(5 * 60) : .seconds(15)
+            return try await Shell.run("/usr/bin/hdiutil", arguments: arguments, timeout: timeout)
         }
     ) {
         self.temporaryDirectory = temporaryDirectory
@@ -39,6 +50,7 @@ nonisolated struct DiskImageService: Sendable {
     }
 
     func attach(_ imageURL: URL) async throws -> Attachment {
+        try Task.checkCancellation()
         // Reattaching an image can either reuse the user's mount or fail with
         // "Resource busy". Neither case gives Poppy permission to eject it.
         if let existing = try await attachedImage(at: imageURL) {
@@ -54,22 +66,32 @@ nonisolated struct DiskImageService: Sendable {
         // rmdir only removes an empty folder. Never recursively delete a mount tree.
         defer { _ = rmdir(root.path) }
 
-        // Let an in-flight attach finish so a cancelled install can still release it.
-        let result = try await Task {
+        // Give an in-flight mount a chance to report its volumes before stopping
+        // an unresponsive tool. Cancellation must still run the recovery path.
+        let command = Task {
             try await run([
                 "attach", "-plist", "-nobrowse", "-noautoopen", "-readonly",
                 "-mountrandom", root.path, imageURL.path
             ])
-        }.value
-        let reported = Self.plist(result.output).map(Image.init)
-        if result.status == 0, let reported, !reported.mountPoints.isEmpty {
+        }
+        let outcome = await withTaskCancellationHandler {
+            await command.result
+        } onCancel: {
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                command.cancel()
+            }
+        }
+        let result = try? outcome.get()
+        let reported = result.flatMap { Self.plist($0.output) }.map(Image.init)
+        if result?.status == 0, let reported, !reported.mountPoints.isEmpty {
             return Self.attachment(reported.mountPoints, root: root)
         }
 
         // If hdiutil returned an incomplete response, recover only the matching
         // image. A failed or cancelled attach may still have created a mount.
-        let observed = await Task { try? await attachedImage(at: imageURL) }.value
-        if result.status == 0, let observed, !observed.mountPoints.isEmpty {
+        let observed = await recoverImage(at: imageURL, interrupted: result?.status != 0)
+        if result?.status == 0, let observed, !observed.mountPoints.isEmpty {
             return Self.attachment(observed.mountPoints, root: root)
         }
         var points = (reported?.mountPoints ?? []) + (observed?.mountPoints ?? [])
@@ -85,10 +107,29 @@ nonisolated struct DiskImageService: Sendable {
             // current image record and never retry a potentially recycled device.
             warning = await detachIgnoringCancellation(device, root: root, attempts: 1)
         }
+        let failure: any Error
+        switch outcome {
+        case .failure(let error): failure = error
+        case .success(let result) where result.status != 0: failure = InstallServiceError.attachFailed(Self.message(result))
+        case .success: failure = InstallServiceError.noMountPoint
+        }
+        if let warning { throw CleanupFailure(cause: failure, warning: warning) }
+        if let warning = Self.removeEmptyFolders(at: root) {
+            throw CleanupFailure(cause: failure, warning: warning)
+        }
         try Task.checkCancellation()
-        if let warning { throw InstallServiceError.attachFailed(warning) }
-        guard result.status == 0 else { throw InstallServiceError.attachFailed(Self.message(result)) }
-        throw InstallServiceError.noMountPoint
+        throw failure
+    }
+
+    private func recoverImage(at url: URL, interrupted: Bool) async -> Image? {
+        await Task {
+            let initial = try? await attachedImage(at: url)
+            guard interrupted, initial?.mountPoints.isEmpty ?? true else { return initial }
+            // Disk Arbitration may finish mounting just after hdiutil exits.
+            // A failed first inventory check also needs this second chance.
+            try? await Task.sleep(for: .milliseconds(500))
+            return (try? await attachedImage(at: url)) ?? initial
+        }.value
     }
 
     @discardableResult
@@ -105,11 +146,7 @@ nonisolated struct DiskImageService: Sendable {
                 do {
                     let result = try await run(["detach", target])
                     if result.status == 0 {
-                        // Some filesystems leave an empty mount folder after detach.
-                        let children = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                        for child in children ?? [] { _ = rmdir(child.path) }
-                        _ = rmdir(root.path)
-                        return nil
+                        return Self.removeEmptyFolders(at: root)
                     }
                     lastError = Self.message(result)
                 } catch {
@@ -118,6 +155,16 @@ nonisolated struct DiskImageService: Sendable {
             }
             return "The disk image at \(target) could not be unmounted. \(lastError)"
         }.value
+    }
+
+    private static func removeEmptyFolders(at root: URL) -> String? {
+        // Interrupted attaches and successful detaches can leave empty mount folders.
+        if InstallerFileSnapshot.read(at: root)?.isDirectory == true {
+            let children = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            for child in children ?? [] { _ = rmdir(child.path) }
+        }
+        if rmdir(root.path) == 0 || errno == ENOENT { return nil }
+        return "Could not confirm that the disk image at \(root.path) was unmounted."
     }
 
     private func attachedImage(at url: URL) async throws -> Image? {
