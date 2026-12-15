@@ -12,12 +12,13 @@ struct ChangingPromptTests {
             async let queued: Void = run("Queued", checkQueue)
             async let resumed: Void = run("Resumed", checkResumed)
             async let paused: Void = run("Paused", checkPaused)
+            async let restricted: Void = run("Restricted", checkRestrictedResume)
             async let switched: Void = run("Reconnect", checkReconnect)
             async let archives: Void = run("ZIP", checkArchive)
             async let bundles: Void = run("App", checkApp)
             async let nested: Void = run("Nested", checkNestedApp)
             async let resumeApps: Void = run("ResumedApps", checkResumedApps)
-            _ = try await (growing, queued, resumed, paused, switched, archives, bundles, nested, resumeApps)
+            _ = try await (growing, queued, resumed, paused, restricted, switched, archives, bundles, nested, resumeApps)
         } catch {
             print(error)
             exit(1)
@@ -210,6 +211,59 @@ struct ChangingPromptTests {
         let detected = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
         guard store.currentJob == nil && detected.count == 3 else {
             throw Failure(description: "Restart re-prompted for an unmonitored download")
+        }
+    }
+
+    private static func checkRestrictedResume(_ store: InstallStore, _ inbox: URL) async throws {
+        let files = FileManager.default
+        let first = inbox.appendingPathComponent("First.dmg")
+        let second = inbox.appendingPathComponent("Second.dmg")
+        store.start()
+        try Data([1]).write(to: first)
+        let original = try await prompt(store, for: first)
+        let writer = try FileHandle(forWritingTo: first)
+        defer { try? writer.close() }
+        try Data([2]).write(to: second)
+        try await wait("Missing queued prompt before access loss") {
+            store.diagnosticLogEntries.contains { $0.message == "Queuing detected installer: Second.dmg" }
+        }
+
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path) }
+        for permissions in [0o400, 0] {
+            // First deny metadata lookups, then make the directory itself unreadable.
+            store.stop()
+            try files.setAttributes([.posixPermissions: permissions], ofItemAtPath: inbox.path)
+            do {
+                _ = try InstallerFileSnapshot.readIfPresent(at: first)
+                throw Failure(description: "Expected a denied file lookup")
+            } catch let error as POSIXError where error.code == .EACCES || error.code == .EPERM {}
+            store.start()
+            store.approveCurrentInstall()
+            try await Task.sleep(for: .milliseconds(250))
+            guard store.currentJob == original, store.records.isEmpty else {
+                throw Failure(description: "A denied lookup discarded or approved a pending download")
+            }
+            if permissions == 0 {
+                try writer.write(contentsOf: Data([3, 4]))
+            }
+            let scans = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Scanned 2 ") }.count
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inbox.path)
+            store.reconcileWatcherAfterWake()
+            try await wait("Missing baseline after restoring access") {
+                store.diagnosticLogEntries.filter { $0.message.hasPrefix("Scanned 2 ") }.count > scans
+            }
+            if permissions != 0, store.currentJob != original {
+                throw Failure(description: "An unchanged prompt was lost after restoring access")
+            }
+        }
+
+        let promoted = try await prompt(store, for: second)
+        try Data([2, 3]).write(to: second)
+        _ = try await prompt(store, for: second, replacing: promoted)
+        store.cancelCurrentInstall()
+        let detections = store.diagnosticLogEntries.filter { $0.message.hasPrefix("Detected installer:") }
+        guard store.currentJob == nil && detections.count == 3 else {
+            throw Failure(description: "A file changed during access loss was offered as a new download")
         }
     }
 

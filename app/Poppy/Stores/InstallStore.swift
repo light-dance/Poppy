@@ -119,9 +119,6 @@ final class InstallStore: ObservableObject {
 
     func start() {
         guard !isTerminating, watcher == nil else { return }
-        // Files changed while paused belong to the new baseline. Discard stale
-        // decisions before a watcher can request another prompt for them.
-        removeJobsForMissingInstallers()
         scanWatchedFolder()
         watcher = DownloadsWatcher(
             downloadsURL: watchedFolderURL,
@@ -141,12 +138,11 @@ final class InstallStore: ObservableObject {
         )
         watcher?.start()
         // A pending download otherwise looks like an ordinary startup file.
-        if let currentJob { monitorPendingApproval(currentJob, resuming: true) }
-        for job in queuedJobs { monitorPendingApproval(job, resuming: true) }
+        removeJobsForMissingInstallers(resuming: true)
         isWatching = true
     }
 
-    private func monitorPendingApproval(_ job: InstallJob, resuming: Bool = false) {
+    private func monitorPendingApproval(_ job: InstallJob, resuming: Bool = false, waitingForAccess: Bool = false) {
         guard job.monitorsSourceChanges, job.state == .awaitingApproval, let version = job.sourceVersion else { return }
         if resuming && job.kind == .appBundle {
             // The root alone cannot tell us if the bundle changed while paused.
@@ -154,7 +150,7 @@ final class InstallStore: ObservableObject {
             resumingBundleApprovals.insert(job.id)
             return
         }
-        watcher?.monitorPendingApproval(at: job.sourceURL, version: version)
+        watcher?.monitorPendingApproval(at: job.sourceURL, version: version, waitingForAccess: waitingForAccess)
     }
 
     private func resumeBundleApprovals(using inventory: InstallerInventory) {
@@ -351,13 +347,17 @@ final class InstallStore: ObservableObject {
 
     func approveCurrentInstall() {
         guard let job = currentJob, job.state == .awaitingApproval, activeInstallJobID == nil else { return }
-        guard hasCurrentPendingVersion(job) else {
+        switch pendingVersion(of: job) {
+        case .unavailable:
+            return
+        case .stale:
             advanceToNextJob()
             scanWatchedFolder()
             return
+        case .current:
+            watcher?.stopMonitoringApproval(at: job.sourceURL)
+            install(job: job)
         }
-        watcher?.stopMonitoringApproval(at: job.sourceURL)
-        install(job: job)
     }
 
     func installNow(_ item: InstallableItem) {
@@ -938,25 +938,42 @@ final class InstallStore: ObservableObject {
         scheduleMetadataRefresh()
     }
 
-    private func hasCurrentPendingVersion(_ job: InstallJob) -> Bool {
-        guard !job.hasCurrentVersion else { return true }
+    private enum PendingVersion { case current, stale, unavailable }
+
+    private func pendingVersion(of job: InstallJob) -> PendingVersion {
+        do {
+            if let file = job.sourceVersion?.file, try InstallerFileSnapshot.readIfPresent(at: job.sourceURL) == file {
+                return .current
+            }
+        } catch {
+            // A failed lookup cannot authorize an install or prove an approval obsolete.
+            if job.monitorsSourceChanges {
+                monitorPendingApproval(job, waitingForAccess: true)
+                return .unavailable
+            }
+        }
         // A stale notification can be acted on before the next watcher check.
         watcher?.refreshPendingApproval(at: job.sourceURL)
-        return false
+        return .stale
     }
 
     private func discardStaleQueueHead() {
-        while let next = queuedJobs.first, !hasCurrentPendingVersion(next) {
+        while let next = queuedJobs.first, pendingVersion(of: next) == .stale {
             queuedJobs.removeFirst()
         }
     }
 
     /// A replacement at the same path needs its own approval, even when its size is unchanged.
-    private func removeJobsForMissingInstallers() {
-        queuedJobs.removeAll { !hasCurrentPendingVersion($0) }
+    private func removeJobsForMissingInstallers(resuming: Bool = false) {
+        func stale(_ job: InstallJob) -> Bool {
+            let version = pendingVersion(of: job)
+            if resuming && version == .current { monitorPendingApproval(job, resuming: true) }
+            return version == .stale
+        }
+        queuedJobs.removeAll { stale($0) }
         if let currentJob,
            currentJob.state == .awaitingApproval,
-           !hasCurrentPendingVersion(currentJob) {
+           stale(currentJob) {
             addDiagnosticLog("Installer moved or replaced before approval: \(currentJob.sourceURL.lastPathComponent)")
             advanceToNextJob()
         }
