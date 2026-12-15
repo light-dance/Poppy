@@ -235,3 +235,32 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         window.makeKeyAndOrderFront(nil)
     }
 }
+
+/// Handle only Poppy's exact key equivalents. Returning true also swallows
+/// repeats so AppKit cannot use a held shortcut for a different menu command.
+enum AppShortcut {
+    case toggleWatching
+    case openLogs
+    case toggleDebugMenu
+
+    static func handle(
+        unmodifiedKey: String?, modifiers: NSEvent.ModifierFlags, isRepeat: Bool,
+        inDialog: Bool, canOpenLogs: @autoclosure () -> Bool, perform: (Self) -> Void
+    ) -> Bool {
+        guard !inDialog else { return false }
+        let flags = modifiers.intersection([.command, .shift, .control, .option, .function])
+        let shortcut: Self
+        switch unmodifiedKey?.lowercased() {
+        case "w" where flags == [.command, .option]:
+            shortcut = .toggleWatching
+        case "l" where flags == [.command, .option] && canOpenLogs():
+            shortcut = .openLogs
+        case "." where flags == [.command, .shift]:
+            shortcut = .toggleDebugMenu
+        default:
+            return false
+        }
+        if !isRepeat { perform(shortcut) }
+        return true
+    }
+}
