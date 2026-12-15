@@ -21,6 +21,7 @@ struct AppItem: Identifiable, Equatable {
     let installStartedDate: Date?
     let sizeBytes: Int64?
     let isDebugSample: Bool
+    private var installer: InstallableItem?
 
     init(
         id: String,
@@ -95,6 +96,15 @@ struct AppItem: Identifiable, Equatable {
             sizeBytes: item.sizeBytes,
             isDebugSample: false
         )
+        self.installer = item
+    }
+
+    // A menu can outlive a list refresh. A stable row ID alone cannot distinguish
+    // an in-place rewrite or a cleanup item that has since become Ready.
+    func matchingInstaller(visible: [InstallableItem], hidden: [InstallableItem]) -> InstallableItem? {
+        guard let installer else { return nil }
+        let items = state == .hidden ? hidden : visible
+        return items.contains(installer) ? installer : nil
     }
 
     init(installRecord record: InstallRecord) {
