@@ -594,13 +594,7 @@ final class DownloadsWatcher {
     }
 
     private nonisolated static func currentInstallables(in downloadsURL: URL) -> [URL: InstallerFileSnapshot]? {
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: downloadsURL,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return nil
-        }
+        guard let urls = try? InstallerFileSnapshot.contentsOfDirectory(at: downloadsURL) else { return nil }
 
         var result = [URL: InstallerFileSnapshot]()
         do {

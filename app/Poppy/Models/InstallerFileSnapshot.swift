@@ -20,6 +20,27 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     var isRegularFile: Bool { type == S_IFREG }
     var isSymbolicLink: Bool { type == S_IFLNK }
 
+    /// Foundation rejects a final directory symlink and can replace an ancestor symlink
+    /// with its target path. List the resolved directory but keep each child's configured URL.
+    static func contentsOfDirectory(
+        at folder: URL, includingPropertiesForKeys keys: [URLResourceKey]? = nil
+    ) throws -> [URL] {
+        let resolved = folder.resolvingSymlinksInPath()
+        let linked = resolved.path != folder.path
+        let original = linked ? try readIfPresent(at: resolved) : nil
+        let children = try FileManager.default.contentsOfDirectory(
+            at: resolved, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+        )
+        guard linked else { return children }
+
+        // A retargeted link must not project the old directory's names onto a new folder.
+        guard let original, original.isDirectory, folder.resolvingSymlinksInPath().path == resolved.path,
+              try readIfPresent(at: resolved)?.identity == original.identity else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return children.map { folder.appendingPathComponent($0.lastPathComponent, isDirectory: $0.hasDirectoryPath) }
+    }
+
     static func read(at url: URL) -> Self? {
         try? readIfPresent(at: url)
     }
