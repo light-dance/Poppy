@@ -7,6 +7,8 @@ import Foundation
 /// Each entry is observed independently. An external writer can still race the
 /// scan or change a file between verification and replacement.
 nonisolated struct AppBundleFingerprint: Equatable, Sendable {
+    /// Logical bytes of regular files, counting hard links once per path.
+    /// Directories, symbolic links and special files do not contribute.
     private(set) var sizeBytes: Int64 = 0
     private var count = 0
     private var sum: UInt64 = 0

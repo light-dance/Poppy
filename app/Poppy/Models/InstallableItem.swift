@@ -51,7 +51,7 @@ nonisolated struct InstallableItem: Identifiable, Equatable, Sendable {
         return "\(file.device):\(file.inode):\(file.creationDate.timeIntervalSinceReferenceDate.bitPattern):\(url.path)"
     }
     let url: URL
-    let snapshot: InstallerFileSnapshot
+    var snapshot: InstallerFileSnapshot
     let bundleFingerprint: AppBundleFingerprint?
     let kind: InstallableKind
     var status: Status
