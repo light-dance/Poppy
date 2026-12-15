@@ -13,6 +13,14 @@ protocol WindowApplication: AnyObject {
 extension NSApplication: WindowApplication {}
 
 @MainActor
+protocol WindowVisibility {
+    var isVisible: Bool { get }
+    var isMiniaturized: Bool { get }
+}
+
+extension NSWindow: WindowVisibility {}
+
+@MainActor
 final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate {
     static let hideInDockKey = "hideInDock"
     static let hideInMenuBarKey = "hideInMenuBar"
@@ -199,10 +207,17 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     }
 
     private func updateActivationPolicy() {
-        // Only normal app windows count. An install panel must never reveal the Dock icon.
-        let hasWindow = mainWindow?.isVisible == true || mainWindow?.isMiniaturized == true
-            || secondaryWindows.allObjects.contains { $0.isVisible || $0.isMiniaturized }
-        setActivationPolicy(hideInDock && !hasWindow ? .accessory : .regular)
+        setActivationPolicy(activationPolicy(main: mainWindow, secondary: secondaryWindows.allObjects))
+    }
+
+    // Only normal app windows count. A minimized window needs its Dock entry for
+    // restoration, independent of whether the menu bar icon is shown.
+    func activationPolicy<Window: WindowVisibility>(
+        main: Window?, secondary: [Window]
+    ) -> NSApplication.ActivationPolicy {
+        let hasWindow = main?.isVisible == true || main?.isMiniaturized == true
+            || secondary.contains { $0.isVisible || $0.isMiniaturized }
+        return hideInDock && !hasWindow ? .accessory : .regular
     }
 
     private func setActivationPolicy(_ policy: NSApplication.ActivationPolicy) {
