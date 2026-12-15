@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 private nonisolated enum Scenario: CaseIterable, Sendable {
@@ -9,8 +10,9 @@ private nonisolated enum Scenario: CaseIterable, Sendable {
     case rewriteWhileAttaching, rewriteBeforeCleanup
 }
 
-private nonisolated struct Failure: Error, CustomStringConvertible {
+private nonisolated struct Failure: LocalizedError, CustomStringConvertible {
     let description: String
+    var errorDescription: String? { description }
 }
 
 private nonisolated final class TestFiles: FileManager, @unchecked Sendable {
@@ -59,10 +61,11 @@ private actor ImageTool {
             }
             return try plist(["images": images])
         case "attach":
-            guard timeout == .seconds(5 * 60), arguments.last == image.path,
+            guard timeout == .seconds(5 * 60), let path = arguments.last,
+                  URL(fileURLWithPath: path).resolvingSymlinksInPath() == image.resolvingSymlinksInPath(),
                   arguments.contains("-readonly"),
                   let index = arguments.firstIndex(of: "-mountrandom"), index + 1 < arguments.count else {
-                throw Failure(description: "Expected a read-only private mount")
+                throw Failure(description: "Expected a read-only private mount of \(image.path), got \(arguments) with timeout \(timeout)")
             }
             let root = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
             let mount = root.appendingPathComponent("dmg.random", isDirectory: true)
@@ -144,13 +147,42 @@ private actor ImageTool {
 
 @main
 struct DiskImageTests {
-    static func main() async throws {
-        for scenario in Scenario.allCases { try await test(scenario) }
+    static func main() async {
+        do {
+            for scenario in Scenario.allCases { try await test(scenario) }
+        } catch {
+            print(error)
+            exit(1)
+        }
+    }
+
+    private static func checkRetainedRow(_ service: InstallService, in root: URL) async throws {
+        let domain = "PoppyTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set(false, forKey: DeleteAfterInstall.storageKey)
+        defaults.set(root.appendingPathComponent("Keep").path, forKey: "installFolderPath")
+        let store = InstallStore(defaults: defaults, modelContext: nil, installer: service)
+        store.setWatchedFolder(root)
+        await store.folderScan?.value
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing disk image") }
+        var installed: InstallableItem?
+        let observation = store.$records.dropFirst().sink { _ in installed = store.installedItems.first }
+        defer { observation.cancel() }
+        store.installNow(item)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.records.isEmpty, .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        await store.folderScan?.value
+        guard let installed, installed.snapshot == InstallerFileSnapshot.read(at: item.url),
+              installed.snapshot.changeDate != item.snapshot.changeDate else {
+            throw Failure(description: "Missing post-attach metadata. \(store.records.first?.detail ?? "No result")")
+        }
     }
 
     private static func test(_ scenario: Scenario) async throws {
         let files = TestFiles()
-        let root = files.temporaryDirectory.appendingPathComponent("PoppyImageTests-\(UUID().uuidString)", isDirectory: true)
+        let root = files.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("PoppyImageTests-\(UUID().uuidString)", isDirectory: true)
         let volume = root.appendingPathComponent("Volume", isDirectory: true)
         let app = volume.appendingPathComponent("Sample.app/Contents", isDirectory: true)
         let bin = app.appendingPathComponent("MacOS", isDirectory: true)
@@ -170,6 +202,13 @@ struct DiskImageTests {
             fileManager: files,
             diskImages: DiskImageService(temporaryDirectory: root) { try await tool.run($0, timeout: $1) }
         )
+        if scenario == .fresh {
+            let retained = ImageTool(scenario: .fresh, image: image, fixture: volume)
+            try await checkRetainedRow(InstallService(
+                fileManager: files,
+                diskImages: DiskImageService(temporaryDirectory: root) { try await retained.run($0, timeout: $1) }
+            ), in: root)
+        }
 
         let task = Task {
             try await service.install(
