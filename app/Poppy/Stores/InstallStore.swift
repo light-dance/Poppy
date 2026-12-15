@@ -809,7 +809,8 @@ final class InstallStore: ObservableObject {
         // Read-only mounting can update an image's ctime. Only adopt the
         // version verified by the installer, never a later file at its path.
         if let result, let current = InstallerFileSnapshot.read(at: item.url),
-           current.identity == item.snapshot.identity, result.sourceKey == current.historyKey(for: item.kind) {
+           current.identity == item.snapshot.identity,
+           result.sourceKey == current.historyKey(for: item.kind, contents: item.bundleFingerprint) {
             item.snapshot = current
             item.status = .installed(appURL: result.appURL, installedAt: Date())
             item.installedBundleIdentifier = result.bundleIdentifier

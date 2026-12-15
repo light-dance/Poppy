@@ -228,7 +228,9 @@ nonisolated final class InstallService: Sendable {
                     throw InstallServiceError.missingFile(sourceURL)
                 }
                 return InstallResult(
-                    appURL: sourceURL, warnings: [], sourceKey: source.snapshot.historyKey(for: kind), installedCopy: copy
+                    appURL: sourceURL, warnings: [],
+                    sourceKey: source.snapshot.historyKey(for: kind, contents: source.appContents),
+                    installedCopy: copy
                 )
             }
 
@@ -259,7 +261,7 @@ nonisolated final class InstallService: Sendable {
             result = try await installZipArchive(source, installDirectory: installDirectory, progress: progress)
         }
 
-        result.sourceKey = source.snapshot.historyKey(for: kind)
+        result.sourceKey = source.snapshot.historyKey(for: kind, contents: source.appContents)
         if shouldCleanUp, !Task.isCancelled { await progress("Cleaning up download") }
         if shouldCleanUp || result.previousVersion != nil {
             finishCleanup(&result, source: source, removeDownload: shouldCleanUp)

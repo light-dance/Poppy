@@ -23,24 +23,35 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
     // Persist the file's identity and version, never a process-randomized hash.
     // Favor showing a tagged download as Ready over offering to
     // clean up a file rewritten in place with its original mtime restored.
-    func historyKey(for kind: InstallableKind) -> String {
+    func historyKey(for kind: InstallableKind, contents: AppBundleFingerprint? = nil) -> String {
         let birth = identity.creationDate.timeIntervalSinceReferenceDate.bitPattern
         let modified = modificationDate.timeIntervalSinceReferenceDate.bitPattern
         let changed = changeDate.timeIntervalSinceReferenceDate.bitPattern
-        return "\(identity.device):\(identity.inode):\(birth):\(modified):\(changed):\(size)"
+        let key = "\(identity.device):\(identity.inode):\(birth):\(modified):\(changed):\(size)"
+        if kind == .appBundle, let contents { return "bundle-v1:" + key + ":" + contents.historyKey }
+        return key
     }
 
     static func read(at url: URL) -> Self? {
-        guard url.isFileURL else { return nil }
+        try? readIfPresent(at: url)
+    }
+
+    /// A missing entry can be removed from a watcher baseline. Access and I/O failures
+    /// must preserve it for retry, or an old installer can look like a new download.
+    static func readIfPresent(at url: URL) throws -> Self? {
+        guard url.isFileURL else { throw POSIXError(.EINVAL) }
         // A trailing slash makes the system follow directory symlinks.
         var path = url.path
         while path.hasSuffix("/") && path != "/" { path.removeLast() }
-        return read(path, relativeTo: AT_FDCWD)
+        return try readIfPresent(path, relativeTo: AT_FDCWD)
     }
 
-    static func read(_ path: String, relativeTo directory: Int32) -> Self? {
+    static func readIfPresent(_ path: String, relativeTo directory: Int32) throws -> Self? {
+        guard !path.utf8.contains(0) else { throw POSIXError(.EINVAL) }
         var info = stat()
-        guard !path.utf8.contains(0), fstatat(directory, path, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        let failure = path.withCString { fstatat(directory, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno }
+        if failure == ENOENT { return nil }
+        guard failure == 0 else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
         return Self(
             identity: Identity(
                 device: info.st_dev,
