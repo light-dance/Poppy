@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "511e2fb2741c",
+  "strategy": "manual-commit",
+  "branch": "feat/background-installer-list",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Stores/InstallStore.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/51/1e2fb2741c/0/metadata.json",
+      "transcript": "/51/1e2fb2741c/0/full.jsonl",
+      "compact_transcript": "/51/1e2fb2741c/0/transcript.jsonl",
+      "content_hash": "/51/1e2fb2741c/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 11725,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 900021,
+    "output_tokens": 1241,
+    "api_call_count": 14
+  },
+  "redaction": {
+    "replacements": 1802,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 1802,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
