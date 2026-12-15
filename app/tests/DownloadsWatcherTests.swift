@@ -24,6 +24,7 @@ struct DownloadsWatcherTests {
         try checkFileSnapshots(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkReadiness(in: root)
+        try await checkNestedBundleCopy(in: root)
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -231,6 +232,60 @@ struct DownloadsWatcherTests {
         try files.removeItem(at: transient)
         try await Task.sleep(for: .seconds(1))
         precondition(detected.count == 5, "Stale or duplicate prompt")
+    }
+
+    private static func checkNestedBundleCopy(in root: URL) async throws {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent("Bundle copy", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        var detected: [String] = []
+        let watcher = DownloadsWatcher(downloadsURL: folder, onDetected: { detected.append($0.lastPathComponent) })
+        watcher.start()
+        defer { watcher.stop() }
+
+        // The executable and shallow directory structure can be complete long before the resources.
+        let contents = folder.appendingPathComponent("Copy.app/Contents", isDirectory: true)
+        let executable = contents.appendingPathComponent("MacOS/Copy")
+        let data = contents.appendingPathComponent("Frameworks/Plugin.framework/Versions/A/Resources/Asset")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.createDirectory(at: data.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = ["CFBundleExecutable": "Copy", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        try Data([1]).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try Data().write(to: data)
+        let writer = try FileHandle(forWritingTo: data)
+        for _ in 0..<8 {
+            try writer.write(contentsOf: Data([2]))
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try writer.close()
+        precondition(detected.isEmpty, "Prompted while a framework resource was still being copied")
+        try await eventually("Did not detect the completed app") { detected == ["Copy.app"] }
+
+        // The root, executable and shallow directories can all look complete while a deep
+        // directory is temporarily unreadable. Two failed walks do not prove the app is stable.
+        let second = folder.appendingPathComponent("Retry.app", isDirectory: true)
+        try files.copyItem(at: contents.deletingLastPathComponent(), to: second)
+        let blocked = second.appendingPathComponent("Contents/Frameworks/Plugin.framework/Versions/A/Resources")
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path) }
+        try await Task.sleep(for: .milliseconds(1_300))
+        precondition(detected == ["Copy.app"], "Prompted for an unreadable app")
+
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blocked.path)
+        let lateFile = blocked.appendingPathComponent("Asset")
+        let shallow = InstallerFileSnapshot.read(at: second)
+        let lateWriter = try FileHandle(forWritingTo: lateFile)
+        for _ in 0..<7 {
+            try lateWriter.write(contentsOf: Data([3]))
+            try await Task.sleep(for: .milliseconds(180))
+        }
+        try lateWriter.close()
+        precondition(InstallerFileSnapshot.read(at: second) == shallow)
+        precondition(detected == ["Copy.app"], "A late write to a deep resource was missed")
+        try await eventually("A readable, completed app never recovered") { detected == ["Copy.app", "Retry.app"] }
     }
 
     private static func eventually(_ message: String, until condition: () -> Bool) async throws {

@@ -261,6 +261,10 @@ final class DownloadsWatcher {
             ]
             var failures = 0
             var previous = await InstallerSample.read(at: url, kind: kind)
+            var previousContents: AppBundleFingerprint?
+            if !Task.isCancelled, kind == .appBundle, previous?.isReady == true {
+                previousContents = await AppBundleActivity.shared.fingerprint(at: url)
+            }
             while self != nil, !Task.isCancelled, failures < delays.count {
                 if failures >= 2, let file = previous?.file, file.isRegularFile {
                     self?.watchForResume(url, file: file)
@@ -277,12 +281,28 @@ final class DownloadsWatcher {
 
                 if sample != previous {
                     previous = sample
+                    previousContents = nil
                     failures = 0
                     continue
                 }
                 guard sample.isReady else {
                     failures += 1
                     continue
+                }
+
+                if kind == .appBundle {
+                    // A write can start in a previously visited directory while a walk is still
+                    // running. Require two complete matching walks separated by the settling delay.
+                    let contents = await AppBundleActivity.shared.fingerprint(at: url)
+                    guard !Task.isCancelled else { return }
+                    guard let contents, contents == previousContents else {
+                        previousContents = contents
+                        failures = min(failures + 1, 2)
+                        continue
+                    }
+                    // A large tree walk may have overlapped another copy or a replacement.
+                    guard await InstallerSample.read(at: url, kind: kind) == sample else { continue }
+                    guard !Task.isCancelled else { return }
                 }
 
                 var shouldDetect = true
@@ -362,5 +382,15 @@ private nonisolated struct InstallerSample: Equatable, Sendable {
             executable: AppBundleMetadata.executableURL(in: url).flatMap(InstallerFileSnapshot.read),
             bundleContents: paths.map { InstallerFileSnapshot.read(at: contents.appendingPathComponent($0)) }
         )
+    }
+}
+
+/// Serialize tree checks so a batch of copied apps cannot launch many simultaneous disk walks.
+private actor AppBundleActivity {
+    static let shared = AppBundleActivity()
+
+    // Unreadable subtrees and transient failures must never count as a stable bundle.
+    func fingerprint(at url: URL) -> AppBundleFingerprint? {
+        try? AppBundleFingerprint.read(at: url)
     }
 }
