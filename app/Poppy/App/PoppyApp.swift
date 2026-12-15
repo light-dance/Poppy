@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     )
     private var aboutWindowController: NSWindowController?
     private var debugMenuShortcutMonitor: Any?
+    private var watcherRecovery: AnyCancellable?
 
     @Published private(set) var launchAtLogin = false
     @Published private(set) var canCheckForUpdates = false
@@ -48,6 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         updateLaunchAtLogin(defaults.object(forKey: loginKey) == nil || defaults.bool(forKey: loginKey))
         panelController.bind(to: store)
         store.start()
+        watcherRecovery = AppLifecycleController.observeWakeAndActivation(
+            workspace: NSWorkspace.shared.notificationCenter,
+            application: .default
+        ) { [weak store] in
+            store?.reconcileWatcherAfterWake()
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -56,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        watcherRecovery?.cancel()
         if let debugMenuShortcutMonitor {
             NSEvent.removeMonitor(debugMenuShortcutMonitor)
         }

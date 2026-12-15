@@ -24,11 +24,13 @@ struct DownloadsWatcherTests {
         try checkFileSnapshots(in: root)
         checkStalledSchedule(in: root)
         async let freshDownload: Void = checkNewStall(in: root)
+        async let wake: Void = checkWakeReconciliation(in: root)
         try await checkStartupAndBatch(in: root)
         try await checkLinkedExecutable(in: root)
         try await checkReadiness(in: root)
         try await checkNestedBundleCopy(in: root)
         try await freshDownload
+        try await wake
 
         // A disconnected drive can be missing when Poppy starts.
         watcher.start()
@@ -175,6 +177,68 @@ struct DownloadsWatcherTests {
         try writer.write(contentsOf: Data([1]))
         try writer.close()
         try await eventually("The recent download was missed") { detected == ["Recent.dmg"] }
+    }
+
+    private static func checkWakeReconciliation(in root: URL) async throws {
+        let files = FileManager.default
+        let first = root.appendingPathComponent("Volume one", isDirectory: true)
+        let second = root.appendingPathComponent("Volume two", isDirectory: true)
+        let original = first.appendingPathComponent("Downloads", isDirectory: true)
+        let replacement = second.appendingPathComponent("Downloads", isDirectory: true)
+        try files.createDirectory(at: original, withIntermediateDirectories: true)
+        try files.createDirectory(at: replacement, withIntermediateDirectories: true)
+        let link = root.appendingPathComponent("Mounted", isDirectory: false)
+        try files.createSymbolicLink(at: link, withDestinationURL: first)
+        var detected: [String] = []
+        var log: [String] = []
+        let watcher = DownloadsWatcher(
+            downloadsURL: link.appendingPathComponent("Downloads", isDirectory: true),
+            onDetected: { url, _ in detected.append(url.lastPathComponent) },
+            onLog: { log.append($0) }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        let handled = original.appendingPathComponent("Handled.dmg")
+        try Data([1]).write(to: handled)
+        try await eventually("No initial detection") { detected == ["Handled.dmg"] }
+
+        // Swap an ancestor without renaming or deleting the directory the source is watching.
+        // Retain a handled inode in both folders to catch duplicate prompts on reconnection.
+        try files.linkItem(at: handled, to: replacement.appendingPathComponent("Handled.dmg"))
+        try Data([2]).write(to: replacement.appendingPathComponent("During sleep.dmg"))
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: second)
+        watcher.reconcileAfterWake()
+        watcher.reconcileAfterWake()
+        try await eventually("Missed the replacement folder or prompted twice") {
+            detected == ["Handled.dmg", "During sleep.dmg"]
+        }
+        try Data([3]).write(to: replacement.appendingPathComponent("After wake.dmg"))
+        try await eventually("The watcher was still attached to the old directory") {
+            detected == ["Handled.dmg", "During sleep.dmg", "After wake.dmg"]
+        }
+
+        try files.removeItem(at: link)
+        watcher.reconcileAfterWake()
+        try await eventually("Missing folder was not scheduled for retry") {
+            log.contains { $0.contains("Waiting for watcher folder") }
+        }
+        try Data([4]).write(to: replacement.appendingPathComponent("Remounted.dmg"))
+        try files.createSymbolicLink(at: link, withDestinationURL: second)
+        watcher.reconcileAfterWake()
+        try await eventually("Wake did not recover from a missing mount") {
+            detected == ["Handled.dmg", "During sleep.dmg", "After wake.dmg", "Remounted.dmg"]
+        }
+
+        // A late wake callback must never reactivate a stopped watcher.
+        watcher.reconcileAfterWake()
+        watcher.stop()
+        let count = log.count
+        watcher.reconcileAfterWake()
+        try Data([5]).write(to: replacement.appendingPathComponent("Stopped.dmg"))
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(log.count == count && detected.count == 4)
     }
 
     private static func checkFileSnapshots(in root: URL) throws {

@@ -19,6 +19,8 @@ final class DownloadsWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var observationID = UUID()
     private var reconnectTask: Task<Void, Never>?
+    private var reconcileTask: Task<Void, Never>?
+    private var needsReconciliation = false
 
     init(
         downloadsURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
@@ -45,6 +47,57 @@ final class DownloadsWatcher {
         }
     }
 
+    /// A mount or symlink above the watched folder may change without invalidating the
+    /// old descriptor. Reconcile missed arrivals even when the folder itself is unchanged.
+    func reconcileAfterWake() {
+        guard let source else {
+            guard reconnectTask != nil else { return } // Intentionally stopped.
+            retryIfDisconnected()
+            if self.source != nil { onChanged() }
+            return
+        }
+        // A second wake can arrive after the first lookup sampled the previous mount.
+        needsReconciliation = true
+        guard reconcileTask == nil else { return }
+        needsReconciliation = false
+
+        // The source's cancel handler may close and reuse its descriptor during a slow
+        // filesystem lookup. Give the background check its own short-lived reference.
+        guard let active = Int32(exactly: source.handle) else {
+            reconnect()
+            return
+        }
+        let descriptor = fcntl(active, F_DUPFD_CLOEXEC, 0)
+        guard descriptor >= 0 else {
+            reconnect()
+            return
+        }
+        let id = observationID
+        reconcileTask = Task { [weak self, downloadsURL] in
+            let sameFolder = await Self.matchesDirectory(downloadsURL, descriptor: descriptor)
+            guard !Task.isCancelled, let self, self.observationID == id else { return }
+            self.reconcileTask = nil
+            if !sameFolder {
+                self.reconnect()
+            } else if self.needsReconciliation {
+                self.reconcileAfterWake()
+            } else {
+                self.scheduleScan()
+            }
+        }
+    }
+
+    @concurrent
+    private nonisolated static func matchesDirectory(_ url: URL, descriptor: Int32) async -> Bool {
+        defer { close(descriptor) }
+        var current = stat()
+        var watched = stat()
+        // Follow folder symlinks, just as open(O_DIRECTORY) does when creating the source.
+        return !Task.isCancelled && fstatat(AT_FDCWD, url.path, &current, 0) == 0 &&
+            current.st_mode & S_IFMT == S_IFDIR && fstat(descriptor, &watched) == 0 &&
+            current.st_dev == watched.st_dev && current.st_ino == watched.st_ino
+    }
+
     func start() {
         stop()
         onLog("Starting watcher for \(downloadsURL.path)")
@@ -59,6 +112,9 @@ final class DownloadsWatcher {
         source = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        needsReconciliation = false
         scanTask?.cancel()
         scanTask = nil
         needsRescan = false
