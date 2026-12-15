@@ -14,6 +14,7 @@ for suite in "$@"; do
     xcrun swiftc -target "$(uname -m)-apple-macosx15.0" \
         -parse-as-library -swift-version 6 -default-isolation MainActor \
         Poppy/Models/*.swift Poppy/Services/*.swift Poppy/Stores/*.swift \
+        Poppy/Support/InstallTerminationController.swift \
         "$suite" -o "$build/tests"
     "$build/tests"
 done

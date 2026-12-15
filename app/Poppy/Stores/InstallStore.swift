@@ -39,6 +39,7 @@ final class InstallStore: ObservableObject {
     private let maxInstallReadinessStableRetries = 5
     private let modelContext: ModelContext?
     private let defaults: UserDefaults
+    private let installer: InstallService
     private let trashInstaller: (URL) throws -> Void
 
     private var detectedInstallApprovalBehavior: InstallJob.ApprovalBehavior {
@@ -67,12 +68,14 @@ final class InstallStore: ObservableObject {
     init(
         defaults: UserDefaults,
         modelContext: ModelContext?,
+        installer: InstallService = InstallService(),
         trashInstaller: @escaping (URL) throws -> Void = {
             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
         }
     ) {
         self.defaults = defaults
         self.modelContext = modelContext
+        self.installer = installer
         self.trashInstaller = trashInstaller
 
         if let storedPath = defaults.string(forKey: Self.watchedFolderPathKey), !storedPath.isEmpty {
@@ -515,7 +518,6 @@ final class InstallStore: ObservableObject {
             do {
                 try checkCancellation()
                 guard job.hasCurrentSource else { throw InstallServiceError.missingFile(job.sourceURL) }
-                let installer = InstallService()
                 return try await installer.install(
                     sourceURL: job.sourceURL,
                     kind: job.kind,
