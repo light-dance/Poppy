@@ -1,0 +1,45 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "21c565ae2482",
+  "strategy": "manual-commit",
+  "branch": "feat/track-nested-app-history",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Models/InstallerFileSnapshot.swift",
+    "app/Poppy/Services/AppBundleFingerprint.swift",
+    "app/Poppy/Services/InstallService.swift",
+    "app/Poppy/Services/InstallerInventory.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/InstallStoreTests.swift"
+  ],
+  "sessions": [
+    {
+      "metadata": "/21/c565ae2482/0/metadata.json",
+      "transcript": "/21/c565ae2482/0/full.jsonl",
+      "compact_transcript": "/21/c565ae2482/0/transcript.jsonl",
+      "content_hash": "/21/c565ae2482/0/content_hash.txt",
+      "prompt": ""
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 4549,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1087457,
+    "output_tokens": 924,
+    "api_call_count": 7
+  },
+  "redaction": {
+    "replacements": 1976,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 1976,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
