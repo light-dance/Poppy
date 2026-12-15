@@ -1,0 +1,47 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "980b543a7162",
+  "session_id": "01a27683-75c0-73a0-8777-9c7770abf1a6",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T01:32:24.139441Z",
+  "branch": "feat/recheck-new-downloads",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/Services/DownloadsWatcher.swift",
+    "app/tests/DownloadsWatcherTests.swift"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "29c11910fdc0",
+  "checkpoint_transcript_start": 7091,
+  "transcript_lines_at_start": 7091,
+  "compact_transcript_start": 1625,
+  "token_usage": {
+    "input_tokens": 5564,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 3235524,
+    "output_tokens": 1496,
+    "api_call_count": 15
+  },
+  "session_token_usage": {
+    "input_tokens": 644757,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 109731682,
+    "output_tokens": 122374,
+    "api_call_count": 757
+  },
+  "redaction": {
+    "replacements": 845,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 845,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
