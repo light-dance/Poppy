@@ -28,16 +28,22 @@ nonisolated enum AppBundleMetadata {
         return directory.appendingPathComponent(name, isDirectory: false)
     }
 
-    static func executableURL(in appURL: URL) -> URL? {
-        guard let executable = expectedExecutableURL(in: appURL)?.resolvingSymlinksInPath() else { return nil }
-        let files = FileManager.default
-
-        // Relative links inside the bundle can work. Links back to a download or
-        // mounted image will break as soon as the installer is cleaned up.
+    /// Only use links inside the bundle. A link back to a download or mounted image
+    /// will break when the installer is cleaned up.
+    static func resolvedFileURL(_ file: URL, in appURL: URL) -> URL? {
+        let resolved = file.resolvingSymlinksInPath()
         var relationship: FileManager.URLRelationship = .other
-        try? files.getRelationship(&relationship, ofDirectoryAt: appURL.resolvingSymlinksInPath(), toItemAt: executable)
+        try? FileManager.default.getRelationship(
+            &relationship, ofDirectoryAt: appURL.resolvingSymlinksInPath(), toItemAt: resolved
+        )
+        return relationship == .contains ? resolved : nil
+    }
+
+    static func executableURL(in appURL: URL) -> URL? {
+        let files = FileManager.default
         guard
-            relationship == .contains,
+            let path = expectedExecutableURL(in: appURL),
+            let executable = resolvedFileURL(path, in: appURL),
             let attributes = try? files.attributesOfItem(atPath: executable.path),
             attributes[.type] as? FileAttributeType == .typeRegular,
             let size = attributes[.size] as? NSNumber, size.int64Value > 0,

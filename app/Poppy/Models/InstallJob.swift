@@ -4,7 +4,7 @@ struct InstallJob: Identifiable, Equatable {
     enum State: Equatable {
         case awaitingApproval
         case installing(String)
-        case installed(appURL: URL)
+        case installed(appURL: URL, cleanup: InstallResult.SourceCleanup = .trashed)
         case failed(String)
     }
 

@@ -18,6 +18,7 @@ nonisolated struct InstallerFileSnapshot: Hashable, Sendable {
 
     var isDirectory: Bool { type == S_IFDIR }
     var isRegularFile: Bool { type == S_IFREG }
+    var isSymbolicLink: Bool { type == S_IFLNK }
 
     static func read(at url: URL) -> Self? {
         guard url.isFileURL else { return nil }
