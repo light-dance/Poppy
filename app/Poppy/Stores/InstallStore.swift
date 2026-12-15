@@ -251,10 +251,8 @@ final class InstallStore: ObservableObject {
     func promptForLatestInstallableInWatchedFolder() {
         guard !isTerminating else { return }
         guard
-            let urls = try? FileManager.default.contentsOfDirectory(
-                at: watchedFolderURL,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
+            let urls = try? InstallerFileSnapshot.contentsOfDirectory(
+                at: watchedFolderURL, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
             )
         else {
             return

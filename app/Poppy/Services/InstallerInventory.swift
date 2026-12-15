@@ -24,9 +24,9 @@ nonisolated struct InstallerInventory: Sendable {
     static func read(
         folder: URL, destination: URL, installations: [Installation]
     ) async -> Self? {
-        guard !Task.isCancelled, let urls = try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [], options: [.skipsHiddenFiles]
-        ) else { return nil }
+        guard !Task.isCancelled,
+              let urls = try? InstallerFileSnapshot.contentsOfDirectory(at: folder, includingPropertiesForKeys: [])
+        else { return nil }
 
         let includeApps = !sameDirectory(folder, destination)
         let history = Dictionary(grouping: installations, by: \.name)
