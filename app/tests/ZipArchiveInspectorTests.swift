@@ -21,6 +21,13 @@ struct ZipArchiveInspectorTests {
         let unicode = try await archive("Ångström.zip", in: root, entries: ["Apps/Ångström 飛行 🚀.app/Contents/Info.plist"])
         try await expectEntry("Apps/Ångström 飛行 🚀.app", in: unicode, root: root)
 
+        // The zero-width joiner in this name can split a UTF-8 sequence in bsdtar's listing.
+        let joined = try await archive("Joined.zip", in: root, entries: ["Design 👩‍💻.app/Contents/Info.plist"])
+        try await expectEntry("Design 👩‍💻.app", in: joined, root: root)
+        let escapedName = "Tab\tNewline\nLiteral^J\\123.app"
+        let escaped = try await archive("Escaped.zip", in: root, entries: ["\(escapedName)/Contents/Info.plist"])
+        try await expectEntry(escapedName, in: escaped, root: root)
+
         let mixed = try await archive("Mixed.zip", in: root, entries: [
             "Uninstall.app/Contents/Info.plist",
             "Download/Main.app/Contents/Info.plist",

@@ -32,7 +32,12 @@ final class DownloadsWatcher {
     }
 
     func retryIfDisconnected() {
-        if reconnectTask != nil { start() }
+        guard let reconnectTask else { return }
+        reconnectTask.cancel()
+        self.reconnectTask = nil
+        if !startDirectoryEvents() {
+            scheduleReconnect()
+        }
     }
 
     func start() {
@@ -98,8 +103,12 @@ final class DownloadsWatcher {
             self.source = nil
             return false
         }
-        initialIdentities = existing
-        onLog("Seeded \(existing.count) existing installable file(s)")
+        if initialIdentities == nil {
+            initialIdentities = existing
+            onLog("Seeded \(existing.count) existing installable file(s)")
+        } else {
+            onLog("Reconnected watcher for \(downloadsURL.path)")
+        }
         return true
     }
 
@@ -128,7 +137,14 @@ final class DownloadsWatcher {
     }
 
     private func reconnect() {
+        // A temporary outage is different from the first observation of a folder. Keep only
+        // entries already handled, so arrivals during the gap and unfinished downloads are checked.
+        var handled = initialIdentities ?? [:]
+        for (url, file) in knownInstallables where readinessTasks[url] == nil && stalledDownloads[url] == nil {
+            handled[url.lastPathComponent] = file.identity
+        }
         stop()
+        initialIdentities = handled
         if !startDirectoryEvents() {
             scheduleReconnect()
         }

@@ -2,6 +2,17 @@ import AppKit
 import Combine
 
 @MainActor
+protocol WindowApplication: AnyObject {
+    var isHidden: Bool { get }
+    func activationPolicy() -> NSApplication.ActivationPolicy
+    @discardableResult func setActivationPolicy(_ policy: NSApplication.ActivationPolicy) -> Bool
+    func unhideWithoutActivation()
+    func activate(ignoringOtherApps: Bool)
+}
+
+extension NSApplication: WindowApplication {}
+
+@MainActor
 final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate {
     static let hideInDockKey = "hideInDock"
     static let hideInMenuBarKey = "hideInMenuBar"
@@ -10,20 +21,30 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     @Published private(set) var hideInDock: Bool
     @Published private(set) var hideInMenuBar: Bool
 
+    private lazy var application: any WindowApplication = NSApp
+    private let secondaryWindows = NSHashTable<NSWindow>.weakObjects()
     private weak var mainWindow: NSWindow?
     private weak var settingsWindow: NSWindow?
     private var shouldBringMainWindowForward = false
     private var openMainWindow: (() -> Void)?
 
-    init(userDefaults: UserDefaults = .standard) {
+    init(userDefaults: UserDefaults = .standard, application: (any WindowApplication)? = nil) {
         hideInDock = userDefaults.object(forKey: Self.hideInDockKey) as? Bool ?? true
         hideInMenuBar = userDefaults.bool(forKey: Self.hideInMenuBarKey)
         super.init()
+        if let application { self.application = application }
+
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(trackedWindowWillClose), name: NSWindow.willCloseNotification, object: nil)
+        center.addObserver(self, selector: #selector(trackedWindowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: nil)
     }
 
     func applicationDidFinishLaunching() {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        // AppKit decides whether a launch should activate the app. A background
+        // login launch must not take focus just to start the watcher.
+        if application.isHidden {
+            updateActivationPolicy()
+        }
     }
 
     func setHideInDock(_ isHidden: Bool) {
@@ -39,7 +60,7 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         let wasWaitingForOpener = openMainWindow == nil && shouldBringMainWindowForward
         openMainWindow = open
         if wasWaitingForOpener {
-            showMainWindow()
+            open()
         }
     }
 
@@ -47,7 +68,7 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         if let openMainWindow {
             self.openMainWindow = openMainWindow
         }
-        NSApp.setActivationPolicy(.regular)
+        activateForWindowRequest()
 
         if let mainWindow {
             bringMainWindowForward(mainWindow)
@@ -56,29 +77,33 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
 
         shouldBringMainWindowForward = true
         self.openMainWindow?()
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func showSettings(openSettings: () -> Void) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        openSettings()
-
-        DispatchQueue.main.async { [weak self] in
-            // Use the window reported by the Settings scene. About and Logs can also be visible.
-            guard let window = self?.settingsWindow, window.isVisible || window.isMiniaturized else { return }
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        shouldBringMainWindowForward = false
+        activateForWindowRequest()
+        if let settingsWindow, settingsWindow.isVisible || settingsWindow.isMiniaturized {
+            bringForward(settingsWindow)
+        } else {
+            openSettings()
         }
+    }
+
+    private func activateForWindowRequest() {
+        setActivationPolicy(.regular)
+        if application.isHidden {
+            application.unhideWithoutActivation()
+        }
+        application.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldHandleReopen(hasVisibleWindows: Bool) -> Bool {
         // Default reopen can focus Logs or Settings. Only defer to it before SwiftUI
         // provides an opener and when there are no other windows to intercept the request.
-        guard mainWindow != nil || openMainWindow != nil || hasVisibleWindows else { return true }
+        guard mainWindow != nil || openMainWindow != nil || hasVisibleWindows else {
+            activateForWindowRequest()
+            return true
+        }
         showMainWindow()
         return false
     }
@@ -101,7 +126,9 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
         mainWindow = window
         window.delegate = self
         configureMainWindow(window)
-        NSApp.setActivationPolicy(.regular)
+        if !application.isHidden {
+            setActivationPolicy(.regular)
+        }
 
         if shouldBringMainWindowForward {
             bringMainWindowForward(window)
@@ -121,31 +148,51 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
     func observeSettingsWindow(_ window: NSWindow) {
         guard settingsWindow !== window else { return }
 
-        if let settingsWindow {
-            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: settingsWindow)
-        }
         settingsWindow = window
         configureSettingsWindow(window)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(settingsWindowWillClose),
-            name: NSWindow.willCloseNotification,
-            object: window
-        )
+        observeSecondaryWindow(window)
     }
 
-    @objc private func settingsWindowWillClose(_ notification: Notification) {
-        // willClose fires before isVisible changes. SwiftUI may reuse this window on the next open.
+    func observeSecondaryWindow(_ window: NSWindow) {
+        guard !secondaryWindows.contains(window) else { return }
+        secondaryWindows.add(window)
+        if window.isVisible || window.isMiniaturized {
+            setActivationPolicy(.regular)
+        }
+    }
+
+    @objc private func trackedWindowDidBecomeKey(_ notification: Notification) {
+        // SwiftUI can show an existing Settings window directly through Command-comma.
+        guard let window = notification.object as? NSWindow,
+              window === mainWindow || secondaryWindows.contains(window) else { return }
+        setActivationPolicy(.regular)
+    }
+
+    @objc private func trackedWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === mainWindow {
+            mainWindow = nil
+        } else if !secondaryWindows.contains(window) {
+            return
+        }
+
+        // willClose fires before isVisible changes. SwiftUI may reuse a closed window.
         DispatchQueue.main.async { [weak self] in
             self?.updateActivationPolicy()
         }
     }
 
     private func updateActivationPolicy() {
-        let hasWindow = [mainWindow, settingsWindow].contains { window in
-            window?.isVisible == true || window?.isMiniaturized == true
+        // Only normal app windows count. An install panel must never reveal the Dock icon.
+        let hasWindow = mainWindow?.isVisible == true || mainWindow?.isMiniaturized == true
+            || secondaryWindows.allObjects.contains { $0.isVisible || $0.isMiniaturized }
+        setActivationPolicy(hideInDock && !hasWindow ? .accessory : .regular)
+    }
+
+    private func setActivationPolicy(_ policy: NSApplication.ActivationPolicy) {
+        if application.activationPolicy() != policy {
+            application.setActivationPolicy(policy)
         }
-        NSApp.setActivationPolicy(hideInDock && !hasWindow ? .accessory : .regular)
     }
 
     private func configureSettingsWindow(_ window: NSWindow) {
@@ -162,11 +209,13 @@ final class AppLifecycleController: NSObject, ObservableObject, NSWindowDelegate
 
     private func bringMainWindowForward(_ window: NSWindow) {
         shouldBringMainWindowForward = false
-        NSApp.setActivationPolicy(.regular)
+        bringForward(window)
+    }
+
+    private func bringForward(_ window: NSWindow) {
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

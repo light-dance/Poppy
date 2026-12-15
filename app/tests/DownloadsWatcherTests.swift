@@ -46,10 +46,26 @@ struct DownloadsWatcherTests {
         try await eventually("Watcher did not notice a moved folder") { changes > previousChanges }
         let afterMove = changes
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
-        try await eventually("Watcher did not reopen the configured folder") { changes > afterMove }
+        try Data([3]).write(to: folder.appendingPathComponent("During outage.dmg"))
+        try await eventually("Watcher missed a file created before reconnecting") {
+            changes > afterMove && detected == ["New.dmg", "During outage.dmg"]
+        }
         try Data([3]).write(to: folder.appendingPathComponent("After move.dmg"))
         try await eventually("Installer missed after folder recreation") {
-            detected == ["New.dmg", "After move.dmg"]
+            detected == ["New.dmg", "During outage.dmg", "After move.dmg"]
+        }
+
+        // When the original directory is restored, a manual retry must not re-prompt for
+        // existing files. Only additions made while it was away should produce new prompts.
+        let saved = root.appendingPathComponent("Saved", isDirectory: true)
+        let beforeRetry = changes
+        try files.moveItem(at: folder, to: saved)
+        try await eventually("Watcher did not notice the second outage") { changes > beforeRetry }
+        try Data([7]).write(to: saved.appendingPathComponent("During retry.dmg"))
+        try files.moveItem(at: saved, to: folder)
+        watcher.retryIfDisconnected()
+        try await eventually("Explicit retry lost a new file or re-prompted for an old one") {
+            detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"]
         }
 
         try files.createDirectory(at: folder.appendingPathComponent("Folder.dmg"), withIntermediateDirectories: false)
@@ -69,7 +85,7 @@ struct DownloadsWatcherTests {
         try Data([5]).write(to: folder.appendingPathComponent("Ignored.dmg"))
         try await Task.sleep(for: .milliseconds(1_200))
         precondition(log.count == stoppedCount, "A stopped watcher retried a stale ZIP")
-        precondition(detected == ["New.dmg", "After move.dmg"])
+        precondition(detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"])
     }
 
     private static func checkStalledSchedule() {

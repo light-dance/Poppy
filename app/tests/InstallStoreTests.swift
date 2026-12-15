@@ -33,6 +33,132 @@ struct InstallStoreTests {
         try await testSwitchDuringInstall(in: root, defaults: defaults)
         try testRefreshDisconnectedFolder(in: root, defaults: defaults)
         try testSampleNotifications(in: root, defaults: defaults)
+        try await testReplacedInstallers(in: root, defaults: defaults)
+        try await testCleanup(in: root, defaults: defaults)
+        try testPendingCleanup(in: root, defaults: defaults)
+    }
+
+    private static func testPendingCleanup(in root: URL, defaults: UserDefaults) throws {
+        let folder = root.appendingPathComponent("Awaiting", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = folder.appendingPathComponent("First.dmg")
+        try Data([1]).write(to: first)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: first.path)
+        var trashed = [URL]()
+        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        store.setWatchedFolder(folder)
+        store.promptForLatestInstallableInWatchedFolder()
+        let second = folder.appendingPathComponent("Second.dmg")
+        try Data([2]).write(to: second)
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let item = store.readyItems.first(where: { $0.url.lastPathComponent == second.lastPathComponent }) else {
+            throw Failure(description: "Missing queued approval")
+        }
+        store.cleanup(item)
+        store.cancelCurrentInstall()
+        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
+        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
+    }
+
+    private static func testCleanup(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Cleanup", isDirectory: true)
+        let app = folder.appendingPathComponent("Already here.app", isDirectory: true)
+        let alias = root.appendingPathComponent("Install alias", isDirectory: true)
+        try files.createDirectory(at: app, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: alias, withDestinationURL: folder)
+        var trashed = [URL]()
+        let store = InstallStore(defaults: defaults, modelContext: nil) { trashed.append($0) }
+        store.setWatchedFolder(folder)
+        guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
+        store.promptForLatestInstallableInWatchedFolder()
+        store.setInstallFolder(alias)
+        store.cleanup(item)
+        store.promptForLatestInstallableInWatchedFolder()
+        try expect(store.installableItems.isEmpty && store.currentJob == nil && trashed.isEmpty,
+                   "An app in the install folder was offered as a download")
+        store.setInstallFolder(folder)
+        try expect(store.installableItems.isEmpty, "A shared folder offered its own app for cleanup")
+
+        let source = folder.appendingPathComponent("Download.dmg")
+        try Data([1]).write(to: source)
+        store.setWatchedFolder(folder)
+        guard let oldItem = store.readyItems.first else { throw Failure(description: "Missing shared folder DMG") }
+        try Data([2]).write(to: source, options: .atomic)
+        store.cleanup(oldItem)
+        store.hide(oldItem)
+        try expect(trashed.isEmpty && store.hiddenInstallableItems.isEmpty, "A stale menu acted on a replacement")
+        guard let newItem = store.readyItems.first else { throw Failure(description: "Missing replacement") }
+        try Data([3, 4]).write(to: source)
+        store.cleanup(newItem)
+        try expect(trashed.isEmpty, "Deleted a changed file using a stale menu")
+
+        let another = folder.appendingPathComponent("Another.dmg")
+        try Data([5]).write(to: another)
+        store.setWatchedFolder(folder)
+        let pending = store.readyItems
+        try expect(pending.count == 2, "Archives must still work when the folders are the same")
+        pending.forEach { store.installNow($0) }
+        pending.forEach { store.cleanup($0) }
+        try expect(trashed.isEmpty, "Deleted an active or queued installer")
+        store.setWatchedFolder(root)
+        store.cleanup(pending[0])
+        try expect(trashed.isEmpty, "A stale action deleted a source from a different folder")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.records.isEmpty && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        store.setWatchedFolder(folder)
+        store.cleanup(pending[0])
+        try expect(trashed == [pending[0].url], "Blocked explicit deletion of a current, idle download")
+    }
+
+    private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {
+        let folder = root.appendingPathComponent("Replaced", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("Same.dmg")
+        try Data([1]).write(to: file)
+        let store = InstallStore(defaults: defaults, modelContext: nil)
+        store.setWatchedFolder(folder)
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let first = store.currentJob, let oldItem = store.readyItems.first else {
+            throw Failure(description: "Missing initial prompt")
+        }
+
+        try Data([2]).write(to: file, options: .atomic)
+        store.approveCurrentInstall()
+        try expect(store.currentJob == nil && store.records.isEmpty, "A replacement inherited approval")
+        store.installNow(oldItem)
+        try expect(store.currentJob == nil, "A stale menu action started a replacement")
+        try expect(store.readyItems.first?.id != oldItem.id, "A stale row matched the new file")
+        store.promptForLatestInstallableInWatchedFolder()
+        guard let second = store.currentJob else { throw Failure(description: "Missing replacement prompt") }
+        try expect(second.id != first.id && second.hasCurrentSource, "Replacement did not get a new prompt")
+
+        try Data([3]).write(to: file, options: .atomic)
+        store.promptForLatestInstallableInWatchedFolder()
+        try expect(store.currentJob?.id != second.id && store.currentJob?.hasCurrentSource == true,
+                   "Detection kept the previous prompt alive")
+        store.cancelCurrentInstall()
+
+        // Simulate an explicit second install waiting for the first to cancel.
+        let other = folder.appendingPathComponent("Other.dmg")
+        try Data([4]).write(to: other)
+        store.setWatchedFolder(folder)
+        guard let running = store.readyItems.first(where: { $0.url.lastPathComponent == "Other.dmg" }),
+              let queued = store.readyItems.first(where: { $0.url.lastPathComponent == "Same.dmg" }) else {
+            throw Failure(description: "Missing queue fixtures")
+        }
+        store.installNow(running)
+        store.installNow(queued)
+        try expect(store.installingItems.count == 2, "Second install was not queued")
+        try Data([5]).write(to: file, options: .atomic)
+        store.cancelCurrentInstall()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.currentJob != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try expect(store.currentJob == nil && store.readyItems.count == 2,
+                   "An explicit queued install was transferred to a replacement")
     }
 
     private static func testSampleNotifications(in root: URL, defaults: UserDefaults) throws {
