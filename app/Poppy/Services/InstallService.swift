@@ -2,6 +2,25 @@ import AppKit
 import Darwin
 import Foundation
 
+/// Preserve the underlying error, including cancellation, even if more than
+/// one cleanup step failed. A partially cleaned install must not be retried.
+nonisolated struct InstallCleanupFailure: LocalizedError {
+    let cause: any Error
+    let warning: String
+
+    init(cause: any Error, warning: String) {
+        if let prior = cause as? Self {
+            self.cause = prior.cause
+            self.warning = "\(prior.warning) \(warning)"
+        } else {
+            self.cause = cause
+            self.warning = warning
+        }
+    }
+
+    var errorDescription: String? { "\(cause.localizedDescription) \(warning)" }
+}
+
 nonisolated enum InstallServiceError: LocalizedError {
     case missingFile(URL)
     case cancelled
@@ -77,6 +96,42 @@ nonisolated struct InstallResult: Sendable {
 }
 
 nonisolated final class InstallService: Sendable {
+    /// Cleanup runs on every exit. Only remove the directory allocated to this
+    /// install, never another folder that happens to have taken its place.
+    private struct TemporaryDirectory {
+        let url: URL
+        let identity: InstallerFileSnapshot.Identity
+
+        init(_ url: URL) throws {
+            guard let entry = InstallerFileSnapshot.read(at: url), entry.isDirectory else {
+                throw InstallServiceError.copyFailed("Could not verify the temporary folder at \(url.path).")
+            }
+            self.url = url
+            identity = entry.identity
+        }
+
+        func remove(using files: FileManager, warnings: inout [String]) {
+            guard let current = InstallerFileSnapshot.read(at: url), current.identity == identity, current.isDirectory else {
+                if isMissing { return }
+                warnings.append("Could not verify the temporary folder at \(url.path). Check this location for remaining files.")
+                return
+            }
+            do {
+                try files.removeItem(at: url)
+            } catch {
+                if isMissing { return }
+                warnings.append("Could not remove the temporary folder at \(url.path). \(error.localizedDescription)")
+            }
+        }
+
+        // A missing directory needs no cleanup. An unreadable one still needs
+        // a warning, even when FileManager.fileExists returns false for both.
+        private var isMissing: Bool {
+            var info = stat()
+            return lstat(url.path, &info) == -1 && errno == ENOENT
+        }
+    }
+
     private struct Source: Sendable {
         let url: URL
         let kind: InstallableKind
@@ -218,19 +273,32 @@ nonisolated final class InstallService: Sendable {
 
         var result: InstallResult
         var shouldCleanUp = deleteAfterInstall
-        switch kind {
-        case .diskImage:
-            let image = try await installDiskImage(&source, installDirectory: installDirectory, progress: progress)
-            // Never move the file behind a user's mount or one that is still in use.
-            shouldCleanUp = shouldCleanUp && image.detached
-            result = image.result
-        case .appBundle:
-            await progress("Copying \(sourceURL.deletingPathExtension().lastPathComponent)")
-            result = try await placeApp(sourceURL, from: source, in: installDirectory, moveSource: false)
-        case .zipArchive:
-            result = try await installZipArchive(source, installDirectory: installDirectory, progress: progress)
+        var cleanupWarnings: [String] = []
+        do {
+            switch kind {
+            case .diskImage:
+                let image = try await installDiskImage(
+                    &source, installDirectory: installDirectory, cleanupWarnings: &cleanupWarnings, progress: progress
+                )
+                // Never move the file behind a user's mount or one that is still in use.
+                shouldCleanUp = shouldCleanUp && image.detached
+                result = image.result
+            case .appBundle:
+                await progress("Copying \(sourceURL.deletingPathExtension().lastPathComponent)")
+                result = try await placeApp(
+                    sourceURL, from: source, in: installDirectory, moveSource: false, cleanupWarnings: &cleanupWarnings
+                )
+            case .zipArchive:
+                result = try await installZipArchive(
+                    source, installDirectory: installDirectory, cleanupWarnings: &cleanupWarnings, progress: progress
+                )
+            }
+        } catch {
+            guard !cleanupWarnings.isEmpty else { throw error }
+            throw InstallCleanupFailure(cause: error, warning: cleanupWarnings.joined(separator: " "))
         }
 
+        result.warnings.append(contentsOf: cleanupWarnings)
         result.sourceKey = source.snapshot.historyKey(for: kind)
         // The app is committed. Never delete a new download that reused this path
         // during the copy, extraction, unmount or the final progress callback.
@@ -269,6 +337,7 @@ nonisolated final class InstallService: Sendable {
     private func installDiskImage(
         _ source: inout Source,
         installDirectory: URL,
+        cleanupWarnings: inout [String],
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> (result: InstallResult, detached: Bool) {
         try checkCancellation()
@@ -278,7 +347,7 @@ nonisolated final class InstallService: Sendable {
         let attachment: DiskImageService.Attachment
         do {
             attachment = try await diskImages.attach(source.url)
-        } catch let failure as DiskImageService.CleanupFailure {
+        } catch let failure as InstallCleanupFailure {
             throw failure
         } catch {
             if error is CancellationError || Task.isCancelled { throw InstallServiceError.cancelled }
@@ -294,10 +363,12 @@ nonisolated final class InstallService: Sendable {
 
             try checkCancellation()
             await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
-            result = try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: false)
+            result = try await placeApp(
+                sourceApp, from: source, in: installDirectory, moveSource: false, cleanupWarnings: &cleanupWarnings
+            )
         } catch {
             if let warning = await diskImages.detach(attachment) {
-                throw DiskImageService.CleanupFailure(cause: error, warning: warning)
+                throw InstallCleanupFailure(cause: error, warning: warning)
             }
             throw error
         }
@@ -315,6 +386,7 @@ nonisolated final class InstallService: Sendable {
     private func installZipArchive(
         _ source: Source,
         installDirectory: URL,
+        cleanupWarnings: inout [String],
         progress: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> InstallResult {
         try checkCancellation()
@@ -334,13 +406,14 @@ nonisolated final class InstallService: Sendable {
         let extractionDirectory = fileManager.temporaryDirectory
             .appendingPathComponent("Poppy-\(UUID().uuidString)", isDirectory: true)
             .standardizedFileURL
-        defer {
-            try? fileManager.removeItem(at: extractionDirectory)
-        }
 
         await progress("Extracting \(URL(fileURLWithPath: appEntry).deletingPathExtension().lastPathComponent)")
         try source.verify()
-        try fileManager.createDirectory(at: extractionDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(
+            at: extractionDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        let extraction = try TemporaryDirectory(extractionDirectory)
+        defer { extraction.remove(using: fileManager, warnings: &cleanupWarnings) }
         try await extractArchive(source.url, to: extractionDirectory)
 
         let sourceApp = extractionDirectory.appendingPathComponent(appEntry, isDirectory: true).standardizedFileURL
@@ -351,7 +424,9 @@ nonisolated final class InstallService: Sendable {
 
         try checkCancellation()
         await progress("Copying \(sourceApp.deletingPathExtension().lastPathComponent)")
-        return try await placeApp(sourceApp, from: source, in: installDirectory, moveSource: true)
+        return try await placeApp(
+            sourceApp, from: source, in: installDirectory, moveSource: true, cleanupWarnings: &cleanupWarnings
+        )
     }
 
     /// Stage on the destination volume so the final move never needs a second copy.
@@ -359,7 +434,8 @@ nonisolated final class InstallService: Sendable {
         _ sourceApp: URL,
         from installer: Source,
         in installDirectory: URL,
-        moveSource: Bool
+        moveSource: Bool,
+        cleanupWarnings: inout [String]
     ) async throws -> InstallResult {
         try installer.verify(includingContents: true)
         let appName = sourceApp.deletingPathExtension().lastPathComponent
@@ -388,9 +464,10 @@ nonisolated final class InstallService: Sendable {
             throw InstallServiceError.copyFailed(error.localizedDescription)
         }
         let stagedApp = stagingDirectory.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
+        let staging = try TemporaryDirectory(stagingDirectory)
         var removeStaging = true
         defer {
-            if removeStaging { try? fileManager.removeItem(at: stagingDirectory) }
+            if removeStaging { staging.remove(using: fileManager, warnings: &cleanupWarnings) }
         }
 
         do {
