@@ -171,16 +171,18 @@ private nonisolated final class ShellProcess: @unchecked Sendable {
         }
     }
 
-    // Only this worker can reap the child. This keeps its PID reserved through the
-    // grace period, even when a timeout and normal exit happen at the same instant.
+    // Keep the leader unreaped until the last signal so its group ID cannot
+    // be recycled if it exits before a helper that ignores SIGTERM.
     private func stopChild(_ pid: pid_t) {
-        _ = kill(pid, SIGTERM)
+        guard pid > 1 else { return }
+        let target = pid == getpgrp() ? pid : -pid
+        _ = kill(target, SIGTERM)
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(500))
-        repeat {
-            let state = waitpid(pid, nil, WNOHANG)
-            if state == pid || (state < 0 && errno == ECHILD) { return }
+        while .now < deadline, kill(target, 0) == 0 {
             usleep(10_000)
-        } while .now < deadline
+        }
+        _ = kill(target, SIGKILL)
+        // The direct child could have changed groups. It is still ours to reap.
         _ = kill(pid, SIGKILL)
         while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
     }
@@ -206,7 +208,11 @@ private nonisolated final class ShellProcess: @unchecked Sendable {
         defer { posix_spawnattr_destroy(&attributes) }
         var mask = sigset_t()
         try check(posix_spawnattr_setsigmask(&attributes, &mask))
-        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK)))
+        // Group zero here gives the tool its own group, named for its PID.
+        // Helpers that detach into another group or session remain independent.
+        try check(posix_spawnattr_setpgroup(&attributes, 0))
+        let flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP
+        try check(posix_spawnattr_setflags(&attributes, Int16(flags)))
 
         var argv = ([executable] + arguments).map { strdup($0) }
         defer { for value in argv { free(value) } }
