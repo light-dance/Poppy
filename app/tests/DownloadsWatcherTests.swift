@@ -23,6 +23,7 @@ struct DownloadsWatcherTests {
 
         try checkFileSnapshots(in: root)
         checkStalledSchedule(in: root)
+        checkPendingBundleSchedule()
         async let freshDownload: Void = checkNewStall(in: root)
         async let wake: Void = checkWakeReconciliation(in: root)
         async let inaccessible: Void = checkUnreadableReconnect(in: root)
@@ -99,6 +100,22 @@ struct DownloadsWatcherTests {
         try await Task.sleep(for: .milliseconds(1_200))
         precondition(log.count == stoppedCount, "A stopped watcher retried a stale ZIP")
         precondition(detected == ["New.dmg", "During outage.dmg", "After move.dmg", "During retry.dmg"])
+    }
+
+    private static func checkPendingBundleSchedule() {
+        var schedule = DownloadsWatcher.PendingBundleSchedule()
+        var now = ContinuousClock.now
+        precondition(schedule.isDue(at: now))
+        for delay in [4, 8, 15, 30, 60, 120, 120] {
+            schedule.confirmed(at: now)
+            // Frequent unrelated file arrivals can keep the shared timer short.
+            for seconds in 1..<delay {
+                precondition(!schedule.isDue(at: now.advanced(by: .seconds(seconds))))
+            }
+            precondition(DownloadsWatcher.PendingBundleSchedule().isDue(at: now))
+            now = now.advanced(by: .seconds(delay))
+            precondition(schedule.isDue(at: now), "A long-lived prompt stopped checking for edits")
+        }
     }
 
     private static func checkStalledSchedule(in root: URL) {
