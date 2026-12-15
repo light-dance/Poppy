@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.13.5",
+  "checkpoint_id": "e6aa9cca2c25",
+  "session_id": "01a27683-75c0-73a0-8777-9c7770abf1a6",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T02:57:19.892207Z",
+  "branch": "feat/responsive-login-watch",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "app/Poppy/App/PoppyApp.swift",
+    "app/Poppy/Services/DownloadsWatcher.swift",
+    "app/Poppy/Stores/InstallStore.swift",
+    "app/tests/FirstReconnectTests.swift"
+  ],
+  "agent": "Codex",
+  "model": "gpt-6.3-astra",
+  "turn_id": "29c11910fdc0",
+  "checkpoint_transcript_start": 16908,
+  "transcript_lines_at_start": 16908,
+  "compact_transcript_start": 3515,
+  "token_usage": {
+    "input_tokens": 6907,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2858073,
+    "output_tokens": 2404,
+    "api_call_count": 15
+  },
+  "session_token_usage": {
+    "input_tokens": 1443172,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 274238678,
+    "output_tokens": 287770,
+    "api_call_count": 1895
+  },
+  "redaction": {
+    "replacements": 5136,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 5136,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
