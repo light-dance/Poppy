@@ -298,27 +298,27 @@ struct MainWindowView: View {
     }
 
     private var hiddenToggleButton: some View {
-        HStack(spacing: 6) {
-            Text(showsHiddenItems ? "Hide Hidden" : "Show Hidden")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .opacity(isHoveringHiddenToggle ? 1 : 0)
-                .animation(.easeOut(duration: 0.16), value: isHoveringHiddenToggle)
+        Button {
+            showsHiddenItems.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Text(showsHiddenItems ? "Hide Hidden" : "Show Hidden")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .opacity(isHoveringHiddenToggle ? 1 : 0)
+                    .animation(.easeOut(duration: 0.16), value: isHoveringHiddenToggle)
 
-            Button {
-                showsHiddenItems.toggle()
-            } label: {
                 Image(systemName: showsHiddenItems ? "eye.slash" : "eye")
                     .font(.system(size: 12, weight: .semibold))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help(showsHiddenItems ? "Hide Hidden Items" : "Show Hidden Items")
-            .accessibilityLabel(showsHiddenItems ? "Hide hidden items" : "Show hidden items")
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help(showsHiddenItems ? "Hide Hidden Items" : "Show Hidden Items")
+        .accessibilityLabel(showsHiddenItems ? "Hide hidden items" : "Show hidden items")
         .onHover { isHoveringHiddenToggle = $0 }
     }
 
