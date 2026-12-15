@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftData
+import Synchronization
 
 @MainActor
 final class InstallStore: ObservableObject {
@@ -351,7 +352,7 @@ final class InstallStore: ObservableObject {
         }
 
         if let check = cleanupChecks[item.url] {
-            if check.fingerprint == fingerprint { return check.task }
+            if check.fingerprint == fingerprint, !check.task.isCancelled { return check.task }
             check.task.cancel()
         }
         // Compare and move within one coordinated write, without a trip
@@ -1269,24 +1270,58 @@ private struct ZipInspection {
 
 // Bulk cleanup must not run an unbounded number of filesystem walks in parallel.
 private actor CleanupVerifier {
+    // Only cancel() is safe to call on a coordinator from another thread.
+    // A deadline may interrupt the wait, never a granted write or the move.
+    private nonisolated final class Write: @unchecked Sendable {
+        enum Phase { case waiting, writing, cancelled, timedOut }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let phase = Mutex(Phase.waiting)
+
+        func claim(_ next: Phase) -> Bool {
+            phase.withLock { current in
+                guard current == .waiting else { return false }
+                current = next
+                return true
+            }
+        }
+
+        func cancel(timedOut: Bool = false) {
+            if claim(timedOut ? .timedOut : .cancelled) { coordinator.cancel() }
+        }
+    }
+
     func remove(
         _ item: InstallableItem, matching fingerprint: AppBundleFingerprint,
         using trash: @Sendable (URL) throws -> Void
-    ) -> Result<Void, Error>? {
+    ) async -> Result<Void, Error>? {
         guard !Task.isCancelled else { return nil }
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        var error: NSError?
-        var result: Result<Void, Error>?
-        coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
-            guard !Task.isCancelled,
-                  InstallerFileSnapshot.read(at: url) == item.snapshot,
-                  (try? AppBundleFingerprint.read(at: url)) == fingerprint,
-                  InstallerFileSnapshot.read(at: item.url) == item.snapshot,
-                  !Task.isCancelled else { return }
-            result = Result { try trash(item.url) }
+        let write = Write()
+        return await withTaskCancellationHandler {
+            let deadline = DispatchWorkItem { write.cancel(timedOut: true) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: deadline)
+            defer { deadline.cancel() }
+            var error: NSError?
+            var result: Result<Void, Error>?
+            write.coordinator.coordinate(writingItemAt: item.url, options: .forDeleting, error: &error) { url in
+                guard write.claim(.writing), !Task.isCancelled,
+                      InstallerFileSnapshot.read(at: url) == item.snapshot,
+                      (try? AppBundleFingerprint.read(at: url)) == fingerprint,
+                      InstallerFileSnapshot.read(at: item.url) == item.snapshot,
+                      !Task.isCancelled else { return }
+                result = Result { try trash(item.url) }
+            }
+            if let result { return result }
+            guard !Task.isCancelled else { return nil }
+            if write.phase.withLock({ $0 == .timedOut }) {
+                return .failure(CocoaError(.fileWriteUnknown, userInfo: [
+                    NSLocalizedDescriptionKey: "The installer is busy. Try cleanup again."
+                ]))
+            }
+            if let error { return .failure(error) }
+            return nil
+        } onCancel: {
+            write.cancel()
         }
-        if let error { return .failure(error) }
-        return result
     }
 }
 
