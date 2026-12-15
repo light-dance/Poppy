@@ -66,6 +66,16 @@ struct ZipArchiveInspectorTests {
         ])
         try await expectEntry(nil, in: metadata, root: root)
 
+        // Exclude resource-fork directories at every depth, including in the Unicode fallback.
+        let resources = try await archive("Resources.zip", in: root, entries: [
+            "__macosx/Resource.app/Contents/Info.plist", "Nested/__MaCoSx/Other.app/Contents/Info.plist"
+        ])
+        try await expectEntry(nil, in: resources, root: root)
+        let bundled = try await archive("Bundled.zip", in: root, entries: [
+            "__MaCoSx/Resource 👩‍💻.app/Contents/Info.plist", "Download/Apps/Main.app/Contents/Info.plist"
+        ])
+        try await expectEntry("Download/Apps/Main.app", in: bundled, root: root)
+
         let empty = root.appendingPathComponent("Empty.zip")
         // A ZIP with an empty central directory contains only a 22-byte end record.
         try (Data([0x50, 0x4b, 0x05, 0x06]) + Data(repeating: 0, count: 18)).write(to: empty)

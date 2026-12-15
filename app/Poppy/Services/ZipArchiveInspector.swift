@@ -102,7 +102,9 @@ nonisolated enum ZipArchiveInspector {
         init?(_ entry: Substring, ignoresCase: Bool) {
             guard !entry.hasPrefix("/") else { return nil }
             let components = entry.split(separator: "/").filter { $0 != "." }
-            guard !components.contains(where: { $0 == ".." || $0 == "__MACOSX" || $0.hasPrefix("._") }),
+            guard !components.contains(where: {
+                $0 == ".." || $0.hasPrefix("._") || $0.caseInsensitiveCompare("__MACOSX") == .orderedSame
+            }),
                   let index = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }),
                   components[index].count > 4 else { return nil }
 
