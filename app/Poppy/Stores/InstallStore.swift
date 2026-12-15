@@ -755,14 +755,21 @@ final class InstallStore: ObservableObject {
         guard currentJob?.id == job.id, let index = installableItems.firstIndex(where: {
             $0.url == job.sourceURL && $0.snapshot.identity == job.sourceIdentity
         }) else { return }
-        let item = installableItems[index]
         if result?.sourceCleanup == .trashed {
             installableItems.remove(at: index)
-        } else if let result, result.sourceKey == item.snapshot.historyKey(for: item.kind) {
-            installableItems[index].status = .installed(appURL: result.appURL, installedAt: Date())
-        } else {
-            installableItems[index].status = .ready
+            return
         }
+        var item = installableItems[index]
+        // Read-only mounting can update an image's ctime. Only adopt the
+        // version verified by the installer, never a later file at its path.
+        if let result, let current = InstallerFileSnapshot.read(at: item.url),
+           current.identity == item.snapshot.identity, result.sourceKey == current.historyKey(for: item.kind) {
+            item.snapshot = current
+            item.status = .installed(appURL: result.appURL, installedAt: Date())
+        } else {
+            item.status = .ready
+        }
+        installableItems[index] = item
     }
 
     private func notificationFailureDescription(for error: Error) -> String {
