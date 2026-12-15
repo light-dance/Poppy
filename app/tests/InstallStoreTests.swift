@@ -74,8 +74,11 @@ struct InstallStoreTests {
         try files.setAttributes([.modificationDate: fixedDate], ofItemAtPath: archive.path)
         store.setWatchedFolder(folder)
         try await eventually("Same-size ZIP repaired in place stayed hidden") { store.readyItems.count == 1 }
+        guard let inspected = store.readyItems.first else { throw Failure(description: "Missing repaired ZIP") }
         try documents.write(to: archive, options: .atomic)
         try files.setAttributes([.modificationDate: fixedDate], ofItemAtPath: archive.path)
+        store.handleDetectedInstallable(inspected.url, inspected: inspected.snapshot)
+        try expect(store.currentJob == nil, "An old ZIP inspection approved a same-name replacement")
         store.setWatchedFolder(folder)
         try await eventually("Atomic ZIP replacement reused stale cache") {
             store.diagnosticLogEntries.filter { $0.message.contains("List zip ignored") }.count == 2
@@ -131,6 +134,11 @@ struct InstallStoreTests {
         await store.folderScan?.value
         guard let item = store.readyItems.first else { throw Failure(description: "Missing app fixture") }
         try expect(!DeleteAfterInstall.isEnabled(in: defaults), "Test must leave the source untouched")
+        var finishedBeforeRefresh = false
+        let progress = store.$records.dropFirst().sink { _ in
+            finishedBeforeRefresh = store.installingItems.isEmpty && store.installedItems.count == 1
+        }
+        defer { progress.cancel() }
         store.installNow(item)
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while store.records.isEmpty && .now < deadline {
@@ -139,6 +147,7 @@ struct InstallStoreTests {
         guard case .installed(let url, .kept) = store.currentJob?.state else {
             throw Failure(description: "The success notification did not report the retained installer")
         }
+        try expect(finishedBeforeRefresh, "A completed install kept spinning until the next folder scan")
         try expect(files.fileExists(atPath: source.path) && files.fileExists(atPath: url.path),
                    "Expected both the download and installed copy")
         let reloaded = InstallStore(defaults: defaults, modelContext: ModelContext(database))
@@ -372,8 +381,8 @@ struct InstallStoreTests {
         }
         store.cleanup(item)
         store.cancelCurrentInstall()
-        try expect(trashed.isEmpty && store.currentJob?.sourceURL == item.url,
-                   "Cleanup removed a download waiting for its approval")
+        try expect(trashed.isEmpty, "Cleanup removed a download waiting for its approval")
+        try expect(store.currentJob?.sourceURL == item.url, "The next download was not promoted after cancellation")
     }
 
     private static func testReplacedInstallers(in root: URL, defaults: UserDefaults) async throws {
