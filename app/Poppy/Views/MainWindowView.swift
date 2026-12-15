@@ -110,6 +110,7 @@ struct MainWindowView: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .contentShape(Rectangle())
         .highPriorityGesture(WindowDragGesture())
+        .allowsWindowActivationEvents(true)
     }
 
     private var watchToggleButton: some View {
