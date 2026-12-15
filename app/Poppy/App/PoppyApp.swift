@@ -344,7 +344,7 @@ private struct PoppyScenes: Scene {
             systemImage: menuBarSystemImage,
             isInserted: Binding(
                 get: { !hideInMenuBar },
-                set: { hideInMenuBar = !$0 }
+                set: { setHideInMenuBar(!$0) }
             )
         ) {
             Button {
@@ -435,10 +435,7 @@ private struct PoppyScenes: Scene {
                 ),
                 hideInMenuBar: Binding(
                     get: { hideInMenuBar },
-                    set: { newValue in
-                        hideInMenuBar = newValue
-                        appDelegate.lifecycle.setHideInMenuBar(newValue)
-                    }
+                    set: { setHideInMenuBar($0) }
                 ),
                 launchAtLogin: Binding(
                     get: { appDelegate.launchAtLogin },
@@ -484,6 +481,12 @@ private struct PoppyScenes: Scene {
 
     private func menuItemTitle(for item: InstallableItem) -> String {
         item.displayName.truncated(to: Self.menuItemNameLimit)
+    }
+
+    // MenuBarExtra can report removal independently of the Settings switch.
+    private func setHideInMenuBar(_ hidden: Bool) {
+        hideInMenuBar = hidden
+        appDelegate.lifecycle.setHideInMenuBar(hidden)
     }
 
     private var menuBarSystemImage: String {
